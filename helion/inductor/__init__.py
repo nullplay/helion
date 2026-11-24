@@ -51,6 +51,7 @@ from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
 from .fx_passes.post_grad import HelionPostGradPass
 from .lowering import register_bmm
+from .lowering import register_lowerings
 from .lowering import register_mm
 
 __all__ = [
@@ -76,11 +77,12 @@ def _register() -> None:
     this one. Also registers HelionChoices, helion.inductor.config as the
     options' "helion." namespace, which puts it in the FX graph cache key,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
-    before it, and the lowerings of lowering/ (inert unless HelionChoices is
-    the compile's choices)."""
+    before it, and the user lowerings of helion.inductor.lowering (inert
+    outside the compiles helion.inductor serves; see there)."""
     register_inductor_choices("helion", HelionChoices)
     register_mm()
     register_bmm()
+    register_lowerings()
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
     common.init_backend_registration()
     default = common.device_codegens["cuda"]
