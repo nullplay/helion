@@ -52,6 +52,8 @@ import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor.choices import HelionChoices
 from helion.inductor.choices import memory_order
+from helion.inductor.choices import normalized_by
+from helion.inductor.choices import reads_masked_parts
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -1532,6 +1534,62 @@ class TestLayoutSplit(TestCase):
         )
         self.assertEqual(len(sources), 3)
         self.assertIn("hl.tile([4, 16, 9216])", sources[0])
+
+    def test_normalized_by(self):
+        # A BatchNorm's var_mean, whose statistics normalize its input, also
+        # where it reads its bf16 input converted to float32 and the
+        # normalization the input itself (sub(x, mean) promotes it); a
+        # var_mean whose outputs only leave the graph is not, also where the
+        # graph returns its input beside them.
+        def batch_norm(x):
+            var, mean = torch.var_mean(x.float(), [0, 2, 3], correction=0)
+            return (x - mean[None, :, None, None]) * torch.rsqrt(var + 1e-5)[
+                None, :, None, None
+            ]
+
+        def statistics(x):
+            return torch.var_mean(x.float(), [0, 2, 3], correction=0)
+
+        def input_and_statistics(x):
+            y = x * 2
+            return y, *torch.var_mean(y, [0, 2, 3], correction=0)
+
+        x = torch.empty(16, 32, 28, 28, dtype=torch.bfloat16)
+        cases = (
+            (batch_norm, True),
+            (statistics, False),
+            (input_and_statistics, False),
+        )
+        for fn, expected in cases:
+            gm = make_fx(fn, tracing_mode="fake")(x)
+            (node,) = [
+                n
+                for n in gm.graph.nodes
+                if n.target is torch.ops.aten.var_mean.correction
+            ]
+            with self.subTest(fn.__name__):
+                self.assertEqual(normalized_by(node), expected)
+
+    def test_reads_masked_parts(self):
+        # A var_mean over a cat of channels reads its masked parts, also
+        # through a dtype conversion; one over a plain tensor does not.
+        def cat_statistics(a, b):
+            return torch.var_mean(torch.cat([a, b], 1).float(), [0, 2, 3])
+
+        def statistics(a, b):
+            return torch.var_mean((a * 2).float(), [0, 2, 3])
+
+        a = torch.empty(4, 16, 14, 14, dtype=torch.bfloat16)
+        b = torch.empty(4, 8, 14, 14, dtype=torch.bfloat16)
+        for fn, expected in ((cat_statistics, True), (statistics, False)):
+            gm = make_fx(fn, tracing_mode="fake")(a, b)
+            (node,) = [
+                n
+                for n in gm.graph.nodes
+                if n.target is torch.ops.aten.var_mean.correction
+            ]
+            with self.subTest(fn.__name__):
+                self.assertEqual(reads_masked_parts(node), expected)
 
 
 if __name__ == "__main__":
