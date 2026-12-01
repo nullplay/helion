@@ -416,6 +416,12 @@ RDIM_SEGMENT_MIN = 16
 # (HelionKernel.span_subscript()) must start on: the width of the widest packet
 # a lane loads.
 SPAN_ALIGNMENT = 16
+# The key of the FX node meta that marks a reduction that
+# HelionChoices.reduction_split_factor() splits by its layout (layout_split()):
+# the split's first kernel reduces runs of the input, a kernel stock Inductor
+# does not build, and where it is persistent, its Welford takes the loop's
+# scaled mean where the sum of a run overflows (welford()).
+SPLIT_LAYOUT = "helion_split_layout"
 # The most segments of a pointwise axis a reduction kernel emits as top-level
 # loops of their own (HelionKernel.codegen_segment_loops()): DenseNet's cats of a
 # block's inputs along channels, 64 + 5 * 32 channels before a BatchNorm,
@@ -3592,6 +3598,24 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 )
                 or (self.persistent_reduction and not self.stock_persistent())
             )
+            # The first kernel of a layout split (SPLIT_LAYOUT) reduces runs of
+            # the input, a kernel stock does not build: stock reduces the whole
+            # rdim, or its own chunks of it, which past its persistent bound it
+            # loops over with Welford's updates. Persistent, it keeps the plain
+            # two-pass where the sum of a run is finite and takes the scaled
+            # sum's mean where it overflows: an fp64 [8, 1024, 14, 14] of
+            # 2**1018 over N, H and W summed its runs of 196 values to inf, its
+            # mean was inf and its variance nan, where stock's and eager's mean
+            # is finite. The scaled sum alone would round the values within a
+            # factor next_power_of_2(R) of the subnormal range, whose x * s is
+            # subnormal: runs of randn() * 2**-1018 got means 4.1 float64
+            # spacings off on average, where the plain sum's are 0.53 off and
+            # eager's torch.mean()'s 0.60.
+            guarded = (
+                self.persistent_reduction
+                and not corrected
+                and self.marked(SPLIT_LAYOUT)
+            )
             if self.persistent_reduction:
                 # The rdim is one block of R values: the number 300.0,
                 # rather than the sum of hl.full([], 1.0, ...).expand(rdim),
@@ -3602,7 +3626,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 # is exact, as the loop's is.
                 scale = (
                     ops.constant(1.0 / next_power_of_2(rdim), dtype)
-                    if corrected
+                    if corrected or guarded
                     else None
                 )
             else:
@@ -3637,7 +3661,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             else:
                 scaled = ops.mul(value, scale)
                 total = block_sum(scaled)
+                # Under the guard, the plain sum too, before either division:
+                # a sum read after one would take a sweep of its own where a
+                # config rolls r, one more pass and one more load slot
+                # (load_eviction_policies), which would change the config spec.
+                plain_total = block_sum(value) if guarded else None
                 mean = ops.truediv(total, ops.mul(weight, scale))
+                if plain_total is not None:
+                    # The plain mean wherever the sum of x is finite, as before;
+                    # the scaled sum's where finite values overflow it, whose
+                    # products x * s are exact at that size.
+                    plain = ops.truediv(plain_total, weight)
+                    overflows = ops.logical_or(ops.isinf(plain), ops.isnan(plain))
+                    mean = ops.where(overflows, mean, plain)
                 if corrected:
                     # The corrected two-pass's test (below): the sum of the
                     # squares of x * s, a fourth block sum beside the first, and
@@ -3869,3 +3905,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return False
         bits = significand_bits(dtype) + (rdim - 1).bit_length()
         return bits <= significand_bits(torch.float32)
+
+    def marked(self, key: str) -> bool:
+        """Whether the node being generated lowers from an FX node whose meta
+        holds `key` (SPLIT_LAYOUT)."""
+        node = self.current_node
+        operation = None if node is None else node.node
+        return operation is not None and any(
+            origin.meta.get(key, False) for origin in operation.get_origins()
+        )

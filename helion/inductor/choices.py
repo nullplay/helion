@@ -44,6 +44,7 @@ from .._compiler.inductor_matmul import MatmulPlan
 from . import config
 from .codegen.kernel import RDIM_SEGMENT_MIN
 from .codegen.kernel import RDIM_SEGMENTS_MAX
+from .codegen.kernel import SPLIT_LAYOUT
 from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.tiling import REDUCTION_RUNS_MAX
@@ -1459,6 +1460,7 @@ class HelionChoices(InductorChoices):
         if device.type != "cuda" or inductor_config.cuda_backend != "helion":
             return split
         layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
+        node = V.graph.current_node
         if layout is not None and (
             split > 1
             or (
@@ -1469,6 +1471,12 @@ class HelionChoices(InductorChoices):
                 )
             )
         ):
+            # The split's first kernel reduces runs of the input, where stock
+            # Inductor reduces the whole rdim or its own chunks of it: where it
+            # is persistent, its Welford takes the loop's scaled mean where the
+            # sum of a run overflows (HelionKernel.welford()). layout_split()
+            # read the node.
+            node.meta[SPLIT_LAYOUT] = True
             return layout
         if split <= 1 or reduction_numel_hint % split == 0:
             return split
