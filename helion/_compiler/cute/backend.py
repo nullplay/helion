@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     from ..program_id import ProgramIDs
     from ..reduction_strategy import ReductionEmitter
     from ..reduction_strategy import ReductionStrategy
+    from ..runtime_tensor_guards import TensorStorageProof
     from ..tile_dispatch import TileStrategyDispatch
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
@@ -3655,17 +3656,11 @@ class CuteBackend(Backend):
 
     def tensors_proven_disjoint(
         self,
-        env: CompileEnvironment,
+        proof: TensorStorageProof,
         left: torch.Tensor,
         right: torch.Tensor,
-        *,
-        allow_unbound: bool = False,
     ) -> bool:
-        from ..runtime_tensor_guards import runtime_tensors_are_proven_disjoint
-
-        return runtime_tensors_are_proven_disjoint(
-            env, left, right, allow_unbound=allow_unbound
-        )
+        return proof.inputs_disjoint(left, right)
 
     def new_env_state(self) -> CuteEnvState:
         return new_env_state()

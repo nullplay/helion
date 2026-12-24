@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import contextlib
 from dataclasses import dataclass
+from functools import cached_property
 import itertools
 import math
 import re
@@ -22,6 +23,7 @@ from torch._inductor.codegen.common import TensorArg
 from torch._inductor.codegen.simd import PartialAccumulate
 from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.codegen.simd import constant_repr
+from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import extract_read_writes
 from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
@@ -1226,6 +1228,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # Whether store() wrote the parts of a complex output (codegen_kernel()
         # then asks ptxas for -O2).
         self.stores_complex_parts = False
+        self.narrow_atomic_adds: OrderedSet[str] = OrderedSet()
         # Whether a persistent reduction names its rdim (rdim = ...), and the
         # parameter and subscript of a full rdim it defines rdim by; see
         # rdim_code() and codegen_rdim().
@@ -2884,6 +2887,20 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # reads its rdim flat, as the tile of the runs does not compile:
             # the probe and this kernel are one body.
             source = cast("str", unroll_runs(source, self.runs[0]))
+        if self.narrow_atomic_adds:
+            # hl.atomic_add(out0, [tmp5], tmp6.to(torch.bfloat16)) can
+            # round differently at different tile sizes. Mark write-only
+            # outputs for the autotuner, leaving the actual adds alone.
+            slots = tuple(
+                i
+                for i, param in enumerate(kernel_params)
+                if all(
+                    arg.output and arg.ref in self.narrow_atomic_adds
+                    for arg in param.args
+                )
+            )
+            if slots:
+                source += f"\nkernel._atomic_add_args = {slots!r}\n"
         return source
 
     @property
@@ -3524,6 +3541,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     hl.atomic_add(out0, [(tile_x.index // 2)], tmp0)
             index_list = "" if coordinates == ["()"] else self.index_list(coordinates)
             line = f"hl.atomic_add({arg.ref}, [{index_list}], {value_code})"
+            if dtype in (torch.float16, torch.bfloat16):
+                self.narrow_atomic_adds.add(arg.ref)
         elif complex_parts:
             real = f"{arg.ref}[{', '.join([*coordinates, '0'])}] = {value_code}"
             buffer_code.writeline(DeferredLine(name, real))
@@ -3548,7 +3567,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 and current.is_reduction()
             )
             self.round_fused_reads(
-                name, value, dtype, self.stores if after_loop else self.compute
+                name,
+                value,
+                dtype,
+                self.stores if after_loop else self.compute,
+                stores_rdim="r0_" in store_axes,
             )
 
     def store_matmul_reduction(
@@ -3601,6 +3624,104 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buffer, f"{store}.to({compute})", dtype=compute, shape=value.shape
         )
 
+    @cached_property
+    def fused_reads(self) -> dict[SchedulerNode, set[str]]:
+        return {
+            node: {op.args[1] for op in node._body.get_nodes() if op.target == "load"}
+            for node in self.features.scheduler_nodes()
+        }
+
+    @cached_property
+    def implicit_extrema(self) -> set[SchedulerNode]:
+        """Low-precision min/max buffers and their pointwise producers.
+
+        Triton keeps a selected value in compute precision even if stored:
+            tmp3 = torch.amax(tmp2, -1)
+            out0[tile_x] = tmp3.to(torch.bfloat16)
+            tmp4 = torch.floor(tmp3)
+        For tmp2 = x + y = 1 - 2**-10, rounding tmp3 to BF16 gives 1
+        instead of 0. But x.bfloat16().amax(-1) must round INT32 257 to 256.
+        """
+        halves = (torch.bfloat16, torch.float16)
+        extrema = {
+            node
+            for node in self.features.reduction_nodes()
+            if isinstance(node.node, ComputedBuffer)
+            and node.node.get_reduction_type() in ("min", "max")
+            and node.node.get_dtype() in halves
+        }
+        if (
+            not extrema
+            or self.is_native_matmul
+            or rounds_narrow_casts()
+            or not inductor_config.triton.codegen_upcast_to_fp32
+        ):
+            return set()
+        # An explicit cast rounds before any new arithmetic. For
+        # z = x.bfloat16() + y, the generated code is
+        #     tmp1 = tmp0.to(torch.bfloat16)
+        #     tmp2 = tmp1.to(torch.float32)
+        #     tmp4 = tmp2 + tmp3
+        #     tmp5 = torch.amax(tmp4, -1)
+        # Rounding tmp5 too would turn floor(1 - 2**-10) into 1.
+        # abs and neg preserve representability in the cast's dtype.
+        converted: set[str] = set()
+
+        def selects_cast(value: object) -> bool:
+            while isinstance(value, torch.fx.Node):
+                if value.target == "load":
+                    return value.args[1] in converted
+                if value.target == "to_dtype":
+                    if value.args[2] in halves and not value.kwargs.get(
+                        "use_compute_types", True
+                    ):
+                        return True
+                elif value.target not in ("abs", "neg"):
+                    return False
+                value = value.args[1]
+            return False
+
+        unrounded: set[str] = set()
+        needed: set[str] = set()
+        for node, reads in self.fused_reads.items():
+            ops = node._body.get_nodes()
+            # A conversion still using compute types can leave INT32
+            # 257 as tmp1 = tmp0.to(torch.float32). Keep the existing
+            # rounding even across arithmetic in this case. An implicit
+            # conversion inside e.g. silu casts an FP32 expression.
+            if not unrounded.isdisjoint(reads) or any(
+                op.target == "to_dtype"
+                and op.args[2] in halves
+                and op.kwargs.get("use_compute_types", True)
+                and (
+                    op.kwargs.get("src_dtype")
+                    not in (None, torch.float32, torch.float64)
+                    or (
+                        isinstance(op.args[1], torch.fx.Node)
+                        and op.args[1].target == "load"
+                    )
+                )
+                for op in ops
+            ):
+                unrounded.update(node.get_buffer_names())
+                extrema.discard(node)
+            elif any(
+                (op.target == "store" and selects_cast(op.args[3]))
+                or (op.target == "reduction" and selects_cast(op.args[4]))
+                for op in ops
+            ):
+                converted.update(node.get_buffer_names())
+                extrema.discard(node)
+            elif node in extrema:
+                needed.update(reads)
+        for node, reads in reversed(self.fused_reads.items()):
+            if not node.is_reduction() and not needed.isdisjoint(
+                node.get_buffer_names()
+            ):
+                extrema.add(node)
+                needed.update(reads)
+        return extrema
+
     def round_fused_reads(
         self,
         name: str,
@@ -3608,6 +3729,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         dtype: torch.dtype,
         buffer: IndentedBuffer,
         rounded: CSEVariable | None = None,
+        *,
+        stores_rdim: bool = False,
     ) -> None:
         """Record a 16-bit-rounded copy of `value`, stored to the 16-bit float
         buffer `name`, for the later nodes in this kernel connected to a
@@ -3618,6 +3741,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         consumers, and any earlier `name`-dependent producer of a buffer those
         nodes read. A fused load is served from the CSE store cache
         (CSEProxy.load()), which keeps `value` as computed.
+
+        For implicit min/max and their pointwise inputs, use Triton's
+        precision in each pass instead (implicit_extrema). All readers
+        in a pass share its value, including independent comparisons.
 
         MobileNetV2's BatchNorm backward recomputes y = bn(x) in bf16 and
         masks the gradient where y <= 0 or y >= 6 (hardtanh's backward);
@@ -3656,27 +3783,53 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             or self.rounded_values.get(value.name) == dtype
         ):
             return
-        nodes = [
-            node
-            for node in self.features.node_schedule
-            if isinstance(node, SchedulerNode)
-        ]
+        node_reads = self.fused_reads
         current = self.current_node
-        if not isinstance(current, SchedulerNode) or current not in nodes:
+        if not isinstance(current, SchedulerNode) or current not in node_reads:
             return
         # The names CSEProxy._update_store_cache() gave `value`, whose loads it
         # serves: the buffer and the buffers it mutates.
         names = [name, *current.get_output(name).get_mutations()]
         name_set = set(names)
-        later = nodes[nodes.index(current) + 1 :]
-        node_reads = {
-            node: {
-                loaded.args[1]
-                for loaded in node._body.get_nodes()
-                if loaded.target == "load"
-            }
-            for node in later
-        }
+        schedule = self.features.node_schedule
+        tail = schedule[schedule.index(current) + 1 :]
+        if current in self.implicit_extrema:
+            # Triton keeps m = z.abs().amax(-1) outside its reduction
+            # loop. Only the looped variant reloads z in the next pass.
+            # If Helion keeps z in registers, reproduce that load:
+            #     tmp3 = tmp2.to(torch.bfloat16).to(torch.float32)
+            #     tmp4 = torch.abs(tmp2)
+            #     tmp5 = torch.amax(tmp4, -1)
+            #     ...
+            #     tmp13 = tmp3 * tmp12
+            # Using tmp3 for abs rounds 7.015625 to 7 and doubles the scale.
+            # Using tmp2 for the product gives 224.5 instead of 224 at scale 32.
+            if (
+                self.persistent_reduction
+                and self.in_reduction
+                # A broadcast can store a value with no rdim:
+                #     out0[tile_x, :] = tmp2.reshape([tile_x, 1]).to(torch.bfloat16)
+                and stores_rdim
+                # Use the configured choice. stock_persistent() asks
+                # whether multi_kernel could also try a persistent tile.
+                and not InductorChoices.should_use_persistent_reduction(
+                    self.features.with_tiling_scores(self.tiling_scores),
+                    self.cooperative_reduction,
+                )
+            ):
+                after_loop = itertools.dropwhile(
+                    lambda n: n is not DisableReduction, tail
+                )
+                rereads = OrderedSet(
+                    node
+                    for node in after_loop
+                    if isinstance(node, SchedulerNode)
+                    and not node_reads[node].isdisjoint(name_set)
+                )
+                if rereads:
+                    self.record_rounded_store(names, value, dtype, buffer, rereads)
+            return
+        later = [node for node in tail if isinstance(node, SchedulerNode)]
         node_writes = {
             node: {
                 buf
@@ -3737,6 +3890,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     tainted_writes.update(node_writes[node])
                     needed_reads.update(node_reads[node] - name_set)
                     changed = True
+        self.record_rounded_store(names, value, dtype, buffer, rounded_nodes, rounded)
+
+    def record_rounded_store(
+        self,
+        names: Sequence[str],
+        value: CSEVariable,
+        dtype: torch.dtype,
+        buffer: IndentedBuffer,
+        rounded_nodes: OrderedSet[SchedulerNode],
+        rounded: CSEVariable | None = None,
+    ) -> None:
         if rounded is None:
             rounded = self.rounded_store_value(buffer, value, dtype)
         for key in names:

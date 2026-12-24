@@ -65,6 +65,7 @@ from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
+from .atomic_add import atomic_baseline
 from .benchmark_job import AccuracyCheckJob
 from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
@@ -2049,7 +2050,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         else:
             baseline_output, new_args = self._kernel_baseline()
 
+        from ..runtime.kernel import BoundKernel
+
         mutated_arg_idxs = self._baseline_mutations(new_args)
+        kernel = self.kernel
+        slots = (
+            kernel.kernel._atomic_add_args if isinstance(kernel, BoundKernel) else ()
+        )
+        if slots:
+            # Even a baseline in which every add rounds away (bf16
+            # 256 + 1 + 1) writes its destination. Isolate each trial.
+            mutated_arg_idxs = sorted(set(mutated_arg_idxs).union(slots))
         baseline_post_args = _clone_args(
             new_args,
             self.kernel.env.process_group_name,
@@ -2068,6 +2079,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._warn_about_nan_baseline(
                 baseline_output, mutated_arg_idxs, baseline_post_args
             )
+        if (
+            slots
+            and self.settings.autotune_accuracy_check
+            and self.settings.autotune_baseline_fn is None
+            and self.settings.autotune_baseline_accuracy_check_fn is None
+            and self.settings.autotune_baseline_atol is None
+            and self.settings.autotune_baseline_rtol is None
+        ):
+            assert isinstance(kernel, BoundKernel)
+            new_args = ()
+            with _searching_candidates():
+                baseline_post_args = atomic_baseline(
+                    kernel,
+                    self.args,
+                    baseline_post_args,
+                    self._precompile_context(jobs=1, report_failures=False)
+                    if self._precompile_pool_enabled()
+                    else None,
+                )
         return baseline_output, mutated_arg_idxs, baseline_post_args
 
     def _baseline_mutations(self, new_args: Sequence[object]) -> list[int]:

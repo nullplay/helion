@@ -15,6 +15,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_unflatten
 
+from .accuracy import AtomicBounds
 from .accuracy import assert_close
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
@@ -598,8 +599,24 @@ def _restore_view(ref: torch.Tensor, device: torch.device) -> torch.Tensor:
     )
 
 
+def _baseline_tensor(ref: torch.Tensor | AtomicBounds) -> torch.Tensor:
+    return ref.baseline if isinstance(ref, AtomicBounds) else ref
+
+
+def _restore_reference(
+    ref: torch.Tensor | AtomicBounds, device: torch.device
+) -> torch.Tensor | AtomicBounds:
+    baseline = _restore_view(_baseline_tensor(ref), device)
+    if isinstance(ref, AtomicBounds):
+        # Keep total and error on the host. AtomicBounds reads them in chunks.
+        return dataclasses.replace(ref, baseline=baseline)
+    return baseline
+
+
 @functools.cache
-def _staged_post_args(path: str, device: torch.device) -> Sequence[torch.Tensor] | None:
+def _staged_post_args(
+    path: str, device: torch.device
+) -> Sequence[torch.Tensor | AtomicBounds] | None:
     """Cache the decision too: only the first candidate tries the full load."""
     try:
         _load_trusted_baseline_output(path)
@@ -617,7 +634,15 @@ def _staged_post_args(path: str, device: torch.device) -> Sequence[torch.Tensor]
         return storage
 
     args = torch.load(path, map_location=on_host, mmap=True, weights_only=False)
-    if not _plain_tensor_args(args, torch.device("cpu")):
+    if type(args) not in (tuple, list):
+        raise torch.OutOfMemoryError(message)
+    tensors = []
+    for ref in args:
+        if type(ref) is AtomicBounds:
+            tensors.extend((ref.baseline, ref.total, ref.error))
+        else:
+            tensors.append(ref)
+    if not _plain_tensor_args(tensors, torch.device("cpu")):
         raise torch.OutOfMemoryError(message)
     return args
 
@@ -786,7 +811,7 @@ class AccuracyCheckJob:
                 and len(host) == len(args)
                 and all(
                     a.shape == b.shape and a.dtype == b.dtype
-                    for a, b in zip(args, host, strict=True)
+                    for a, b in zip(args, map(_baseline_tensor, host), strict=True)
                 )
             ):
                 # Check every argument, even an input the baseline never wrote.
@@ -794,7 +819,7 @@ class AccuracyCheckJob:
                 # see exactly the same values, strides and chunk boundaries.
                 try:
                     for actual, ref in zip(args, host, strict=True):
-                        self._check(actual, _restore_view(ref, device))
+                        self._check(actual, _restore_reference(ref, device))
                 except AssertionError as error:
                     # torch.testing can keep the failed pair alive through
                     # a traceback cycle, costing the next candidate a view.
