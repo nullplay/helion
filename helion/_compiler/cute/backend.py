@@ -3805,9 +3805,11 @@ class CuteBackend(Backend):
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .autotune.heuristics import CuteResidentReductionHeuristic
         from .q4_kv_attention import check_q4_views_follow_their_storage
 
         check_q4_views_follow_their_storage(bound, args)
+        CuteResidentReductionHeuristic.promote_for_reduced_carry(bound, args)
 
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
@@ -4617,6 +4619,7 @@ class CuteBackend(Backend):
             "_cute_resident_load_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_load_vector",
             "_cute_resident_store_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_store_vector",
             "_cute_resident_copy_async": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async",
+            "_cute_resident_copy_within": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_within",
             "_cute_resident_sums": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums",
             "_cute_resident_sums_disjoint": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums_disjoint",
             "_cute_try_paired_sum_cast": "from helion.runtime.cute.paired_sum import try_paired_sum_cast as _cute_try_paired_sum_cast",
