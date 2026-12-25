@@ -120,6 +120,7 @@ from .emitters.lane_packets import _cute_register_tile_unroll_vec_hoist
 from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import cute_is_byte_word_packet
+from .emitters.lane_packets import tile_packet_extent
 from .emitters.memory_access import AccessSite
 from .emitters.memory_access import CuteSubscriptResolution
 from .emitters.memory_access import _cute_access_regions
@@ -9544,7 +9545,8 @@ def _cute_vector_load_ctx(
             # path correctly by requiring ``numel % V == 0`` so partial-vec
             # straddles are impossible.  A jagged axis has no static extent
             # and stays scalar.
-            if not env.block_sizes[inner_block_id].known_multiple(vec_width):
+            numel = tile_packet_extent(state, inner_block_id)
+            if numel is None or not env.known_multiple(numel, vec_width):
                 return None
         if not _cute_tile_start_is_multiple(state, inner_block_id, vec_width):
             # A tile from column 1 would read and write every packet one
