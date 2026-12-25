@@ -83,6 +83,8 @@ if TYPE_CHECKING:
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import Scheduler
 
+    from .codegen.scheduling import HelionScheduling
+
 
 # The reductions that keep Triton's rule for a persistent rdim
 # (should_use_persistent_reduction()): a matmul's dot, whose K loop accumulates
@@ -570,6 +572,76 @@ def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
     return False
 
 
+@dataclasses.dataclass
+class SplitReindex:
+    """The two loop orders for one candidate pointwise -> split fusion."""
+
+    score: FusionScore
+    before: list[tuple[SchedulerNode, tuple[Any, ...]]]
+    after: list[tuple[SchedulerNode, tuple[Any, ...]]]
+
+    @staticmethod
+    def install(
+        pointwise: BaseSchedulerNode,
+        states: list[tuple[SchedulerNode, tuple[Any, ...]]],
+    ) -> None:
+        for sn, state in states:
+            sn.restore_loop_state(state)
+        if isinstance(pointwise, FusedSchedulerNode):
+            pointwise.group = states[0][0].group
+            refresh_group_node_dependencies(pointwise)
+
+
+def sibling_split_bytes(
+    scheduler: Scheduler,
+    backend: HelionScheduling,
+    pointwise: BaseSchedulerNode,
+    reduction: SchedulerNode,
+) -> int:
+    """Bytes that joining a compatible split saves beyond the output read.
+
+    For y = x * x.sum(-1, keepdim=True), return y, y.sum(0), x.sum(0),
+    attaching y to the first sum leaves two split kernels reading y and
+    x. Attaching y to its split can share the load of x with x.sum(0):
+        tmp0 = in0[tile_y, tile_r, tile_x]
+        acc = acc + torch.sum(tmp0, -2)
+        tmp2 = tmp0 * tmp1.reshape([tile_y, tile_r, 1])
+        out0[tile_y, tile_r, tile_x] = tmp2
+        acc1 = acc1 + torch.sum(tmp2, -2)
+    Count each such input once, in the reindexed layout. With no sibling
+    x.sum(0), the split would have to read x again to compute y.
+    """
+    if not pointwise.unmet_dependencies:
+        return 0
+    if backend.split_readers is None:
+        readers: dict[tuple[Any, MemoryDep], list[SchedulerNode]] = {}
+        for node in scheduler.name_to_node.values():
+            if (
+                isinstance(node, SchedulerNode)
+                and isinstance(node.node, ComputedBuffer)
+                and node.node._split_size is not None
+                and node.is_reduction()
+            ):
+                for read in node.read_writes.reads:
+                    if isinstance(read, MemoryDep):
+                        readers.setdefault((node.group, read), []).append(node)
+        backend.split_readers = readers
+    names = pointwise.get_operation_names() | reduction.get_operation_names()
+    return sum(
+        scheduler.dep_size_hint(dep)
+        for dep in pointwise.read_writes.reads
+        if isinstance(dep, MemoryDep)
+        and dep not in reduction.read_writes.reads
+        and any(
+            (other := scheduler.get_fused_node(sn)).group == reduction.group
+            and dep in other.read_writes.reads
+            and not names & other.ancestors
+            and not other.get_operation_names() & reduction.ancestors
+            for sn in backend.split_readers.get((reduction.group, dep), ())
+        )
+    )
+
+
 def reindex_onto_reduction(
     scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> int:
@@ -577,11 +649,9 @@ def reindex_onto_reduction(
     a reduction it shares a buffer with, when both access the buffer once per
     element in different orders, so that the two fuse; the bytes the fusion
     then saves (Scheduler.score_fusion_memory()), or 0 when it declines. The
-    scheduler asks can_fuse() of every candidate pair, and keeps the loops
-    of a pair it accepts whether or not it fuses it later: a pointwise node
-    that no reduction takes gets its own loops back before it is emitted
-    (restore_unfused_reindex()), where its kernel would otherwise walk the
-    reduction's order, the r of each split innermost.
+    scheduler needs the new loops for its dependency check. Restore the
+    original loops after that check (HelionScheduling.can_fuse_vertical()),
+    keeping the score and the new loops for this pair alone until fuse().
 
     The first kernel of a split sum over r reads the [x, r] buffer a pointwise
     node writes in an order of its own: the SiLU backward that writes the
@@ -658,9 +728,7 @@ def reindex_onto_reduction(
         and reduction.node._split_size is not None
     ):
         return 0
-    # The reindex sticks once the pair passes can_fuse(), which the scheduler
-    # asks of every candidate pair before it picks one: a pointwise node that
-    # reads another pointwise node's output, not yet fused with it, keeps its
+    # A pointwise node that reads another pointwise node's output keeps its
     # loops, which that fusion needs. Reindexed onto a split mean's first
     # kernel, the SiLU of a BatchNorm's output y = silu(bn(x)) (y read by the
     # mean) fused with the split instead of with bn, and bn's fp32 output was
@@ -779,12 +847,14 @@ def reindex_onto_reduction(
     score = scheduler.score_fusion_memory(node1, node2)
     if score <= 0:
         return restore()
-    names = frozenset(pointwise.get_operation_names())
-    for sn, state in states:
-        # The loops before the first reindex of the node, kept until a
-        # reduction takes it or its kernel is emitted
-        # (restore_unfused_reindex()).
-        _UNFUSED_REINDEX.setdefault(sn, (names, state))
+    backend = cast("HelionScheduling", scheduler.get_backend(device))
+    ranking = cast("FusionScore", InductorChoices.score_fusion(scheduler, node1, node2))
+    sibling = sibling_split_bytes(scheduler, backend, pointwise, reduction)
+    backend.split_reindexes[node1, node2] = SplitReindex(
+        dataclasses.replace(ranking, memory_score=ranking.memory_score + sibling),
+        states,
+        [(sn, sn.snapshot_loop_state()) for sn in snodes],
+    )
     return score
 
 
@@ -3006,6 +3076,17 @@ class HelionChoices(InductorChoices):
             and holds_reduction_prologue(node1, node2)
         ):
             return False
+        if (
+            inductor_config.cuda_backend == "helion"
+            and not node1.is_reduction()
+            and node2.is_reduction()
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+        ):
+            # After discovery Inductor checks the surviving groups again.
+            # This time the loops may already match without a reindex.
+            backend = cast("HelionScheduling", scheduler.get_backend(device))
+            backend.split_reindexes.pop((node1, node2), None)
         if HelionChoices.mix_order_reductions(node1, node2):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
@@ -3049,6 +3130,16 @@ class HelionChoices(InductorChoices):
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
         score only (reduce_matmul_side_output())."""
+        if (
+            inductor_config.cuda_backend == "helion"
+            and not node1.is_reduction()
+            and node2.is_reduction()
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+        ):
+            backend = cast("HelionScheduling", scheduler.get_backend(device))
+            if trial := backend.split_reindexes.get((node1, node2)):
+                return trial.score
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
