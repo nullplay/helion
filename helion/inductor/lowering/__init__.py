@@ -14,6 +14,7 @@ import functools
 
 from torch._inductor import lowering as inductor_lowering
 
+from ..fx_passes.explicit_casts import lowering_of_explicit_cast
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
@@ -27,6 +28,8 @@ from .padded_softmax import lowering_of_padded_softmax
 from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
+from .scatter import INDEX_PUT
+from .scatter import lowering_of_index_put
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
 from .transposed_pads import PAD
@@ -36,8 +39,8 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 
 def register_lowerings() -> None:
-    """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.constant_pad_nd, of
+    """Replace the user_lowerings entry of aten.scatter_add, the INDEX_PUT
+    overloads, each reduction of REDUCTIONS, aten.constant_pad_nd,
     prims.convert_element_type, of prepare_softmax_online and of
     aten.div (Tensor, Tensor_mode, Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
@@ -45,14 +48,21 @@ def register_lowerings() -> None:
     permute its input twice, which undoes a swap of two dims, the
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
     first, then the transposed pads; online softmax records its scores for
-    it; a division by an online softmax's sum multiplies by its
-    reciprocal. Float floor division takes out the remainder first and
-    truncating tensor division rounds the quotient before truncation."""
+    it; a downcast that the program asks for rounds; a division by an online
+    softmax's sum multiplies by its reciprocal. Float floor division takes out
+    the remainder first and truncating tensor division rounds the quotient
+    before truncation."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
+        *((op, functools.partial(lowering_of_index_put, op)) for op in INDEX_PUT),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
-        (CONVERT, lowering_of_complex_conversion),
+        (
+            CONVERT,
+            lambda replaced: lowering_of_explicit_cast(
+                lowering_of_complex_conversion(replaced)
+            ),
+        ),
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),

@@ -789,6 +789,56 @@ def _cute_vector_atomic_site(
         state, _cute_atomic_indexed_blocks(state, index)
     ):
         return False
+    # A reduction over x[i, :] can write its result to out[ids[i], :].
+    # The contiguous lane axis is a slice or part of a flat address, not a
+    # grid tile. Leave the real atomic in the body for barrier and ownership
+    # analysis until the final reduction sweep has been formed. Only then
+    # can persistent_branch_vec check the packet's guard and aliasing.
+    from ..reduction_strategy import LoopedReductionStrategy
+    from ..reduction_strategy import PersistentReductionStrategy
+    from .memory_ops import _cute_lane_strategy
+    from .memory_ops import _persistent_vec_is_exact_aligned
+    from .packet_access import REDUCTION_ATOMIC_PACKET
+
+    widths = (
+        _CUTE_VECTOR_ATOMIC_WIDTHS
+        if target.dtype is torch.float32
+        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
+    )
+    for bid, ctx in state.device_function.lane_contexts.items():
+        if ctx.vec_lane_var is None:
+            continue
+        strategy = _cute_lane_strategy(state, bid)
+        if not isinstance(
+            strategy, (LoopedReductionStrategy, PersistentReductionStrategy)
+        ):
+            continue
+        # An exported unversioned binding can be called at another base
+        # residue. Only a compiler allocation retains its proven alignment.
+        if (
+            env.config_spec.unversioned_aot_code
+            and not env.tensor_storage_is_compiler_allocated(target)
+        ):
+            continue
+        # An aligned destination may be wider than the indexed extent:
+        # out[i, :127] in a 128-wide tensor still has a three-lane tail.
+        if (
+            isinstance(strategy, LoopedReductionStrategy)
+            and strategy._mask_var is not None
+            and not strategy._cute_reduction_chunk_uniform_mask
+        ):
+            continue
+        width = strategy._cute_reduction_vec_width
+        if width in widths and _persistent_vec_is_exact_aligned(
+            state, strategy, index_exprs, target, width
+        ):
+            setattr(
+                atomic_expr,
+                REDUCTION_ATOMIC_PACKET,
+                (ctx.vec_lane_var, width, _CUTE_VECTOR_ATOMIC_HELPERS[target.dtype]),
+            )
+            return False
+
     lane_axes = [
         (pos, block_id)
         for pos, idx in enumerate(index)
@@ -804,11 +854,7 @@ def _cute_vector_atomic_site(
     if context is None:
         return False
     vec_width = context.vec_width
-    if vec_width not in (
-        _CUTE_VECTOR_ATOMIC_WIDTHS
-        if target.dtype is torch.float32
-        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
-    ):
+    if vec_width not in widths:
         return False
     base_index_var = context.base_index_var
     lane_body = context.lane_body
