@@ -786,6 +786,8 @@ class CuteLaneState:
     # Original schedule induction variables. Rewrite their Int64 ranges only
     # after the footprint and vector-tail passes have seen the logical loop.
     wide_pid_loops: set[str] = dataclasses.field(default_factory=set)
+    # Static axes of the shared tile dispatch, computed once for all roots.
+    sibling_grid_axes: frozenset[int] | None = None
     # Physical (axis, thread extent) for grid index/base assignments.
     # The launcher consults only names that survive final AST lowering;
     # this does not depend on blocked/strided index-expression spelling.

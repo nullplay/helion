@@ -141,6 +141,7 @@ CuteAffineScanScheduleLiteral = Literal[
     "direct_m16n16_v1",
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
+CuteReductionRowValuesLiteral = Literal["stage", "register"]
 CutePdlReleaseLiteral = Literal[
     "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
@@ -213,6 +214,7 @@ class Config(Mapping[str, object]):
         cute_accumulate_stores: bool | None = None,
         cute_staged_store: bool | None = None,
         cute_staged_load: bool | None = None,
+        cute_matrix_transpose: bool | None = None,
         cute_wide_packet_hints: bool | None = None,
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
@@ -229,6 +231,7 @@ class Config(Mapping[str, object]):
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
         cute_reduction_pipeline_depth: int | None = None,
+        cute_reduction_row_values: CuteReductionRowValuesLiteral | None = None,
         cute_host_paired_sum: CuteHostPairedSumLiteral | None = None,
         num_warps: int | None = None,
         num_stages: int | None = None,
@@ -818,6 +821,15 @@ class Config(Mapping[str, object]):
                 than a store (bf16, fp16, fp32, int16 or int32 loads), without
                 a matmul, and elsewhere rejected (an explicit False is
                 dropped).
+            cute_matrix_transpose: With ``cute_staged_load``, read a strip
+                from shared memory as aligned packets along the input axis
+                or with ``ldmatrix`` along the output axis. Offered when a
+                full-tile fp16 or bf16 load feeds a full-tile pointwise store.
+                Also allows staging a contiguous plane as a box of rows or
+                a masked batch whose pitch is not a whole number of rows.
+                These boxes can use scalar shared reads when the thread
+                layout fits neither strip. Masks still apply per element.
+                Off when omitted or when ``cute_staged_load`` is off.
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets
                 (``cute_vector_widths`` 8 for fp32, 16 for bf16/fp16) through
@@ -1185,6 +1197,12 @@ class Config(Mapping[str, object]):
                 the proved CuTe pipelined resident-reduction schedule. Defaults
                 to 2. Depth 4 prefetches three row groups ahead and requires
                 enough shared memory for all four slots and reduction scratch.
+            cute_reduction_row_values: Where the pipelined resident-reduction
+                schedule keeps a row's own values (its mean or scale, one
+                element a row) until the row runs. ``"stage"`` (the default)
+                has one thread copy them to shared memory beside the row;
+                ``"register"`` has every thread load them ahead into
+                registers, which the features' copies do not wait for.
             cute_host_paired_sum: Fuse a proved host FP32 sum(0)/cast pair or
                 terminal sum/cast. ``"off"`` (the default) retains Torch calls;
                 ``"mapped"`` and ``"narrow"`` change independent-column
@@ -1374,6 +1392,7 @@ class Config(Mapping[str, object]):
             "cute_accumulate_stores": cute_accumulate_stores,
             "cute_staged_store": cute_staged_store,
             "cute_staged_load": cute_staged_load,
+            "cute_matrix_transpose": cute_matrix_transpose,
             "cute_wide_packet_hints": cute_wide_packet_hints,
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
@@ -1390,6 +1409,7 @@ class Config(Mapping[str, object]):
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,
             "cute_reduction_pipeline_depth": cute_reduction_pipeline_depth,
+            "cute_reduction_row_values": cute_reduction_row_values,
             "cute_host_paired_sum": cute_host_paired_sum,
             "num_warps": num_warps,
             "num_stages": num_stages,

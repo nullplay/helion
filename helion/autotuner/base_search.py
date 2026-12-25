@@ -2428,6 +2428,9 @@ class PopulationBasedSearch(BaseSearch):
     # learned in ``_settle_benchmarked_members``, by such a search alone).
     _defending_default: Config | None = None
     _defending_source: str | None = None
+    # As for the default, remember the code of each previous winner when a
+    # search times that code under only one of several equivalent configs.
+    _defending_winners: ConfigCache[str | None] | None = None
 
     # ``Backend.autotune_short_kernel_below_us`` of the kernel's backend, read
     # at construction: a search whose initial population's best config reads
@@ -2548,10 +2551,35 @@ class PopulationBasedSearch(BaseSearch):
     def _defending_finalists(self) -> int:
         """Finalists that run the final selection's rounds whatever their
         rank, beyond the best pinned seed and the incumbent
-        (``FinalSelectionConfig.finalists``): the one finalist that stands
-        for a defending default's kernel (``_run_final_selection`` takes the
-        best ranked)."""
-        return 0 if self._defending_default is None else 1
+        (``FinalSelectionConfig.finalists``): at most one for a defending
+        default and one per previous winner the cache supplied."""
+        return int(self._defending_default is not None) + len(
+            self._defending_winners or ()
+        )
+
+    def _previous_winner_indices(
+        self, finalists: Sequence[PopulationMember], ranked: Sequence[int]
+    ) -> list[int]:
+        """One live representative of each previous winner, in screen order."""
+        winners = self._defending_winners
+        if not winners:
+            return []
+        configs = ConfigSet(c for c, source in winners.items() if source is None)
+        sources = {source for source in winners.values() if source is not None}
+        representatives = []
+        for index in ranked:
+            member = finalists[index]
+            if member.config in configs:
+                configs.remove(member.config)
+            elif sources:
+                source = self.config_spec.backend.generated_source_hash(member.fn)
+                if source is None or source not in sources:
+                    continue
+                sources.remove(source)
+            else:
+                continue
+            representatives.append(index)
+        return representatives
 
     def _resolve_defending_default(self) -> Config | None:
         """The config the kernel runs without autotuning, in the normalized
@@ -3138,6 +3166,13 @@ class PopulationBasedSearch(BaseSearch):
                 source = self.config_spec.backend.generated_source_hash(member.fn)
                 if source is not None:
                     self._defending_source = source
+        winners = self._defending_winners
+        if collapse and winners:
+            for member in members:
+                if member.config in winners:
+                    source = self.config_spec.backend.generated_source_hash(member.fn)
+                    if source is not None:
+                        winners[member.config] = source
         aliases = []
         for member in members:
             if self._retire_if_faulted(member):
@@ -6412,6 +6447,7 @@ class PopulationBasedSearch(BaseSearch):
         across rounds decides (see ``FinalSelectionConfig``). The kernel of
         a promoted default runs the rounds too, where the backend asks and
         a live finalist stands for it (``_stands_for_defending_default``).
+        A live finalist for each cached winner runs those same rounds.
         When the selection's L2 regime calls for a second one
         (``final_selection_second_regime``), the finalists tied within
         ``policy.tie_tolerance`` of the best median (every complete finalist
@@ -6706,6 +6742,12 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 if defender is not None and defender not in survivors:
                     survivors.append(defender)
+                # With A -> B replaced by A' -> B, the winner for B can
+                # screen behind another pin but beat it over the rounds.
+                # Defend each previous winner, not just the best of the pins.
+                for index in self._previous_winner_indices(finalists, ranked):
+                    if index not in survivors:
+                        survivors.append(index)
                 # So does a releasing twin (``_releasing_twins``): it is there
                 # for the preference band, which reads it in the rounds.
                 for twin in twins:

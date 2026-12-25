@@ -46,6 +46,7 @@ from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import _cute_unroll_vec_load_expr
 from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import PERSISTENT_BRANCH_VEC_STORE
+from .packet_access import REDUCTION_ATOMIC_PACKET
 from .packet_access import call_write_roots
 from .packet_access import fragment_writes
 from .packet_access import match_packet_access
@@ -209,7 +210,10 @@ def _freeze_definition(
 
 
 def _needed_definition_names(
-    statements: list[ast.stmt], required_names: set[str]
+    statements: list[ast.stmt],
+    required_names: set[str],
+    *,
+    assignments: Sequence[ast.stmt] | None = None,
 ) -> set[str]:
     """Close the requested names over all possible assignment dependencies."""
     dependencies: dict[str, set[str]] = {}
@@ -219,6 +223,10 @@ def _needed_definition_names(
         # absent from the requested expressions. Their referents are needed by
         # the normal invalidation below, e.g. alias = source; alias[0] = value.
         needed.update(_mutated_value_roots(statement))
+    # A nested address can read a local alias of an enclosing name. Include
+    # every version of those assignments, but walk for mutations only from
+    # the top-level statements above, not again from each nested statement.
+    for statement in statements if assignments is None else assignments:
         for name, value in _single_name_definitions([statement]).items():
             dependencies.setdefault(name, set()).update(
                 ReadWrites.from_ast(value).reads
@@ -564,18 +572,25 @@ def _plain_scalar_store_pointer(call: ast.Call) -> ast.expr | None:
 def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
     """Select addresses and their predicates, never unrelated value arithmetic."""
     names: set[str] = set()
+    assignments: list[ast.Assign] = []
 
-    def visit(node: ast.AST, guards: tuple[ast.expr, ...]) -> None:
+    def visit(node: ast.AST) -> bool:
+        """Collect each guard once, if either arm accesses scalar memory."""
+        access = False
         if isinstance(node, (ast.If, ast.IfExp)):
-            visit(node.test, guards)
+            test_access = visit(node.test)
             branches = (
                 [*node.body, *node.orelse]
                 if isinstance(node, ast.If)
                 else [node.body, node.orelse]
             )
             for child in branches:
-                visit(child, (*guards, node.test))
-            return
+                access |= visit(child)
+            if access:
+                names.update(names_read(node.test))
+            return test_access or access
+        if isinstance(node, ast.Assign):
+            assignments.append(node)
         if isinstance(node, ast.For):
             names.update(names_read(node.iter))
         if isinstance(node, ast.Call):
@@ -584,25 +599,14 @@ def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
                 pointer = _plain_scalar_store_pointer(node)
             if pointer is not None:
                 names.update(names_read(pointer))
-                for guard in guards:
-                    names.update(names_read(guard))
+                access = True
         for child in ast.iter_child_nodes(node):
-            visit(child, guards)
+            access |= visit(child)
+        return access
 
     for statement in statements:
-        visit(statement, ())
-    # A nested address can refer to an enclosing definition through its local
-    # aliases. Close over every definition version before selecting each
-    # scope's snapshots; their ordinary write invalidation remains unchanged.
-    return _needed_definition_names(
-        [
-            node
-            for statement in statements
-            for node in ast.walk(statement)
-            if isinstance(node, ast.stmt)
-        ],
-        names,
-    )
+        visit(statement)
+    return _needed_definition_names(statements, names, assignments=assignments)
 
 
 def _memory_definition_snapshots(
@@ -613,10 +617,18 @@ def _memory_definition_snapshots(
 ) -> list[dict[str, ast.expr]] | None:
     """Freeze only the definitions needed by scalar addresses and their guards
     (``admit``: ``_definition_snapshots``'s)."""
+    # In ``if pid < end0: ... elif pid < end1: ...`` each else list
+    # contains just the next If. Only direct name assignments can add a
+    # local definition; don't scan the entire remaining chain at each arm.
+    local = _single_name_definitions(statements)
+    if not local or (needed := _memory_definition_names(statements)).isdisjoint(local):
+        return [{} for _ in statements]
+    # The closure already includes nested and top-level definitions.
     return _definition_snapshots(
         statements,
-        required_names=_memory_definition_names(statements),
-        admit=admit,
+        admit=lambda name, value: (
+            name in needed and (admit is None or admit(name, value))
+        ),
         written_aliases=written_aliases,
     )
 
@@ -1868,6 +1880,18 @@ class _BranchLocalPersistentVectorizer:
                 return name
 
     @staticmethod
+    def _atomic_packet(stmt: ast.stmt) -> tuple[str, int, str] | None:
+        if (
+            isinstance(stmt, ast.If)
+            and len(stmt.body) == 1
+            and all(isinstance(other, ast.Pass) for other in stmt.orelse)
+        ):
+            stmt = stmt.body[0]
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            return getattr(stmt.value, REDUCTION_ATOMIC_PACKET, None)
+        return None
+
+    @staticmethod
     def _store_marker(stmt: ast.stmt) -> ast.Call | None:
         if not isinstance(stmt, ast.Expr):
             return None
@@ -2008,6 +2032,8 @@ class _BranchLocalPersistentVectorizer:
         lane_var: str,
         lane_extent: int,
         definition_snapshots: list[dict[str, ast.expr]] | None,
+        *,
+        atomic_pointer: ast.expr | None = None,
     ) -> bool:
         """Whether sinking a store can cross an aliasing memory access.
 
@@ -2022,13 +2048,17 @@ class _BranchLocalPersistentVectorizer:
         (``_unsink_overwritten_stores``).  ``definition_snapshots`` are as for
         ``_has_aliasing_write_in_loop``.
         """
-        store_roots = self._pointer_roots(store_marker.args[3])
+        # An atomic is still a real call, not a store marker. Do not use the
+        # store-to-store forwarding exceptions for a read-modify-write.
+        store_roots = self._pointer_roots(atomic_pointer or store_marker.args[3])
         if definition_snapshots is None:
             return True
         for access_index, stmt in enumerate(body):
             for node in _memory_load_calls(stmt):
                 loads, roots = self._load_roots(node)
                 if loads and self._may_alias(store_roots, roots):
+                    if atomic_pointer is not None:
+                        return True
                     # Sinking the store retains a preceding load's within-lane
                     # order. Matching exact lane mappings rule out only the
                     # cross-iteration dependence introduced by the sink.
@@ -2059,6 +2089,8 @@ class _BranchLocalPersistentVectorizer:
                     continue
                 written = call_write_roots(node, self._pointer_roots)
                 if written != frozenset() and self._may_alias(store_roots, written):
+                    if atomic_pointer is not None:
+                        return True
                     if _store_accesses_are_iteration_independent(
                         store_marker,
                         node,
@@ -2375,6 +2407,90 @@ class _BranchLocalPersistentVectorizer:
                         )
                         assert isinstance(stmt, ast.stmt)
 
+            # Preserve the atomic through placement. Only the final loop
+            # proves that the packet is complete and all its lanes share a
+            # guard. E.g. for a scatter into out[ids[i], :], instead of a
+            # scalar CAS loop per bf16 lane:
+            #     for lane in cutlass.range_constexpr(4):
+            #         updates.append(cutlass.BFloat16(v))
+            #     _cute_red_add_bf16_vec(base.llvm_ptr, updates)
+            packet = self._atomic_packet(stmt)
+            if packet is not None and packet[:2] == (lane_var, width):
+                from .lane_loops.barriers import is_barrier
+
+                atomic_stmt = stmt.body[0] if isinstance(stmt, ast.If) else stmt
+                assert isinstance(atomic_stmt, ast.Expr)
+                call = atomic_stmt.value
+                assert isinstance(call, ast.Call)
+                ptr = call.args[0]
+                predicate = stmt.test if isinstance(stmt, ast.If) else None
+                # Checking just the first and last lane is insufficient:
+                # where(keep, value, 0) may add on lanes 0 and 3 only.
+                # Admit only guards already uniform outside this V-loop,
+                # e.g. the last block's mask on the outer tile.
+                varying = all_local_writes | {self._canonical(lane_var)}
+                if (
+                    isinstance(ptr, ast.Attribute)
+                    and ptr.attr == "llvm_ptr"
+                    and (
+                        predicate is None
+                        or not any(
+                            self._canonical(name) in varying
+                            for name in names_read(predicate)
+                        )
+                    )
+                    and (
+                        base := _safe_base_pointer(
+                            ptr.value,
+                            definitions,
+                            lane_var,
+                            all_local_writes,
+                            None,
+                            self._canonical,
+                        )
+                    )
+                    is not None
+                    and not any(is_barrier(node) for node in ast.walk(loop))
+                    and not self._has_other_aliasing_access_in_loop(
+                        loop.body,
+                        call,
+                        stmt_index,
+                        lane_var,
+                        width,
+                        address_definitions(),
+                        atomic_pointer=ptr.value,
+                    )
+                ):
+                    values_name = self._fresh("_reduction_atomic_values")
+                    before.append(ast.parse(f"{values_name} = []").body[0])
+                    # The addend's keyword varies with the CuTe version.
+                    (value,) = (
+                        kw.value
+                        for kw in call.keywords
+                        if kw.arg not in ("sem", "scope")
+                    )
+                    append = ast.parse(f"{values_name}.append()", mode="eval").body
+                    assert isinstance(append, ast.Call)
+                    append.args = [value]
+                    stmt = ast.Expr(value=append)
+                    emit = ast.Expr(
+                        value=ast.Call(
+                            func=ast.Name(id=packet[2], ctx=ast.Load()),
+                            args=[
+                                ast.Attribute(
+                                    value=base, attr="llvm_ptr", ctx=ast.Load()
+                                ),
+                                ast.Name(id=values_name, ctx=ast.Load()),
+                            ],
+                            keywords=[],
+                        )
+                    )
+                    after.append(
+                        emit
+                        if predicate is None
+                        else ast.If(test=_clone_expr(predicate), body=[emit], orelse=[])
+                    )
+
             store_marker = self._store_marker(stmt)
             if store_marker is not None:
                 marker_block = _literal(store_marker.args[0], int)
@@ -2644,11 +2760,23 @@ class _BranchLocalPersistentVectorizer:
         for position, stmt in enumerate(body):
             if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
                 match = _SYNTHETIC_LANE_RE.fullmatch(stmt.target.id)
+                # A rolled sweep's name can have been uniquified: its
+                # suffix is not a block id. Match the recorded lane itself
+                # and admit no persistent load/store marker in that sweep.
+                rolled_atomic = (
+                    match is None
+                    and stmt.target.id.startswith("reduction_vec_lane_")
+                    and any(
+                        packet[0] == stmt.target.id
+                        for child in stmt.body
+                        if (packet := self._atomic_packet(child)) is not None
+                    )
+                )
                 extent = _range_extent(stmt)
-                if match is not None and extent is not None:
+                if (match is not None or rolled_atomic) and extent is not None:
                     before, loop, after = self._vectorize_loop(
                         stmt,
-                        int(match.group(1)),
+                        int(match.group(1)) if match is not None else -1,
                         extent,
                         partial(
                             _dominating_definitions,
@@ -2707,7 +2835,11 @@ def vectorize_branch_local_persistent_fragments(
     there, and their guards test a comparison that is one value for the
     chunk at its first lane (``_uniform_guard``)."""
     if not any(
-        isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER)
+        (isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER))
+        or (
+            isinstance(node, ast.Call)
+            and getattr(node, REDUCTION_ATOMIC_PACKET, None) is not None
+        )
         for stmt in body
         for node in ast.walk(stmt)
     ):

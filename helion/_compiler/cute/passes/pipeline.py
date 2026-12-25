@@ -647,10 +647,13 @@ def _finalize_shared_reduce_groups(s: _DeviceBodyState) -> None:
 
 
 def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
+    from .._ast_pass_utils import nontrivial_rename_names
+    from ..carry_unrolled_sweeps import carry_unrolled_sweeps
     from ..early_sweep_loads import copy_early_sweep_loads
     from ..early_sweep_loads import drop_unused_early_loads
     from ..fuse_rolled_sweeps import fuse_independent_rolled_sweeps
     from ..fuse_two_pass_loads import fuse_two_pass_loads
+    from ..fuse_two_pass_loads import held_in_registers
 
     ctx = s.ctx
     exact_thread_block_dims = ctx.exact_thread_block_dims
@@ -662,6 +665,16 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         s.kernel_body = fuse_independent_rolled_sweeps(
             s.kernel_body, rename_groups=ctx.rename_groups
         )
+    # A row held in registers whose lanes the trace unrolls: each sweep
+    # computes what no earlier one did, so the fuser below finds no load of
+    # its to cache.
+    carry_unrolled_sweeps(
+        s.kernel_body,
+        held=lambda loop: held_in_registers(loop, ctx.reload_modes),
+        tensors=ctx.tensor_dtypes_str_skip,
+        disjoint=ctx.proven_disjoint_tensor_pairs,
+        merged=nontrivial_rename_names(ctx.rename_groups),
+    )
     # A later sweep's load of an operand no reduction reads goes in the first
     # sweep too, where the fuser below caches it; a copy it does not cache is
     # removed again after it.
@@ -2099,6 +2112,40 @@ def _hoist_transposed_vector_loads(s: _KernelDefState) -> None:
     )
 
 
+def _sink_transposed_vector_stores(s: _KernelDefState) -> None:
+    from ..memory_ops import cute_tensor_base_is_aligned
+    from ..packet_store_policy import POLICY_PACKET_BYTES
+    from ..packet_store_policy import policy_flush_names
+    from ..sink_transposed_vector_stores import sink_transposed_vector_stores
+    from ..target_facts import widest_packet_bytes
+
+    ctx = s.ctx
+    renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+    flush_names = policy_flush_names(
+        ctx.config.cute_store_policy, ctx.target_device_capability, torch.version.cuda
+    )
+    s.definition.body = sink_transposed_vector_stores(
+        s.definition.body,
+        tensors=tensors,
+        base_aligned=lambda tensor, nbytes: cute_tensor_base_is_aligned(
+            ctx.env, tensor, nbytes
+        ),
+        proven_disjoint_tensor_pairs=disjoint,
+        proven_tensor_stride_values={
+            (renamed.get(name, name), dim): value
+            for (name, dim), value in ctx.proven_tensor_stride_values.items()
+        },
+        constexpr_values=ctx.constexpr_values,
+        # A policy's flush helpers write 16 bytes.
+        max_packet_bytes=POLICY_PACKET_BYTES
+        if flush_names
+        else widest_packet_bytes(ctx.env.config_spec.target_device_capability),
+        flush_names=flush_names,
+        new_var=ctx.new_var,
+    )
+
+
 def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
     from ..hoist_vector_broadcast_loads import hoist_vector_broadcast_loads
 
@@ -2111,6 +2158,18 @@ def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
         constexpr_values=ctx.constexpr_values,
         launch=_launch_extents(s),
         new_var=ctx.new_var,
+    )
+
+
+def _issue_vector_loads_first(s: _KernelDefState) -> None:
+    from ..vector_loads_first import issue_vector_loads_first
+
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+    s.definition.body = issue_vector_loads_first(
+        s.definition.body,
+        tensors=tensors,
+        proven_disjoint_tensor_pairs=disjoint,
+        new_var=s.ctx.new_var,
     )
 
 
@@ -2159,6 +2218,7 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
     renamed = s.ctx.rename_groups
     stage_cta_loads(
         s.definition.body,
+        matrix_transpose=bool(s.ctx.config.get("cute_matrix_transpose", False)),
         packet_policies={
             renamed.get(name, name): policy
             for name, policy in s.fn.cute_state.element_packet_policies.items()
@@ -2752,6 +2812,16 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED,),
     ),
     KernelDefPass(
+        "sink_transposed_vector_stores",
+        _always,
+        _sink_transposed_vector_stores,
+        # After ``hoist_transposed_vector_loads``: a store sunk first would
+        # stand outside the guard that pass proves over the whole nest.
+        # The packets it writes take ``cute_store_policy`` themselves
+        # (``lower_packet_store_policy`` ran).
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "guard_lanes",
         _config_flag("cute_guarded_lanes"),
         _guard_lanes,
@@ -2773,6 +2843,16 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # After ``guard_lanes`` so packet hoists and store staging stay intact;
         # before ``predicate_element_loads`` and ``hint_element_loads`` so the
         # hoisted plain/conditional scalar loads still receive cache policies.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "issue_vector_loads_first",
+        _always,
+        _issue_vector_loads_first,
+        # After the passes that turn a lane's loads and stores into packets:
+        # it takes the element loads they leave, and only beside a store.
+        # Before ``predicate_element_loads`` and ``hint_element_loads``, which
+        # rewrite the loads it moves where they stand.
         requires=(RENAMED,),
     ),
     KernelDefPass(
