@@ -10,6 +10,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+from collections import Counter
 import dataclasses
 import itertools
 import logging
@@ -32,6 +33,7 @@ from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
 from ....autotuner.config_fragment import EnumFragment
+from ....autotuner.config_fragment import ListOf
 from ....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from ....autotuner.config_spec import ReductionLoopSpec
 from ....autotuner.config_spec import _as_sequence
@@ -7426,6 +7428,78 @@ def pdl_fields(
     )
 
 
+@dataclasses.dataclass
+class _StreamPolicies(ListOf):
+    """Coalesce proposals, not the config slots: autotune_multi exchanges
+    the same per-load lists between contiguous and strided bindings.
+    """
+
+    reused: tuple[bool, ...]
+
+    def random(self) -> list[object]:
+        hints = {key: self.inner.random() for key in dict.fromkeys(self.reused)}
+        return [hints[key] for key in self.reused]
+
+    def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
+        assert isinstance(current, list) and len(current) == self.length
+        assert isinstance(self.inner, EnumFragment)
+        neighbors: list[object] = []
+        mixed = any(self.reused) and not all(self.reused)
+        for hint in self.inner._active_choices():
+            uniform = [hint] * self.length
+            if uniform != current:
+                neighbors.append(uniform)
+            if mixed:
+                for key in (True, False):
+                    move = [
+                        hint if reused == key else old
+                        for old, reused in zip(current, self.reused, strict=True)
+                    ]
+                    if move != current and move != uniform and move not in neighbors:
+                        neighbors.append(move)
+        return neighbors
+
+
+def _pointwise_load_policies(spec: ConfigSpec) -> ListOf:
+    """For sibling loops reading x[tile] and y[tile] on a shared block,
+    propose ["first", "first"], without also compiling ["first", ""] and
+    ["", "first"]. Retain separate moves for streams from repeated host
+    arguments: x[tile], y[tile], x[tile] can try ["last", "", "last"].
+    A tensor list has one host name, so its streams move together too.
+    """
+    policies = spec.load_eviction_policies
+    grid = spec.kernel_grid_fact
+    if not grid or len(grid.roots) < 2 or not spec.pointwise_facts:
+        return policies
+    axes = grid.roots[0].block_ids
+    if len(axes) != 1 or any(root.block_ids != axes for root in grid.roots):
+        return policies
+    roots = {root.root_graph_id for root in grid.roots}
+    loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+    if (
+        len(loads) != policies.length
+        or {load.graph_id for load in loads} != roots
+        or len({load.dtype for load in loads}) != 1
+        or any(
+            load.eviction_index != index
+            or load.subscript_block_ids != axes
+            or any(load.subscript_is_scalar)
+            or load.subscript_index_scales != (1,)
+            or (load.subscript_strides != (1,) and load.subscript_extents != (1,))
+            or load.reductions_fed
+            or load.loaded_index_block_ids
+            for index, load in enumerate(loads)
+        )
+    ):
+        return policies
+    uses = Counter(load.tensor_name for load in loads)
+    return _StreamPolicies(
+        policies.inner,
+        policies.length,
+        tuple(uses[load.tensor_name] > 1 for load in loads),
+    )
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7882,7 +7956,7 @@ def cute_flat_fields(
             config_spec.supports_config_key("load_eviction_policies")
             and config_spec.load_eviction_policies.length > 0
         ):
-            fields["load_eviction_policies"] = config_spec.load_eviction_policies
+            fields["load_eviction_policies"] = _pointwise_load_policies(config_spec)
         # Universal pid emission honors ``loop_orders`` and the
         # better order is shape-dependent. tcgen05 exposes the same
         # field from tcgen05_config.surface.flat_fields().

@@ -120,6 +120,7 @@ from .emitters.lane_packets import _cute_register_tile_unroll_vec_hoist
 from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import cute_is_byte_word_packet
+from .emitters.lane_packets import tile_packet_extent
 from .emitters.memory_access import AccessSite
 from .emitters.memory_access import CuteSubscriptResolution
 from .emitters.memory_access import _cute_access_regions
@@ -8307,7 +8308,7 @@ def _cute_accesses_ahead_of_site(
     ahead: Sequence[ast.AST],
     sites: Sequence[CuteTileVecStoreSite],
     tensor_names: set[str],
-    disjoint: set[frozenset[str]],
+    disjoint: Callable[[], set[frozenset[str]]],
 ) -> list[str]:
     """What the statements ``ahead`` of ``site`` in its lane body access
     that may be elements it stores, other than the element its own lane
@@ -8342,7 +8343,7 @@ def _cute_accesses_ahead_of_site(
     def shares(name: str) -> bool:
         return (
             name == site.tensor_name
-            or frozenset((name, site.tensor_name)) not in disjoint
+            or frozenset((name, site.tensor_name)) not in disjoint()
         )
 
     own = address(site)
@@ -8454,7 +8455,16 @@ def demote_reordered_tile_vec_stores(
     tensor_names = {
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
-    disjoint = device_function.proven_disjoint_tensor_pairs()
+    # In a simple copy the load is already above the lane loop:
+    #     packet = cute.arch.load(x.iterator + base, ...)
+    #     for v in cutlass.range_constexpr(width):
+    #         values.append(packet[v])
+    #     cute.arch.store(y.iterator + base, ...)
+    # Nothing in the loop reads another tensor next to the deferred store.
+    # Building all argument pairs here would still scan every sibling's
+    # pointers for each loop. Share one proof on demand, just for this scan:
+    # a later scan must validate its own arguments and storage again.
+    disjoint = functools.cache(device_function.proven_disjoint_tensor_pairs)
     if elementwise:
         for site in sites:
             index = next(
@@ -8484,7 +8494,7 @@ def demote_reordered_tile_vec_stores(
             ):
                 continue
             reason = component_group_refusal(
-                site, context, scope, tensor_names, disjoint, component_scope
+                site, context, scope, tensor_names, disjoint(), component_scope
             )
             if reason is None:
                 continue
@@ -8524,7 +8534,7 @@ def demote_reordered_tile_vec_stores(
                 name
                 for name in accessed
                 if name == site.tensor_name
-                or frozenset((name, site.tensor_name)) not in disjoint
+                or frozenset((name, site.tensor_name)) not in disjoint()
             )
             if not observers:
                 if not unnamed:
@@ -9544,7 +9554,8 @@ def _cute_vector_load_ctx(
             # path correctly by requiring ``numel % V == 0`` so partial-vec
             # straddles are impossible.  A jagged axis has no static extent
             # and stays scalar.
-            if not env.block_sizes[inner_block_id].known_multiple(vec_width):
+            numel = tile_packet_extent(state, inner_block_id)
+            if numel is None or not env.known_multiple(numel, vec_width):
                 return None
         if not _cute_tile_start_is_multiple(state, inner_block_id, vec_width):
             # A tile from column 1 would read and write every packet one
