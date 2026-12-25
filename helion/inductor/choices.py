@@ -70,7 +70,6 @@ from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
-from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
 
@@ -2853,9 +2852,8 @@ class HelionChoices(InductorChoices):
         other a sum or product in a float dtype, over enough data that the
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions (takes_mix_order_pair()): an rdim a factory names
-        (factory_names_rdim()) and a split of x that divides it
-        (mix_order_split()). Neither node may already be in a mix-order
+        conditions (takes_mix_order_pair()): static x and r, and an rdim a
+        factory names (factory_names_rdim()). Neither node may be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
         (holds_reduction_prologue()). can_fuse() checks the latter condition
@@ -2909,8 +2907,6 @@ class HelionChoices(InductorChoices):
         """Helion's conditions on a pair of candidates
         (mix_order_candidates()) that passes Inductor's check, as
         mix_order_reductions() lists them."""
-        device = node1.get_device()
-        assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
         if holds_reduction_prologue(node2 if contiguous is node1 else node1):
             return False
@@ -2918,8 +2914,8 @@ class HelionChoices(InductorChoices):
         return (
             isinstance(xnumel, sympy.Integer)
             and isinstance(rnumel, sympy.Integer)
+            and int(xnumel) > 0
             and factory_names_rdim(int(rnumel))
-            and mix_order_split(int(xnumel), device) is not None
         )
 
     @staticmethod

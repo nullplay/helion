@@ -631,8 +631,8 @@ class HelionScheduling(SIMDScheduling):
         of one [x, r] array (can_fuse_mix_order(), or
         HelionChoices.mix_order_reductions() before PyTorch 2.17):
         SIMDScheduling's codegen, with Helion's split of x (mix_order_split(),
-        a divisor of x, whose view [splits, split, r] the kernel indexes) in
-        place of its search over powers of two. The kernel tiles the splits
+        a [splits, split, r] view and a shorter one for any tail) in place
+        of its search over powers of two. The kernel tiles the splits
         (tile_y) and loops over the x of a split (tile_x), reading each rdim as
         one block; it sums the terms of the reduction over x across its split
         into a partial, which it writes to a workspace that the wrapper reduces
@@ -658,8 +658,6 @@ class HelionScheduling(SIMDScheduling):
         device = node.node1.get_device()
         assert device is not None
         split = mix_order_split(int(numel), device)
-        if split is None:
-            raise AssertionError(f"no split of an x of {numel}")
         with config.patch({"triton.mix_order_reduction_split_size": split}):
             super().codegen_mix_order_reduction(node)
 
@@ -782,19 +780,22 @@ class HelionScheduling(SIMDScheduling):
             )
             protected.update(added)
             try:
-                super()._codegen_node_schedule_body(node_schedule, kernel)
+                self._codegen_segments(node_schedule, helion_kernel)
             finally:
                 protected.difference_update(added)
             return
-        if helion_kernel.axis_segments is None:
+        self._codegen_segments(node_schedule, helion_kernel)
+
+    def _codegen_segments(self, node_schedule: list[Any], kernel: HelionKernel) -> None:
+        if kernel.axis_segments is None:
             super()._codegen_node_schedule_body(node_schedule, kernel)
             return
-        _, segments = helion_kernel.axis_segments
-        store_cache = dict(helion_kernel.cse.store_cache)
+        _, segments = kernel.axis_segments
+        store_cache = dict(kernel.cse.store_cache)
         for index, (start, end) in enumerate(segments):
-            helion_kernel.cse.store_cache.clear()
-            helion_kernel.cse.store_cache.update(store_cache)
-            with helion_kernel.pointwise_segment(start, end):
+            kernel.cse.store_cache.clear()
+            kernel.cse.store_cache.update(store_cache)
+            with kernel.pointwise_segment(start, end):
                 if index == 0:
                     super()._codegen_node_schedule_body(node_schedule, kernel)
                 else:
@@ -810,9 +811,9 @@ class HelionScheduling(SIMDScheduling):
                                 node.codegen(
                                     kernel.split_and_set_ranges(node.get_ranges())
                                 )
-                if helion_kernel.segment_loops:
+                if kernel.segment_loops:
                     # Its own top-level loop (HelionKernel.codegen_segment_loops()).
-                    helion_kernel.end_segment_loop(start, end)
+                    kernel.end_segment_loop(start, end)
 
     def create_kernel_choices(  # pyrefly: ignore [bad-override]
         self,
