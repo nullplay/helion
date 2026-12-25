@@ -65,6 +65,7 @@ from ..indexing_strategy import unit_tile_scalar_origin
 from ..indexing_strategy import value_dim_positions
 from ..lane_loop_context import lane_context
 from ..runtime_tensor_guards import _prepared_guard_source
+from ..runtime_tensor_guards import storage_query
 from ..utils import compute_slice_size
 from ..utils import indexed_dims
 from . import target_facts
@@ -120,6 +121,7 @@ from .emitters.lane_packets import _cute_register_tile_unroll_vec_hoist
 from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import cute_is_byte_word_packet
+from .emitters.lane_packets import tile_packet_extent
 from .emitters.memory_access import AccessSite
 from .emitters.memory_access import CuteSubscriptResolution
 from .emitters.memory_access import _cute_access_regions
@@ -946,6 +948,37 @@ def cute_tensor_base_mod16(
         if isinstance(offset, int):
             return (offset * tensor.dtype.itemsize) % 16
     return None
+
+
+def cute_update_has_own_base(tensor: torch.Tensor) -> bool:
+    """Whether an update packet may rely on the traced base alignment.
+
+    ``flat = storage[3:]`` and ``x = flat.as_strided(size, stride, 5)``
+    give x an absolute offset of five, not eight. Adding the offset to the
+    stand-in's input residue could emit a misaligned vector load/store or
+    red.global.add. Even a view of fresh storage can take its offset from
+    flat.storage_offset(), which the stand-in traces as zero. Require the
+    allocation itself or a direct versioned input, never a wrapper view.
+
+    Even ``x.as_strided_(x.size(), x.stride(), x.storage_offset() // 4)``
+    leaves the stand-in's metadata unchanged but moves offset 8 to 2 at
+    launch. It bumps the stand-in's version. Decline where that counter
+    is missing or changed, or opaque host code voided storage provenance.
+    See KNOWN_GAPS.md: cute-packet-base-proof-places-views-on-the-stand-in,
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace and
+    aot-export-serves-other-input-classes.
+    """
+    env = CompileEnvironment.current()
+    if (
+        torch.is_inference(tensor)
+        or tensor._version != 0
+        or env.tensor_storage_provenance(tensor) is None
+    ):
+        return False
+    return (
+        not env.config_spec.unversioned_aot_code
+        and env.tensor_input_source(tensor) is not None
+    ) or env.allocation_is_non_overlapping(tensor)
 
 
 def cute_tensor_base_is_aligned(
@@ -6082,6 +6115,7 @@ def _(state: CodegenState) -> ast.AST:
                 tensor_name=site.tensor_name,
                 vec_width=wrapper.vec_width,
                 dtype=tensor.dtype,
+                update_has_own_base=cute_update_has_own_base(tensor),
             )
         )
     elif store_uses_pointer and topk is None and not value_readdressed:
@@ -8307,7 +8341,7 @@ def _cute_accesses_ahead_of_site(
     ahead: Sequence[ast.AST],
     sites: Sequence[CuteTileVecStoreSite],
     tensor_names: set[str],
-    disjoint: set[frozenset[str]],
+    disjoint: Callable[[], set[frozenset[str]]],
 ) -> list[str]:
     """What the statements ``ahead`` of ``site`` in its lane body access
     that may be elements it stores, other than the element its own lane
@@ -8342,7 +8376,7 @@ def _cute_accesses_ahead_of_site(
     def shares(name: str) -> bool:
         return (
             name == site.tensor_name
-            or frozenset((name, site.tensor_name)) not in disjoint
+            or frozenset((name, site.tensor_name)) not in disjoint()
         )
 
     own = address(site)
@@ -8454,7 +8488,16 @@ def demote_reordered_tile_vec_stores(
     tensor_names = {
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
-    disjoint = device_function.proven_disjoint_tensor_pairs()
+    # In a simple copy the load is already above the lane loop:
+    #     packet = cute.arch.load(x.iterator + base, ...)
+    #     for v in cutlass.range_constexpr(width):
+    #         values.append(packet[v])
+    #     cute.arch.store(y.iterator + base, ...)
+    # Nothing in the loop reads another tensor next to the deferred store.
+    # Building all argument pairs here would still scan every sibling's
+    # pointers for each loop. Share one proof on demand, just for this scan:
+    # a later scan must validate its own arguments and storage again.
+    disjoint = functools.cache(device_function.proven_disjoint_tensor_pairs)
     if elementwise:
         for site in sites:
             index = next(
@@ -8484,7 +8527,7 @@ def demote_reordered_tile_vec_stores(
             ):
                 continue
             reason = component_group_refusal(
-                site, context, scope, tensor_names, disjoint, component_scope
+                site, context, scope, tensor_names, disjoint(), component_scope
             )
             if reason is None:
                 continue
@@ -8524,7 +8567,7 @@ def demote_reordered_tile_vec_stores(
                 name
                 for name in accessed
                 if name == site.tensor_name
-                or frozenset((name, site.tensor_name)) not in disjoint
+                or frozenset((name, site.tensor_name)) not in disjoint()
             )
             if not observers:
                 if not unnamed:
@@ -9544,7 +9587,8 @@ def _cute_vector_load_ctx(
             # path correctly by requiring ``numel % V == 0`` so partial-vec
             # straddles are impossible.  A jagged axis has no static extent
             # and stays scalar.
-            if not env.block_sizes[inner_block_id].known_multiple(vec_width):
+            numel = tile_packet_extent(state, inner_block_id)
+            if numel is None or not env.known_multiple(numel, vec_width):
                 return None
         if not _cute_tile_start_is_multiple(state, inner_block_id, vec_width):
             # A tile from column 1 would read and write every packet one
@@ -9873,6 +9917,7 @@ def _cute_record_sinkable_scalar_store(
         tensor_name=tensor_name,
         vec_width=wrapper.vec_width,
         dtype=tensor.dtype,
+        update_has_own_base=cute_update_has_own_base(tensor),
     )
 
 
@@ -10372,13 +10417,17 @@ def _cute_load_source_is_never_written(state: CodegenState) -> bool:
     from .register_loads import has_opaque_inline_asm
     from .register_loads import host_load_is_readonly
 
+    if state.fx_node is None:
+        return False
     env = CompileEnvironment.current()
     graphs = state.codegen.codegen_graphs
-    return (
-        state.fx_node is not None
-        and host_load_is_readonly(state.fx_node, env, graphs)
-        and not has_opaque_inline_asm(graphs)
-    )
+    # Emitting _cute_load_nc_l2_evict_first_16b(x.iterator + ..., ...)
+    # instead of cute.arch.load(...) requires checking x against every
+    # store and atomic. Validate the input storage matrix once for this
+    # scan, not once per write: the next scan can see different aliases.
+    with storage_query(env, allow_unbound=False):
+        readonly = host_load_is_readonly(state.fx_node, env, graphs)
+    return readonly and not has_opaque_inline_asm(graphs)
 
 
 def _cute_load_source_is_readonly(state: CodegenState) -> bool:
