@@ -56,6 +56,8 @@ from ..runtime.precompile_shim import cached_compile_failure_error
 from ..runtime.precompile_shim import make_precompiler
 from ..runtime.settings import _env_get_bool
 from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
+from .accuracy import DEFAULT_TOL
+from .accuracy import RoundoffLimits
 from .accuracy import assert_close as _assert_close
 from .accuracy import effective_fp8_accuracy
 from .accuracy import entirely_nan
@@ -63,6 +65,7 @@ from .accuracy import fp4_bytes
 from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
+from .accuracy import roundoff_limits
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
 from .benchmark_job import AccuracyCheckJob
@@ -1237,6 +1240,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # Class-level default: tests construct partially-initialized providers, so
     # the picklability flag must resolve even before setup()/__init__ set it.
     _args_unpicklable: bool = False
+    _output_roundoff: RoundoffLimits | None = None
+    _arg_roundoff: RoundoffLimits | None = None
     _faulted: _FaultedKernels | None = None
     _subprocess_wrapper_unloadable: bool = False
     # While ``_kernel_baseline`` computes the baseline: the errors of its
@@ -2068,6 +2073,39 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._warn_about_nan_baseline(
                 baseline_output, mutated_arg_idxs, baseline_post_args
             )
+            if (
+                self.settings.autotune_baseline_fn is None
+                and self.settings.autotune_baseline_atol is None
+                and self.settings.autotune_baseline_rtol is None
+            ):
+                new_args = ()
+                if not mutated_arg_idxs:
+                    baseline_post_args = ()  # Release the first clone before repeating.
+                self._output_roundoff = roundoff_limits(baseline_output)
+                self._arg_roundoff = roundoff_limits(
+                    baseline_post_args, mutated_arg_idxs
+                )
+                if (self._output_roundoff or self._arg_roundoff) and (
+                    self.kernel.env.process_group_name is None
+                    and self._last_baseline_config is not None
+                ):
+                    # Measure run-to-run variation (e.g. unordered atomic
+                    # additions) once, with the already compiled baseline.
+                    try:
+                        args = _clone_args(self.args, None)
+                        with _searching_candidates():
+                            fn = self.kernel.compile_config(
+                                self._last_baseline_config, allow_print=False
+                            )
+                        poison_cached_device_memory(self.kernel.env.device)
+                        repeat = fn(*args)
+                        synchronize_device()
+                        self._output_roundoff, self._arg_roundoff = (
+                            roundoff_limits(baseline_output, repeat=repeat),
+                            roundoff_limits(baseline_post_args, mutated_arg_idxs, args),
+                        )
+                    except torch.OutOfMemoryError:
+                        pass
         return baseline_output, mutated_arg_idxs, baseline_post_args
 
     def _baseline_mutations(self, new_args: Sequence[object]) -> list[int]:
@@ -2984,9 +3022,6 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         Returns:
             A tuple of (atol, rtol) to use for accuracy validation.
         """
-        # Default tolerance when not user-specified
-        DEFAULT_TOL = 1e-2
-
         # Get user-specified or default tolerances
         atol = self.settings.autotune_baseline_atol
         rtol = self.settings.autotune_baseline_rtol
@@ -4033,6 +4068,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     atol=self._effective_atol,
                     rtol=self._effective_rtol,
                     scale_atol_by_expected_rms=self._scale_atol,
+                    roundoff=self._output_roundoff,
                     fp8_accuracy=self._fp8_accuracy,
                 )
                 if os.getenv("CHECK_INPUT_ACCURACY", "1") == "1":
@@ -4056,6 +4092,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             atol=self._effective_atol,
                             rtol=self._effective_rtol,
                             scale_atol_by_expected_rms=self._scale_atol,
+                            roundoff=self._arg_roundoff,
                             fp8_accuracy=self._fp8_accuracy,
                         )
         except AssertionError as e:
@@ -5905,6 +5942,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             baseline_post_args_path=baseline_post_args_path,
             check_input_accuracy=os.getenv("CHECK_INPUT_ACCURACY", "1") == "1",
             primary_baseline_path=self._precompile_baseline_path,
+            output_roundoff=self._output_roundoff,
+            arg_roundoff=self._arg_roundoff,
         )
         try:
             return cast(

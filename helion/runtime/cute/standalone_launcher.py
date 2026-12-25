@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import shlex
 import struct as _standalone_struct
 import types
@@ -16,6 +17,7 @@ import cuda.bindings.driver as _standalone_cuda_driver
 # pyrefly: ignore [missing-import]
 from cuda.bindings.driver import CUstream  # noqa: F401  # Emitted wrapper annotation.
 import cutlass
+from cutlass._mlir import ir as _standalone_ir
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
@@ -27,15 +29,18 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 # Frozen copies of ``compile_cache.FULL_RANGE_DIVISION_COMPILE_OPTION``, of
-# the two division options a launch may name and of
-# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` (a test keeps the two
-# launchers' option handling equal).
+# the two division options a launch may name, of
+# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` and of
+# ``compile_cache.PTXAS_REGISTER_USAGE_COMPILE_OPTION`` and its names (a test
+# keeps the two launchers' option handling equal).
 _STANDALONE_DIVISION_OPTION = "nvvm-options=-prec-div=0"
 _STANDALONE_DIVISION_OPTIONS = (
     _STANDALONE_DIVISION_OPTION,
     "nvvm-options=-prec-div=1",
 )
 _STANDALONE_NO_CONTRACTION_OPTION = "nvvm-options=-fma=0"
+_STANDALONE_REGISTER_USAGE_OPTION = "--ptxas-options=--register-usage-level=3"
+_STANDALONE_REGISTER_USAGE_NAMES = ("register-usage-level", "regUsageLevel")
 _STANDALONE_LAUNCHES: dict[str, tuple[Any, ...]] = {}
 _STANDALONE_COMPILED: dict[tuple[str, int], Any] = {}
 # A frozen copy of ``helion._compiler.cute.dtypes.CUTLASS_POINTER_DTYPE_NAME``
@@ -252,6 +257,51 @@ def _standalone_ensure_cuda_context() -> None:
         raise RuntimeError(f"No CUDA context for a CuTe launch: {error}")
 
 
+def _standalone_spills(compiled: object) -> int:
+    """How many instructions of the compiled module's cubins save a register to
+    the stack or load it back because ptxas ran out of registers.
+
+    The ``.nv.info.<function>`` section of a cubin lists them, 8 bytes each,
+    in its attribute 0x55; ``nvdisasm -c`` marks the same instructions
+    ``(*"SpillRefill"*)``.  A local array of the kernel's own needs the stack
+    too and is not in the list."""
+    images: list[bytes] = []
+    string = _standalone_ir.StringAttr  # pyrefly: ignore[missing-attribute]
+    advance = _standalone_ir.WalkResult.ADVANCE  # pyrefly: ignore[missing-attribute]
+
+    def visit(op: Any) -> object:  # noqa: ANN401
+        if op.name == "llvm.mlir.global" and "value" in op.attributes:
+            value = op.attributes["value"]
+            if isinstance(value, string):
+                images.extend(value.value_bytes.split(b"\x7fELF")[1:])
+        return advance
+
+    module = getattr(compiled, "ir_module", None)
+    if module is not None:
+        module.operation.walk(visit)
+    unpack = _standalone_struct.unpack_from
+    spills = 0
+    for image in images:
+        # The section headers of an ELF64 image, and the one of their names.
+        elf = b"\x7fELF" + image
+        (table,) = unpack("<Q", elf, 0x28)
+        size, count, names = unpack("<HHH", elf, 0x3A)
+        sections = [
+            unpack("<IIQQQQ", elf, table + size * index) for index in range(count)
+        ]
+        for name, _, _, _, at, length in sections:
+            if not elf.startswith(b".nv.info.", sections[names][4] + name):
+                continue
+            end = at + length
+            while at < end:
+                form, attribute, value = unpack("<BBH", elf, at)
+                # ``value`` bytes follow an entry of form 4; others hold it.
+                at += 4 + (value if form == 4 else 0)
+                if attribute == 0x55:
+                    spills += value // 8
+    return spills
+
+
 def _standalone_compile(
     wrapper: object,
     launch_args: Sequence[object],
@@ -260,8 +310,9 @@ def _standalone_compile(
     tvm_ffi: bool = True,
 ) -> Callable[..., object]:
     """Compile under the options Helion's launcher compiles with: the FFI
-    bridge, and fp32 ``/`` as ``div.full.f32`` unless the kernel chose the
-    IEEE division (``helion.runtime.cute.compile_cache
+    bridge, fp32 ``/`` as ``div.full.f32`` unless the kernel chose the IEEE
+    division, and ptxas at register usage level 3 unless the kernel names a
+    level (``helion.runtime.cute.compile_cache
     .merge_default_compile_options`` names the same defaults for the cache
     key; a test keeps the two equal).  The DSL's option string has no
     spelling for a libNVVM option, so those go in as raw pass options, next
@@ -273,14 +324,27 @@ def _standalone_compile(
     first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
     an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
     contraction option (``-fma=0``) join in one value,
-    ``nvvm-options='-prec-div=0 -fma=0'``.
+    ``nvvm-options='-prec-div=0 -fma=0'``. It reads one ``--ptxas-options``
+    value as well, so the kernel's and the level join in one.
 
     ``tvm_ffi=False`` compiles without the FFI bridge, whether ``options``
     name it or not, and with every other option as above: the C entry point
     that ``export_to_c`` writes takes the launch's plain arguments (Helion's
     ahead-of-time C export, ``helion.experimental.cute_export``).  The DSL's
     ``CUTE_DSL_ENABLE_TVM_FFI`` environment variable still turns the bridge
-    on, over any option."""
+    on, over any option.
+
+    A kernel that spills registers is assembled again at ptxas's -O1, unless
+    its ptxas options name a level.  At -O2 and -O3 ptxas 13.4.59 can
+    overwrite a value that such a kernel still needs, here half of a pair:
+
+        LDL.LU.64 R10, [R1+0x20]                     // the pair R10, R11
+        LDL.LU R11, [R1]                             // another value, in R11
+        FMUL2 R14, R14.F32x2.HI_LO, R10.F32x2.HI_LO  // reads R10 and R11
+
+    The kernel then computes wrong values, the same ones in every launch.
+    -O1 is right on every config that was seen to fail
+    (``KNOWN_GAPS.md``, ``cute-ptxas-lost-spill``)."""
     tokens = shlex.split(options or "")
     if not tvm_ffi:
         tokens = [token for token in tokens if token != "--enable-tvm-ffi"]
@@ -288,7 +352,10 @@ def _standalone_compile(
         tokens.append("--enable-tvm-ffi")
     if not any(token in _STANDALONE_DIVISION_OPTIONS for token in tokens):
         tokens.append(_STANDALONE_DIVISION_OPTION)
+    if not any(name in (options or "") for name in _STANDALONE_REGISTER_USAGE_NAMES):
+        tokens.append(_STANDALONE_REGISTER_USAGE_OPTION)
     compile_options: list[object] = []
+    ptxas: list[str] = []
     division = []
     contraction = []
     remaining = iter(tokens)
@@ -302,7 +369,7 @@ def _standalone_compile(
         elif token == "--generate-line-info":
             compile_options.append(cute.GenerateLineInfo(True))
         elif token.startswith("--ptxas-options="):
-            compile_options.append(cute.PtxasOptions(token.partition("=")[2]))
+            ptxas.append(token.partition("=")[2])
         elif token == "--opt-level":
             level = next(remaining, "")
             if not level.isdecimal():
@@ -322,7 +389,16 @@ def _standalone_compile(
             division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
         )
     )
-    return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+
+    def build(*more: str) -> Callable[..., object]:
+        assembler = cute.PtxasOptions(" ".join((*ptxas, *more)))
+        return cute.compile[(*compile_options, assembler)](wrapper, *launch_args)
+
+    compiled = build()
+    named = re.search(r"(?:^|\s)(?:-O\d|--?opt-level)", " ".join(ptxas))
+    if named or not _standalone_spills(compiled):
+        return compiled
+    return build("-O1")
 
 
 def _default_cute_launcher(
