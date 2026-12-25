@@ -27,15 +27,18 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 # Frozen copies of ``compile_cache.FULL_RANGE_DIVISION_COMPILE_OPTION``, of
-# the two division options a launch may name and of
-# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` (a test keeps the two
-# launchers' option handling equal).
+# the two division options a launch may name, of
+# ``compile_cache.NO_FP_CONTRACTION_COMPILE_OPTION`` and of
+# ``compile_cache.PTXAS_REGISTER_USAGE_COMPILE_OPTION`` and its names (a test
+# keeps the two launchers' option handling equal).
 _STANDALONE_DIVISION_OPTION = "nvvm-options=-prec-div=0"
 _STANDALONE_DIVISION_OPTIONS = (
     _STANDALONE_DIVISION_OPTION,
     "nvvm-options=-prec-div=1",
 )
 _STANDALONE_NO_CONTRACTION_OPTION = "nvvm-options=-fma=0"
+_STANDALONE_REGISTER_USAGE_OPTION = "--ptxas-options=--register-usage-level=3"
+_STANDALONE_REGISTER_USAGE_NAMES = ("register-usage-level", "regUsageLevel")
 _STANDALONE_LAUNCHES: dict[str, tuple[Any, ...]] = {}
 _STANDALONE_COMPILED: dict[tuple[str, int], Any] = {}
 # A frozen copy of ``helion._compiler.cute.dtypes.CUTLASS_POINTER_DTYPE_NAME``
@@ -260,8 +263,9 @@ def _standalone_compile(
     tvm_ffi: bool = True,
 ) -> Callable[..., object]:
     """Compile under the options Helion's launcher compiles with: the FFI
-    bridge, and fp32 ``/`` as ``div.full.f32`` unless the kernel chose the
-    IEEE division (``helion.runtime.cute.compile_cache
+    bridge, fp32 ``/`` as ``div.full.f32`` unless the kernel chose the IEEE
+    division, and ptxas at register usage level 3 unless the kernel names a
+    level (``helion.runtime.cute.compile_cache
     .merge_default_compile_options`` names the same defaults for the cache
     key; a test keeps the two equal).  The DSL's option string has no
     spelling for a libNVVM option, so those go in as raw pass options, next
@@ -273,7 +277,8 @@ def _standalone_compile(
     first, so ``nvvm-options=-prec-div=0 nvvm-options=-fma=0`` would compile
     an fp32 ``/`` as the IEEE ``div.rn.f32``. The division and the
     contraction option (``-fma=0``) join in one value,
-    ``nvvm-options='-prec-div=0 -fma=0'``.
+    ``nvvm-options='-prec-div=0 -fma=0'``. It reads one ``--ptxas-options``
+    value as well, so the kernel's and the level join in one.
 
     ``tvm_ffi=False`` compiles without the FFI bridge, whether ``options``
     name it or not, and with every other option as above: the C entry point
@@ -288,7 +293,10 @@ def _standalone_compile(
         tokens.append("--enable-tvm-ffi")
     if not any(token in _STANDALONE_DIVISION_OPTIONS for token in tokens):
         tokens.append(_STANDALONE_DIVISION_OPTION)
+    if not any(name in (options or "") for name in _STANDALONE_REGISTER_USAGE_NAMES):
+        tokens.append(_STANDALONE_REGISTER_USAGE_OPTION)
     compile_options: list[object] = []
+    ptxas: list[str] = []
     division = []
     contraction = []
     remaining = iter(tokens)
@@ -302,7 +310,7 @@ def _standalone_compile(
         elif token == "--generate-line-info":
             compile_options.append(cute.GenerateLineInfo(True))
         elif token.startswith("--ptxas-options="):
-            compile_options.append(cute.PtxasOptions(token.partition("=")[2]))
+            ptxas.append(token.partition("=")[2])
         elif token == "--opt-level":
             level = next(remaining, "")
             if not level.isdecimal():
@@ -316,6 +324,7 @@ def _standalone_compile(
         raise ValueError(f"More than one division option: {options!r}")
     if len(contraction) > 1:
         raise ValueError(f"More than one contraction option: {options!r}")
+    compile_options.append(cute.PtxasOptions(" ".join(ptxas)))
     nvvm = [token.partition("=")[2] for token in (*division, *contraction)]
     compile_options.append(
         ExtraCompilerOpts(
