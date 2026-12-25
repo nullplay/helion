@@ -7426,6 +7426,49 @@ def pdl_fields(
     )
 
 
+def _pointwise_load_policies(spec: ConfigSpec) -> ConfigSpecFragment:
+    """Search one cache hint for equivalent streams on a shared grid axis.
+
+    For example, for two sibling loops reading x[tile] and y[tile] with
+    the same registered block, propose ["first", "first"] in one move.
+    ListOf also proposes ["first", ""] and ["", "first"]: a full descent
+    spends one compile per load per policy, even when the loads all stream
+    disjoint buffers the same way. Only the search changes; a saved config
+    with different hints still sets each load's own policy.
+    """
+    policies = spec.load_eviction_policies
+    grid = spec.kernel_grid_fact
+    if not grid or len(grid.roots) < 2 or not spec.pointwise_facts:
+        return policies
+    axes = grid.roots[0].block_ids
+    if len(axes) != 1 or any(root.block_ids != axes for root in grid.roots):
+        return policies
+    roots = {root.root_graph_id for root in grid.roots}
+    loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+    if (
+        len(loads) != policies.length
+        or {load.graph_id for load in loads} != roots
+        or len({load.tensor_name for load in loads}) != len(loads)
+        or len({load.dtype for load in loads}) != 1
+        or any(
+            load.subscript_block_ids != axes
+            or (load.subscript_strides != (1,) and load.accessed_numel != 1)
+            or load.reductions_fed
+            or load.loaded_index_block_ids
+            for load in loads
+        )
+    ):
+        return policies
+    policy = policies.inner
+    assert isinstance(policy, EnumFragment)
+    return EnumFragment(
+        tuple([hint] * policies.length for hint in policy.choices),
+        search_choices=tuple([hint] * policies.length for hint in policy.search_choices)
+        if policy.search_choices is not None
+        else None,
+    )
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7882,7 +7925,7 @@ def cute_flat_fields(
             config_spec.supports_config_key("load_eviction_policies")
             and config_spec.load_eviction_policies.length > 0
         ):
-            fields["load_eviction_policies"] = config_spec.load_eviction_policies
+            fields["load_eviction_policies"] = _pointwise_load_policies(config_spec)
         # Universal pid emission honors ``loop_orders`` and the
         # better order is shape-dependent. tcgen05 exposes the same
         # field from tcgen05_config.surface.flat_fields().
