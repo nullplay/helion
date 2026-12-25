@@ -789,6 +789,37 @@ def _cute_vector_atomic_site(
         state, _cute_atomic_indexed_blocks(state, index)
     ):
         return False
+    # A reduction over x[i, :] can write its result to out[ids[i], :].
+    # The contiguous lane axis is a slice or part of a flat address, not a
+    # grid tile. Leave the real atomic in the body for barrier and ownership
+    # analysis until the final reduction sweep has been formed. Only then
+    # can persistent_branch_vec check the packet's guard and aliasing.
+    from ..reduction_strategy import ReductionStrategy
+    from .memory_ops import _cute_lane_strategy
+    from .memory_ops import _persistent_vec_is_exact_aligned
+    from .packet_access import REDUCTION_ATOMIC_PACKET
+
+    for bid, ctx in state.device_function.lane_contexts.items():
+        if ctx.vec_lane_var is None:
+            continue
+        strategy = _cute_lane_strategy(state, bid)
+        if not isinstance(strategy, ReductionStrategy):
+            continue
+        width = getattr(strategy, "_cute_reduction_vec_width", 1)
+        if width in (
+            _CUTE_VECTOR_ATOMIC_WIDTHS
+            if target.dtype is torch.float32
+            else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
+        ) and _persistent_vec_is_exact_aligned(
+            state, strategy, index_exprs, target, width
+        ):
+            setattr(
+                atomic_expr,
+                REDUCTION_ATOMIC_PACKET,
+                (ctx.vec_lane_var, width, _CUTE_VECTOR_ATOMIC_HELPERS[target.dtype]),
+            )
+            return False
+
     lane_axes = [
         (pos, block_id)
         for pos, idx in enumerate(index)

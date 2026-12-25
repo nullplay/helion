@@ -25,6 +25,7 @@ from torch._inductor.ir import MutableBox
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
+from torch._inductor.ir import Scatter
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
@@ -621,7 +622,8 @@ def reindex_onto_reduction(
     pointwise node that writes or reads the buffer once per element in some
     order of its loops, a reduction that reads it once per element. That is
     what makes the reindex a bijection between their iterations. A pointwise
-    node that mutates or aliases a buffer keeps its loops too."""
+    node that mutates or aliases a buffer keeps its loops too, except for a
+    plain scatter to the very elements the reduction reads."""
     device = node1.get_device()
     if not (
         device is not None
@@ -653,9 +655,20 @@ def reindex_onto_reduction(
     # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
     # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
     # read its output back (GB300).
+    # A plain scatter can also forward an update into a whole reduction.
+    # Writing x[0, z, y, x] before summing x.view(Z, -1) over Z otherwise
+    # makes a second pass: x[tile_x] = tmp, then sum(x[:, tile_x], 0).
+    # Match the actual write below, not a shared input. memory_order()
+    # proves the store and the reduction read each visit every element once.
+    pointwise_store = (
+        isinstance(pointwise, SchedulerNode)
+        and isinstance(pointwise.node, ComputedBuffer)
+        and isinstance(pointwise.node.data, Scatter)
+        and pointwise.node.data.scatter_mode is None
+    )
     if not (
         isinstance(reduction.node, ComputedBuffer)
-        and reduction.node._split_size is not None
+        and (reduction.node._split_size is not None or pointwise_store)
     ):
         return 0
     # The reindex sticks once the pair passes can_fuse(), which the scheduler
@@ -676,7 +689,7 @@ def reindex_onto_reduction(
         if isinstance(producer, SchedulerNode) and not producer.is_reduction():
             return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
-    if pointwise.has_aliasing_or_mutation() or any(
+    if (pointwise.has_aliasing_or_mutation() and not pointwise_store) or any(
         sn._sizes != snodes[0]._sizes for sn in snodes
     ):
         return 0
@@ -712,7 +725,12 @@ def reindex_onto_reduction(
     )
     plan = None
     for name in common:
-        red_indices = body_indices(reduction, name, stores=False)
+        if pointwise_store and name not in pointwise.get_buffer_names():
+            continue
+        # After x.index_put_(), the dependence is on the mutation buffer
+        # but the loop body still loads x by its original name.
+        read = scheduler.mutation_real_name.get(name, name) if pointwise_store else name
+        red_indices = body_indices(reduction, read, stores=False)
         if not red_indices or any(i != red_indices[0] for i in red_indices):
             continue
         red_order = memory_order(red_indices[0], red_vars, red_ranges)

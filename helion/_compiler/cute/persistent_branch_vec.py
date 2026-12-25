@@ -46,6 +46,7 @@ from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import _cute_unroll_vec_load_expr
 from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import PERSISTENT_BRANCH_VEC_STORE
+from .packet_access import REDUCTION_ATOMIC_PACKET
 from .packet_access import call_write_roots
 from .packet_access import fragment_writes
 from .packet_access import match_packet_access
@@ -2008,6 +2009,8 @@ class _BranchLocalPersistentVectorizer:
         lane_var: str,
         lane_extent: int,
         definition_snapshots: list[dict[str, ast.expr]] | None,
+        *,
+        atomic_pointer: ast.expr | None = None,
     ) -> bool:
         """Whether sinking a store can cross an aliasing memory access.
 
@@ -2022,13 +2025,17 @@ class _BranchLocalPersistentVectorizer:
         (``_unsink_overwritten_stores``).  ``definition_snapshots`` are as for
         ``_has_aliasing_write_in_loop``.
         """
-        store_roots = self._pointer_roots(store_marker.args[3])
+        # An atomic is still a real call, not a store marker. Do not use the
+        # store-to-store forwarding exceptions for a read-modify-write.
+        store_roots = self._pointer_roots(atomic_pointer or store_marker.args[3])
         if definition_snapshots is None:
             return True
         for access_index, stmt in enumerate(body):
             for node in _memory_load_calls(stmt):
                 loads, roots = self._load_roots(node)
                 if loads and self._may_alias(store_roots, roots):
+                    if atomic_pointer is not None:
+                        return True
                     # Sinking the store retains a preceding load's within-lane
                     # order. Matching exact lane mappings rule out only the
                     # cross-iteration dependence introduced by the sink.
@@ -2059,6 +2066,8 @@ class _BranchLocalPersistentVectorizer:
                     continue
                 written = call_write_roots(node, self._pointer_roots)
                 if written != frozenset() and self._may_alias(store_roots, written):
+                    if atomic_pointer is not None:
+                        return True
                     if _store_accesses_are_iteration_independent(
                         store_marker,
                         node,
@@ -2375,6 +2384,78 @@ class _BranchLocalPersistentVectorizer:
                         )
                         assert isinstance(stmt, ast.stmt)
 
+            # Preserve the atomic through placement. Only the final loop
+            # proves that the packet is complete and all its lanes share a
+            # guard. E.g. for a scatter into out[ids[i], :], instead of a
+            # scalar CAS loop per bf16 lane:
+            #     for lane in cutlass.range_constexpr(4):
+            #         updates.append(cutlass.BFloat16(v))
+            #     _cute_red_add_bf16_vec(base.llvm_ptr, updates)
+            atomic_stmt = stmt
+            predicate = None
+            if (
+                isinstance(stmt, ast.If)
+                and len(stmt.body) == 1
+                and all(isinstance(other, ast.Pass) for other in stmt.orelse)
+            ):
+                atomic_stmt = stmt.body[0]
+                predicate = stmt.test
+            if (
+                isinstance(atomic_stmt, ast.Expr)
+                and isinstance(atomic_stmt.value, ast.Call)
+                and (
+                    packet := getattr(atomic_stmt.value, REDUCTION_ATOMIC_PACKET, None)
+                )
+                is not None
+                and packet[:2] == (lane_var, width)
+            ):
+                call = atomic_stmt.value
+                ptr = call.args[0]
+                assert isinstance(ptr, ast.Attribute) and ptr.attr == "llvm_ptr"
+                guards, bases = guards_and_bases(
+                    predicate, ptr.value, chunks=1, width=width, guarded=False
+                )
+                base = bases[0]
+                from .lane_loops.barriers import is_barrier
+
+                if (
+                    base is not None
+                    and not any(is_barrier(node) for node in ast.walk(loop))
+                    and not self._has_other_aliasing_access_in_loop(
+                        loop.body,
+                        call,
+                        stmt_index,
+                        lane_var,
+                        width,
+                        address_definitions(),
+                        atomic_pointer=ptr.value,
+                    )
+                ):
+                    values_name = self._fresh("_reduction_atomic_values")
+                    before.append(ast.parse(f"{values_name} = []").body[0])
+                    # atomic_ops emits the addend before sem. Its keyword
+                    # is called val or value depending on the CuTe version.
+                    value = call.keywords[0].value
+                    append = ast.parse(f"{values_name}.append()", mode="eval").body
+                    assert isinstance(append, ast.Call)
+                    append.args = [value]
+                    stmt = ast.Expr(value=append)
+                    # Keep the original call's ownership and region metadata.
+                    flush = cast("ast.Call", clone_ast(call))
+                    flush.func = ast.Name(id=packet[2], ctx=ast.Load())
+                    flush.args = [
+                        ast.Attribute(value=base, attr="llvm_ptr", ctx=ast.Load()),
+                        ast.Name(id=values_name, ctx=ast.Load()),
+                    ]
+                    flush.keywords = []
+                    emit = ast.Expr(value=flush)
+                    guard = guards[0]
+                    after.append(
+                        emit
+                        if guard is None
+                        else ast.If(test=guard, body=[emit], orelse=[])
+                    )
+
             store_marker = self._store_marker(stmt)
             if store_marker is not None:
                 marker_block = _literal(store_marker.args[0], int)
@@ -2644,6 +2725,15 @@ class _BranchLocalPersistentVectorizer:
         for position, stmt in enumerate(body):
             if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
                 match = _SYNTHETIC_LANE_RE.fullmatch(stmt.target.id)
+                if (
+                    match is None
+                    and stmt.target.id.startswith("reduction_vec_lane_")
+                    and any(
+                        getattr(node, REDUCTION_ATOMIC_PACKET, None) is not None
+                        for node in ast.walk(stmt)
+                    )
+                ):
+                    match = re.fullmatch(r"reduction_vec_lane_(\d+)", stmt.target.id)
                 extent = _range_extent(stmt)
                 if match is not None and extent is not None:
                     before, loop, after = self._vectorize_loop(
@@ -2707,7 +2797,11 @@ def vectorize_branch_local_persistent_fragments(
     there, and their guards test a comparison that is one value for the
     chunk at its first lane (``_uniform_guard``)."""
     if not any(
-        isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER)
+        (isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER))
+        or (
+            isinstance(node, ast.Call)
+            and getattr(node, REDUCTION_ATOMIC_PACKET, None) is not None
+        )
         for stmt in body
         for node in ast.walk(stmt)
     ):
