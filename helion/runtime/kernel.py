@@ -2910,6 +2910,9 @@ class OutputCodeOptions:
 
 
 class Kernel(Generic[_R]):
+    # Inductor marks the parameters receiving low-precision atomic adds.
+    _atomic_add_args: tuple[int, ...] = ()
+
     def __init__(
         self,
         fn: Callable[..., _R],
