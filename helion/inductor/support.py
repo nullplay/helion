@@ -165,21 +165,20 @@ UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32"
 ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
 
 
-def mix_order_split(xnumel: int, device: torch.device) -> int | None:
-    """The x indices of each split of a mix-order reduction over `xnumel` of
-    them (HelionScheduling.codegen_mix_order_reduction()), whose kernel tiles
-    the splits and loops over the x indices of each: a power of two from 16 to
-    128 that divides xnumel, the largest of those that leaves 8 splits per SM
-    if one does, as Inductor's Triton kernel picks; None if no such power
-    divides it. A split that divides xnumel gives the kernel a [splits, split,
-    r] view of each [x, r] tensor, in0[tile_y, tile_x, :]."""
+def mix_order_split(xnumel: int, device: torch.device) -> int:
+    """A power of two from 16 to 128, leaving 8 splits per SM where
+    possible, as Inductor's Triton kernel picks. Prefer a divisor so that
+    the whole kernel uses one [splits, split, r] view, in0[tile_y, tile_x, :].
+    If none divides x, keep the original target and give the last split
+    its own view (HelionKernel.split_x())."""
     splits = DeviceProperties.create(device).multi_processor_count * 8
-    split = min(max(last_power_of_2(xnumel // splits), 16), 128)
+    target = min(max(last_power_of_2(xnumel // splits), 16), 128)
+    split = target
     while split >= 16:
         if xnumel % split == 0:
             return split
         split //= 2
-    return None
+    return min(target, xnumel)
 
 
 def reduced_precision_reductions() -> dict[torch.dtype, tuple[bool, bool]]:
