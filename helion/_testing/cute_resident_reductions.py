@@ -90,6 +90,7 @@ def _rewrite(
     group_rows: int = 1,
     pipelined: bool = False,
     pipeline_depth: int = 2,
+    row_values: str = "stage",
     local_tree: bool = False,
     row_schedule: str = "batched",
     pack_output: bool = False,
@@ -122,6 +123,7 @@ def _rewrite(
             group_rows=group_rows,
             pipelined=pipelined,
             pipeline_depth=pipeline_depth,
+            row_values=row_values,
             row_schedule=row_schedule,
             pack_output=pack_output,
             local_tree=local_tree,
@@ -205,6 +207,9 @@ def _namespace() -> dict[str, object]:
 
     return {
         "_cute_resident_sums": lambda values, threads: values.copy(),
+        "_cute_resident_sums_disjoint": lambda values, threads, scratch, slot: (
+            values.copy()
+        ),
         "_cute_resident_copy_async": copy_async,
         "_cute_resident_load_vector": load_vector,
         "_cute_resident_store_vector": store_vector,
@@ -214,6 +219,13 @@ def _namespace() -> dict[str, object]:
             Float32=np.float32,
             range_constexpr=range,
             const_expr=lambda value: value,
+            utils=SimpleNamespace(
+                SmemAllocator=lambda: SimpleNamespace(
+                    allocate_tensor=lambda dtype, layout: _Tensor(
+                        np.empty(layout, dtype=dtype)
+                    )
+                )
+            ),
         ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(

@@ -44,6 +44,7 @@ from ...transposed_stores import transposed_accesses
 from ...transposed_stores import transposed_stores
 from ..search_surface import explicit_reduction_chunk
 from ..search_surface import guarded_lanes_offered
+from ..search_surface import matrix_transpose_offered
 from ..search_surface import predicated_element_loads_offered
 from .cute import _cached_sweep_values
 from .cute import _seq_config_list
@@ -313,6 +314,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         seeds: list[Config] = []
+        matrix: list[BatchedLayoutStore] = []
         stores = cls._stores(env, device_ir)
         host_function = device_ir.host_function
         if stores:
@@ -333,6 +335,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                         env.config_spec, {r2.other, r2.contiguous}
                     ):
                         continue
+                    matrix.append(r2)
                     for rseed in cls._rank2_staged_load_seeds(env, device_ir, r2):
                         if rseed not in seeds:
                             seeds.append(rseed)
@@ -399,7 +402,138 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     for seed in cls._permuted_inner_seeds(env, device_ir, perm):
                         if seed not in seeds:
                             seeds.append(seed)
+        if (
+            (matrix or batched_stores)
+            and env.config_spec.supports_config_key("cute_matrix_transpose")
+            and matrix_transpose_offered(env.config_spec)
+        ):
+            assert host_function is not None
+            with host_function:
+                for candidate in (*matrix, *batched_stores):
+                    seed = cls._matrix_strip_seed(env, device_ir, candidate)
+                    if seed is not None and seed not in seeds:
+                        seeds.append(seed)
         return seeds
+
+    @classmethod
+    def _matrix_strip_seed(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> Config | None:
+        """One strip per thread across a layout change dst[y,x] = src[x,y].
+
+        If x admits an 8-element packet, ldmatrix.x4.trans hands each
+        thread its packet from four 8x8 matrices. With an odd x pitch
+        the stores must be scalar. Instead, read a sector along y as two
+        shared packets; the 32 threads writing adjacent x's still cover
+        just two sectors per store. Keep today's direct and staged seeds.
+        """
+        spec = env.config_spec
+        x, y = store.contiguous, store.other
+        blocks = {x, y, *store.batch}
+        if store.load_tensor.dtype.itemsize != 2 or not cls._layout_holds(spec, blocks):
+            return None
+
+        def can_store(size: int) -> bool:
+            return (
+                cls._packet(
+                    env,
+                    device_ir,
+                    store.tensor,
+                    store.lane_dim,
+                    x,
+                    size,
+                    store.masked,
+                    store.shifted,
+                )
+                is not None
+            )
+
+        matrix = can_store(8 * store.tensor.dtype.itemsize)
+        if not matrix and can_store(4):
+            return None
+        if (
+            cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                y,
+                8 if matrix else 16,
+                store.load_masked,
+                store.load_shifted,
+            )
+            is None
+        ):
+            return None
+        vector = 8 if matrix else 1
+        if (
+            matrix
+            and can_store(16 * store.tensor.dtype.itemsize)
+            and cls._block_size(spec, x, 64) == 64
+        ):
+            vector = 16
+        # A warp is four vector threads by eight columns, or 32 scalar
+        # threads. With vectors, use two strided y iterations, e.g.
+        # y = thread_y + 32*i. Each gets one ldmatrix (two for a 32-byte
+        # store); scalar stores use one contiguous strip instead.
+        columns = 4 * vector if matrix else 32
+        strip = cls.STAGED_LOAD_PACKET_BYTES // store.load_tensor.dtype.itemsize
+        sizes = cls._default_block_sizes(spec)
+        sizes.update(dict.fromkeys(store.batch, 1))
+        sizes[x] = cls._block_size(spec, x, columns)
+        extent = store.load_tensor.size(store.load_lane_dim)
+        if not isinstance(extent, int):
+            return None
+        want = (
+            cls.STAGED_LINE_BYTES // store.load_tensor.dtype.itemsize
+            if matrix
+            else 2 * strip
+        )
+        sizes[y] = cls._block_size(spec, y, min(extent, want))
+        threads = dict.fromkeys(blocks, 1)
+        threads[x] = columns // vector
+        threads[y] = sizes[y] // (2 if matrix else strip)
+        # Like the sub-16B staged seed, let a CTA cover one batch plane
+        # even below its occupancy floor, subject to the exact grid limit.
+        grid = math.prod(
+            -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
+            for b in blocks
+        )
+        if (
+            sizes[x] != columns
+            or sizes[y] % strip
+            or sizes[y] > extent
+            or not 32 <= threads[x] * threads[y] <= cls.SEED_CTA_THREADS
+            or any(
+                spec.block_sizes.block_id_lookup(b).min_size > 1 for b in store.batch
+            )
+            or (not store.batch and grid < cls.RANK2_STAGED_MIN_CTAS)
+            or not grid_admitted(grid)
+        ):
+            return None
+        order = (*store.batch, y, x) if matrix else (x, y, *store.batch)
+        orders = {
+            item.block_id: [item.block_ids.index(b) for b in order]
+            for item in spec.loop_orders
+            if set(item.block_ids) == blocks
+        }
+        return Config.from_dict(
+            {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "loop_orders": _seq_config_list(spec.loop_orders, orders),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, dict.fromkeys(blocks, 1) | {x: vector}
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts,
+                    dict.fromkeys(blocks, "blocked")
+                    | {y: "strided" if matrix else "blocked"},
+                ),
+                "cute_staged_load": True,
+                "cute_matrix_transpose": True,
+            }
+        )
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
     # 8-byte packets of the store's contiguous tile on

@@ -1053,6 +1053,7 @@ class CuteVloopStoreFact:
     tensor_name: str
     vec_width: int
     dtype: torch.dtype
+    update_has_own_base: bool = False
 
 
 # Stand-in codegen result for a node the tcgen05 fragment epilogue emits later

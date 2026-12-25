@@ -9,6 +9,7 @@ from typing import cast
 import sympy
 from torch._inductor import config
 from torch._inductor import metrics
+from torch._inductor.codegen import simd
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import WorkspaceZeroMode
@@ -16,12 +17,17 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.codegen.triton_combo_kernel import ComboKernel
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import ConcatKernel
+from torch._inductor.ir import NonOwningLayout
 from torch._inductor.ir import Reduction
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
+from torch._inductor.scheduler import ForeachKernelSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
+from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
@@ -35,8 +41,16 @@ from ..._compiler.backend_registry import get_backend
 from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
 from ..choices import HelionChoices
+from ..choices import PointwiseLoops
+from ..choices import SplitReindex
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
+from ..mix_order import HelionMix
+from ..mix_order import can_share_tile
+from ..mix_order import can_take_terms
+from ..mix_order import grouped_pair
+from ..mix_order import plain_pair
+from ..mix_order import split_sum
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
@@ -48,6 +62,7 @@ from ..support import numerics_modes
 from ..support import python_wrapper
 from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
+from .kernel import GroupedFold
 from .kernel import HelionKernel
 from .kernel import MatmulReduction
 from .kernel import masked_parts
@@ -68,7 +83,7 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.multi_kernel import MultiKernel
     from torch._inductor.codegen.simd import SIMDKernel
     from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-    from torch._inductor.scheduler import FusedSchedulerNode
+    from torch._inductor.dependencies import MemoryDep
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
 
@@ -77,6 +92,15 @@ if TYPE_CHECKING:
 # SIMDKernelFeatures need not have a separate indexing schedule.
 _HAS_MATMUL_ROW_EPILOGUE = hasattr(
     SIMDScheduling, "_codegen_native_matmul_row_epilogue"
+)
+
+
+# Older Inductor versions need not have the feature builder and launch
+# helper used by the partitioned combo path. Keep their separate launches.
+_HAS_COMBO = (
+    hasattr(simd, "NodeInfo")
+    and hasattr(SIMDScheduling, "_kernel_features_from_nodes")
+    and hasattr(SIMDScheduling, "_launch_kernel_and_cleanup")
 )
 
 
@@ -238,12 +262,14 @@ def check_supported(nodes: Iterable[BaseSchedulerNode]) -> None:
         raise Unsupported(", ".join(missing))
 
 
-def define_partials_sum(splits: int, rnumel: int) -> str:
+def define_partials_sum(
+    splits: int, rnumel: int, casts: tuple[torch.dtype, ...] = ()
+) -> str:
     """The name of the wrapper's Helion kernel that sums a mix-order
     reduction's float32 [splits, rnumel] partials over the splits
-    (HelionKernel.mix_order_partial_finishes()), defined once per shape and
-    tuned on its first call alone."""
-    source = partials_sum_source(splits, rnumel)
+    (HelionKernel.mix_order_partial_finishes()), defined once per shape
+    and cast sequence and tuned on its first call alone."""
+    source = partials_sum_source(splits, rnumel, casts)
     wrapper = V.graph.wrapper_code
     if source in wrapper.src_to_kernel:
         return wrapper.src_to_kernel[source]
@@ -275,14 +301,104 @@ class HelionScheduling(SIMDScheduling):
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
         self._template_scheduling = TritonScheduling(scheduler)
+        self.mix_siblings: dict[SchedulerNode, OrderedSet[str]] = {}
+        # A possible mixed partner outranks the shared-store tie rule
+        # even when the partner does not sum, e.g. (x*y).prod(-1).
+        self.mix_splits: OrderedSet[str] = OrderedSet()
+        self.group_fold: GroupedFold | None = None
+        self.split_readers: dict[tuple[Any, MemoryDep], list[SchedulerNode]] | None = (
+            None
+        )
+        self.split_reindexes: dict[
+            tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex
+        ] = {}
+        if scheduler is not None and config.cuda_backend == "helion":
+            self._keep_foreach_members_fusible()
+
+    @staticmethod
+    def _keep_foreach_members_fusible() -> None:
+        """SchedulerNode._compute_attrs builds the backend before
+        Scheduler.create_foreach_nodes, while individual members can still
+        stay available to normal fusion. Besides explicit foreach operations,
+        ConcatKernel.create registers a list under BackendFeature.FOREACH.
+        Grouping it now prevents fusion with reductions: for example,
+        `return torch.cat([x, y]), x.sum(-1)` can store the x slice in the
+        sum kernel (`out0[tile_x, :] = tmp0`); a foreach cannot fuse with
+        that sum, so `tmp0 = in0[tile_x, :]` runs in a second kernel too.
+        """
+        graph = V.graph
+
+        def writes_cat_slice(name: str) -> bool:
+            op = graph.name_to_op[name]
+            if not isinstance(op, ComputedBuffer):
+                return False
+            layout = op.get_layout()
+            if not isinstance(layout, NonOwningLayout) or layout.device.type != "cuda":
+                return False
+            cat = graph.get_buffer(layout.view.get_name())
+            # torch.cat(torch._foreach_neg([x, y])) also writes cat slices,
+            # but those stores belong to the negations, not to cat's copies.
+            return isinstance(cat, ConcatKernel) and not op.get_origins().isdisjoint(
+                cat.get_origins()
+            )
+
+        for key, names in list(graph.lists.items()):
+            if names and all(map(writes_cat_slice, names)):
+                del graph.lists[key]
+        if not graph.lists:
+            return
+
+        # Leave both ends of an edge to ordinary computation available for
+        # fusion. For a, b = torch._foreach_add([x, y], 1), grouping makes
+        # a * b reload both outputs instead of computing (x + 1) * (y + 1)
+        # in one loop. Likewise a.sum() or a sum feeding the foreach needs
+        # a separate launch: ForeachKernelSchedulerNode refuses reductions.
+        # Reads between foreach operations can still fuse member by member.
+        members = {name for names in graph.lists.values() for name in names}
+        computed = {
+            name: (op.get_name(), op.get_read_names())
+            for name, op in graph.name_to_op.items()
+            if isinstance(op, ComputedBuffer) and op.get_layout().device.type == "cuda"
+        }
+        outside = computed.keys() - members
+        outside_reads: set[str] = set()
+        outside_writes: set[str] = set()
+
+        def can_group(name: str) -> bool:
+            if name not in computed:
+                return True
+            output, inputs = computed[name]
+            return output not in outside_reads and outside_writes.isdisjoint(inputs)
+
+        # Follow the edges through chains of lists. With c, d = foreach_mul(
+        # [a, b], 2); return a, c*d, ungrouping just c and d still lets
+        # them fuse into the group of a and b, leaving c*d a second launch.
+        while outside and graph.lists:
+            for name in outside:
+                output, inputs = computed[name]
+                outside_reads.update(inputs)
+                outside_writes.add(output)
+            outside.clear()
+            for key, names in list(graph.lists.items()):
+                remaining = [name for name in names if can_group(name)]
+                if len(remaining) == len(names):
+                    continue
+                if len(remaining) > 1:
+                    graph.lists[key] = remaining
+                else:
+                    del graph.lists[key]
+                    remaining = []
+                outside.update((computed.keys() & set(names)) - set(remaining))
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
         # Only what HelionKernel emits: in-place buffers, where an output takes
         # over the storage of an input of the kernel (kernel_params()). Without
-        # the others, Inductor lowers scan, sort, bucketize and the like to
-        # aten kernels rather than to ops Helion lacks. And, where Inductor
-        # gates its mix-order check on a feature (PyTorch 2.17:
+        # the others, Inductor lowers scan and sort to aten kernels rather than
+        # to ops Helion lacks. BUCKETIZE gives both bucketize and searchsorted
+        # to HelionKernel.bucketize(), which emits the search inside the fused
+        # kernel on CUDA. Where Inductor gates its mix-order check on a
+        # feature (PyTorch 2.17:
         # https://github.com/pytorch/pytorch/pull/207497; before that it
         # asked for the Triton backend by name, which
         # HelionChoices.mix_order_reductions() answers), the mix-order pairs
@@ -294,6 +410,19 @@ class HelionScheduling(SIMDScheduling):
         # whose online_softmax_reduce HelionKernel emits (HelionPostGradPass
         # applies a copy of the rewrite before 2.17).
         features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        if (
+            device.type == "cuda"
+            and _HAS_COMBO
+            and not config.generate_intermediate_hooks
+        ):
+            # foreach_group_loop and foreach_map register lists with Inductor.
+            # Without them torch._foreach_add([x, y], 1) launches two kernels
+            # instead of one with two loops. See _keep_foreach_members_fusible
+            # for exceptions. Keep the ordinary per-node schedules in debug
+            # mode: only those emit run_intermediate_hooks('neg', buf0).
+            features.add(BackendFeature.FOREACH)
+        if device.type == "cuda":
+            features.add(BackendFeature.BUCKETIZE)
         for feature in (
             MIX_ORDER_REDUCTION,
             DTYPE_SHAPE_PROPAGATION,
@@ -518,7 +647,33 @@ class HelionScheduling(SIMDScheduling):
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
 
-    can_fuse_vertical = can_fuse
+    def can_fuse_vertical(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        # Scheduler.can_fuse_vertical needs the reindexed write to match the
+        # split's read. This is the last check on its success path; Inductor
+        # rolls back earlier failures. Leaving the write reindexed would
+        # change the score of another pair before either is selected. For
+        # y = x * x.sum(-1, keepdim=True), return y, y.sum(0), that can give
+        # the sum over r an output buffer that its own epilogue reads back:
+        #     out0[tile_x] = torch.sum(in0[tile_x, :], -1)
+        #     ...
+        #     tmp0 = in0[tile_y, tile_r, tile_x]
+        #     tmp1 = in1[tile_y, tile_r]
+        trial = self.split_reindexes.pop((node1, node2), None)
+        if trial is None:
+            return self.can_fuse(node1, node2)
+        try:
+            if not self.can_fuse(node1, node2):
+                # A retry using Inductor's own flat reindex must not install
+                # the layout that just failed this check.
+                return False
+            self.split_reindexes[node1, node2] = SplitReindex(
+                trial.score, PointwiseLoops(node1), trial.full_bytes
+            )
+            return True
+        finally:
+            trial.loops.install()
 
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -598,22 +753,82 @@ class HelionScheduling(SIMDScheduling):
     ) -> bool:
         # SIMDScheduling asks MixOrderReduction, which before PyTorch 2.17
         # takes Triton kernels only.
-        return HelionChoices.mix_order_reductions(node1, node2) or self.can_fuse(
-            node1, node2
+        if not plain_pair(node1, node2):
+            return self.can_fuse(node1, node2)
+        # get_possible_fusions() checks the pairs before it sorts them.
+        # Remember which sums over r have a partner, for score_fusion();
+        # this is never evidence that a later group can still fuse.
+        # Either side can be a product. Giving a pointwise producer to
+        # (x*y).prod(0) first prevents sharing x and y with (x*y).sum(-1).
+        for node in (node1, node2):
+            if (
+                isinstance(node, SchedulerNode)
+                and isinstance(node.node, ComputedBuffer)
+                and node.node._split_size is not None
+            ):
+                self.mix_splits.add(node.get_name())
+        if isinstance(node1, SchedulerNode) and isinstance(node2, SchedulerNode):
+            inner, split = (node2, node1) if split_sum(node1) else (node1, node2)
+            if (
+                split_sum(split)
+                and isinstance(inner.node, ComputedBuffer)
+                and inner.node.get_reduction_type() == "sum"
+            ):
+                self.mix_siblings.setdefault(inner, OrderedSet()).add(split.get_name())
+        return True
+
+    @staticmethod
+    def prefers_mix_tile(pw: SchedulerNode, inner: SchedulerNode) -> bool:
+        def feeds_split(value: SchedulerNode) -> bool:
+            return any(
+                isinstance(user.node, SchedulerNode)
+                and split_sum(user.node)
+                and MixOrderReduction.has_mix_reduction_orders(inner, user.node)
+                for output in value.get_outputs()
+                for user in output.users
+            )
+
+        if not can_share_tile(pw, inner):
+            return False
+        # Do not drag in a different producer's work before a legal pair
+        # forms. A full-sized value is at risk of joining its split instead
+        # of the tile that produces it. A preceding independent side store
+        # can also be stranded when another value in the tile feeds a split.
+        if pw.unmet_dependencies:
+            return inner.get_name() in pw.ancestors and feeds_split(pw)
+        if any(
+            dep.name not in pw.get_buffer_names() for dep in inner.unmet_dependencies
+        ):
+            return False
+        return feeds_split(pw) or (
+            pw.min_order < inner.min_order
+            and any(
+                isinstance(user.node, SchedulerNode)
+                and not user.node.is_reduction()
+                and feeds_split(user.node)
+                for output in inner.get_outputs()
+                for user in output.users
+            )
         )
+
+    def can_fuse_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        return can_take_terms(node1, node2)
 
     def fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> FusedSchedulerNode:
-        if HelionChoices.mix_order_reductions(node1, node2):
-            # Reached only without BackendFeature.MIX_ORDER_REDUCTION (before
-            # PyTorch 2.17): from then on mix_order_reductions() is False and
-            # super().fuse() builds the node from Inductor's plan. The
-            # constructor's required row_groups came later
-            # (https://github.com/pytorch/pytorch/pull/208218), so this
-            # two-argument call matches every torch that reaches it.
-            # pyrefly: ignore [missing-argument]
-            return FusedMixOrderReductions(node1, node2)
+        if isinstance(node1, HelionMix):
+            return node1.fuse_with(node2)
+        if plain_pair(node1, node2) or can_take_terms(node1, node2):
+            if groups := grouped_pair(node1, node2):
+                pair = HelionMix.create(node2, node1)
+                pair.fold_groups = groups
+                return pair
+            return HelionMix.create(node1, node2)
+        if trial := self.split_reindexes.pop((node1, node2), None):
+            trial.loops.install()
         fused = super().fuse(node1, node2)
         fused_reindex(fused)
         return fused
@@ -621,18 +836,19 @@ class HelionScheduling(SIMDScheduling):
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
     ) -> SIMDKernel[Any] | MultiKernel | None:
-        # A pointwise node reindexed onto a reduction that did not take it
-        # walks its own loops again (reindex_onto_reduction()).
+        # A projected pointwise operand that the dot did not take walks
+        # its own loops again (project_dot_prologue()).
         restore_unfused_reindex(node)
         return super().codegen_node(node)
 
     def codegen_mix_order_reduction(self, node: FusedMixOrderReductions) -> None:
-        """One Helion kernel for a mix-order pair, reductions over r and over x
+        """One kernel for full splits and, if needed, one for the last split
+        of a mix-order pair, reductions over r and over x
         of one [x, r] array (can_fuse_mix_order(), or
         HelionChoices.mix_order_reductions() before PyTorch 2.17):
         SIMDScheduling's codegen, with Helion's split of x (mix_order_split(),
-        a divisor of x, whose view [splits, split, r] the kernel indexes) in
-        place of its search over powers of two. The kernel tiles the splits
+        a [splits, split, r] view and a shorter one for any tail) in place
+        of its search over powers of two. The kernel tiles the splits
         (tile_y) and loops over the x of a split (tile_x), reading each rdim as
         one block; it sums the terms of the reduction over x across its split
         into a partial, which it writes to a workspace that the wrapper reduces
@@ -658,10 +874,47 @@ class HelionScheduling(SIMDScheduling):
         device = node.node1.get_device()
         assert device is not None
         split = mix_order_split(int(numel), device)
-        if split is None:
-            raise AssertionError(f"no split of an x of {numel}")
+        if isinstance(node, HelionMix) and node.fold_groups > 1:
+            groups = node.fold_groups
+            # Keep the target number of splits for the whole grid, but
+            # cut each group independently, never partway into another.
+            length = int(numel) // groups
+            split = min(split, length & -length)
+            term, *others = node.node2.get_nodes()
+            # The ordinary conversion swaps [y, r] and [x], giving loops
+            # [x, y, r]. Schedule these as [x*y, r] like the inner side,
+            # not [x, y*r], which generate_node_schedule cannot place.
+            term.group = (device, node.node1.group[1][::-1])
+            # Inductor uses the first term to decide whether to remove
+            # every split's fold. Here the first term is never split, so
+            # we retire just the folds of the extra terms ourselves.
+            rename = {}
+            assert self.scheduler is not None
+            for other in others:
+                (buf,) = other.get_outputs()
+                (user,) = buf.users
+                assert isinstance(user.node, SchedulerNode)
+                rename[buf.node.get_name()] = user.node.get_outputs()[0].node.get_name()
+                self.scheduler.removed_ops.add(user.node.get_name())
+                V.graph.removed_buffers.add(buf.node.get_name())
+            self.group_fold = GroupedFold(
+                groups, term.get_outputs()[0].node.get_name(), rename
+            )
+            try:
+                with config.patch({"triton.mix_order_reduction_split_size": split}):
+                    self._codegen_mix_order_reduction(node.node1, node.node2)
+            finally:
+                self.group_fold = None
+            return
         with config.patch({"triton.mix_order_reduction_split_size": split}):
-            super().codegen_mix_order_reduction(node)
+            if isinstance(node, HelionMix) and node.uses_tile_values():
+                # The public entry requires independent siblings. Here the
+                # one-way edges are proved local, so use the same split,
+                # conversion to terms and folds after that check.
+                assert not node.node1.ancestors & node.node2.get_operation_names()
+                self._codegen_mix_order_reduction(node.node1, node.node2)
+            else:
+                super().codegen_mix_order_reduction(node)
 
     def codegen_template(
         self,
@@ -690,11 +943,114 @@ class HelionScheduling(SIMDScheduling):
                 template_node, epilogue_nodes, prologue_nodes, **kwargs
             )
 
-    def codegen_combo_kernel(self, combo_kernel_node: Any) -> None:  # noqa: ANN401
-        # SIMDScheduling's combo kernels are Triton's: "expected self.kernel_type
-        # to subclass TritonKernel". Only PyTorch before 2.17 hands one to a
-        # backend without BackendFeature.FOREACH (test_unsupported).
-        raise Unsupported("combo_kernels")
+    def codegen_combo_kernel(
+        self, combo_kernel_node: ForeachKernelSchedulerNode
+    ) -> None:
+        """Inductor groups the independent schedules, both for explicit
+        foreach operations and, with config.combo_kernels, after fusion.
+        Use its argument partitions but emit Helion loops, not the Triton
+        program-id arithmetic of SIMDScheduling.generate_combo_kernel_code.
+        """
+        assert self.scheduler is not None
+        # Older torch versions can form opt-in groups without asking for
+        # FOREACH, e.g. on MPS with its smaller buffer-argument budget.
+        device = combo_kernel_node.get_device()
+        if device is None or device.type != "cuda" or not _HAS_COMBO:
+            raise Unsupported("combo_kernels")
+        candidates: dict[BaseSchedulerNode, simd.NodeInfo] = {}
+        standalone: list[BaseSchedulerNode] = []
+        for node in combo_kernel_node.get_subkernel_nodes():
+            restore_unfused_reindex(node)
+            nodes = [
+                n
+                for n in node.get_nodes()
+                if n.get_name() not in self.scheduler.removed_ops
+            ]
+            if not nodes:
+                continue
+            # A reduction can need a workspace and a second launch; a dot
+            # can have a separate epilogue. Keep those schedules intact.
+            if config.generate_intermediate_hooks or any(
+                n.is_reduction() or has_dot(n) for n in nodes
+            ):
+                standalone.append(node)
+                continue
+            check_supported(nodes)
+            features = self._kernel_features_from_nodes(nodes)
+            schedule = features.node_schedule
+            tiling, scores = self.get_tiling_and_scores(
+                schedule, features.numel, features.reduction_numel
+            )
+            # Only a single flat loop can use the partition's shared x
+            # block. Keep a tiled transpose's [y, x] and a masked cat's
+            # separate segments (create_kernel_choices) as they are.
+            if set(tiling) != {"x", "r0_"} or masked_parts(schedule):
+                standalone.append(node)
+                continue
+            candidates[node] = simd.NodeInfo(
+                node_schedule=schedule,
+                tiling=tiling,
+                tiling_scores=scores,
+                numel=features.numel,
+                rnumel=features.reduction_numel,
+                features=features,
+                is_persistent_reduction=False,
+            )
+        if candidates:
+            for group in ComboKernel.horizontal_partition(
+                list(candidates),
+                self,
+                candidates,
+                custom_algorithm=combo_kernel_node.use_custom_partition_algo,
+            ):
+                if len(group) > 1:
+                    self._codegen_pointwise_combo([candidates[n] for n in group])
+                else:
+                    standalone.extend(group)
+        # The scheduler's last uses are for the *whole* foreach. Calling
+        # codegen_node twice must not emit `del y` after the first call in
+        # `kernel0(x); kernel1(y)`.
+        if standalone:
+            pending = self.scheduler.buffer_names_to_free
+            self.scheduler.buffer_names_to_free = OrderedSet()
+            try:
+                for node in standalone:
+                    assert isinstance(node, (SchedulerNode, FusedSchedulerNode))
+                    self.codegen_node(node)
+            finally:
+                self.scheduler.buffer_names_to_free = pending
+        self.free_buffers_in_scheduler()
+
+    def _codegen_pointwise_combo(self, pieces: list[simd.NodeInfo]) -> None:
+        # The first loop starts at pid 0. Put the most work there, leaving
+        # the short tails together at the end of the launch.
+        pieces.sort(key=lambda info: -int(info.numel))
+        roots: list[HelionKernel] = []
+        for info in pieces:
+            root = HelionKernel(
+                info.tiling, features=info.features, tiling_scores=info.tiling_scores
+            )
+            root.shared_x = True
+            if roots:
+                # Distinct indexing and CSE state per loop, but one parameter
+                # list. For example x + a and y + a refer to the same in1,
+                # and the second load of a is not a use of the first tmp1.
+                root.args = roots[0].args
+                root.arguments = roots[0].arguments
+                metrics.generated_kernel_count -= 1
+            self.process_kernel(root, info.node_schedule)
+            root.codegen_body()
+            roots.append(root)
+        first, *siblings = roots
+        for root in siblings:
+            first.inplace_update_buffers.update(root.inplace_update_buffers)
+            first.extra_imports.update(root.extra_imports)
+            first.uses_rand |= root.uses_rand
+        schedule = [n for info in pieces for n in info.node_schedule]
+        with V.set_kernel_handler(first):
+            source = first.codegen_kernel(siblings=siblings)
+        first.kernel_name = self.define_kernel(source, schedule, first)
+        self._launch_kernel_and_cleanup(first, schedule, free_buffers=False)
 
     def codegen_node_schedule_with_kernel(
         self, node_schedule: list[Any], kernel: SIMDKernel[Any]
@@ -756,6 +1112,8 @@ class HelionScheduling(SIMDScheduling):
         cache the first one started with, as an rdim's segments do, so that a
         load of a buffer the kernel stores reads its own segment's part."""
         helion_kernel = cast("HelionKernel", kernel)
+        if kernel.mix_order_reduction:
+            helion_kernel.group_fold = self.group_fold
         if kernel.mix_order_reduction and helion_config.backend == "cute":
             # CuTe may interchange the lane loop and the loop over tile_x,
             # then replay the body to finish the reduction over r. For
@@ -782,22 +1140,29 @@ class HelionScheduling(SIMDScheduling):
             )
             protected.update(added)
             try:
-                super()._codegen_node_schedule_body(node_schedule, kernel)
+                self._codegen_segments(node_schedule, helion_kernel)
             finally:
                 protected.difference_update(added)
             return
-        if helion_kernel.axis_segments is None:
+        self._codegen_segments(node_schedule, helion_kernel)
+
+    def _codegen_segments(self, node_schedule: list[Any], kernel: HelionKernel) -> None:
+        if kernel.axis_segments is None:
             super()._codegen_node_schedule_body(node_schedule, kernel)
             return
-        _, segments = helion_kernel.axis_segments
-        store_cache = dict(helion_kernel.cse.store_cache)
+        _, segments = kernel.axis_segments
+        store_cache = dict(kernel.cse.store_cache)
         for index, (start, end) in enumerate(segments):
-            helion_kernel.cse.store_cache.clear()
-            helion_kernel.cse.store_cache.update(store_cache)
-            with helion_kernel.pointwise_segment(start, end):
+            kernel.cse.store_cache.clear()
+            kernel.cse.store_cache.update(store_cache)
+            with kernel.pointwise_segment(start, end):
                 if index == 0:
                     super()._codegen_node_schedule_body(node_schedule, kernel)
                 else:
+                    if kernel.mix_order_reduction:
+                        # Both loops write ws[0, tile_y, :], not ws[0, ...]
+                        # and ws[1, ...]. The wrapper slices the same partials.
+                        kernel.saved_partial_accumulate.clear()
                     # The emitting pass of _codegen_node_schedule_body(), whose
                     # indexing pass the first segment ran.
                     with contextlib.ExitStack() as stack:
@@ -810,9 +1175,9 @@ class HelionScheduling(SIMDScheduling):
                                 node.codegen(
                                     kernel.split_and_set_ranges(node.get_ranges())
                                 )
-                if helion_kernel.segment_loops:
+                if kernel.segment_loops:
                     # Its own top-level loop (HelionKernel.codegen_segment_loops()).
-                    helion_kernel.end_segment_loop(start, end)
+                    kernel.end_segment_loop(start, end)
 
     def create_kernel_choices(  # pyrefly: ignore [bad-override]
         self,
@@ -846,6 +1211,26 @@ class HelionScheduling(SIMDScheduling):
             # rdim flat, as it did before it read runs.
             self.probe(kernel_features, kernel)
             if not kernel.runs_unroll():
+                kernel_kwargs = {**kernel_kwargs, "no_runs": True}
+            kernel = HelionKernel(*kernel_args, **kernel_kwargs)
+        elif (
+            kernel.runs is not None
+            and kernel.persistent_reduction
+            and helion_config.backend == "cute"
+            and helion_config.autotune_effort == "none"
+            and "y" in tiling
+            and len(kernel_features.reduction_nodes()) > 1
+        ):
+            # For a.sum((1, 3)) and a.square().sum((1, 3)),
+            #     t = a[tile_y, tile_x, tile_q, :]
+            #     s = torch.sum(torch.sum(t, -1), -1)
+            #     ss = torch.sum(torch.sum(t * t, -1), -1)
+            # the default CuTe lane split cannot prove a complete restore
+            # of both results over y and x. With t = a[tile_x, tile_q, :]
+            # broadcast over y only at the store, the same grid needs no
+            # such restore. Check the actual partials before flattening r.
+            self.probe(kernel_features, kernel)
+            if kernel.batched_run_reductions > 1:
                 kernel_kwargs = {**kernel_kwargs, "no_runs": True}
             kernel = HelionKernel(*kernel_args, **kernel_kwargs)
         if kernel.mix_order_reduction:
@@ -1164,7 +1549,12 @@ class HelionScheduling(SIMDScheduling):
         return [node.get_name() for node in group], segments
 
     def define_kernel(
-        self, src_code: str, node_schedule: list[Any], kernel: SIMDKernel[Any]
+        self,
+        src_code: str,
+        node_schedule: list[Any],
+        kernel: SIMDKernel[Any],
+        *,
+        mix_part: int = 0,
     ) -> str:
         wrapper = V.graph.wrapper_code
         if src_code in wrapper.src_to_kernel:
@@ -1206,7 +1596,7 @@ class HelionScheduling(SIMDScheduling):
                 name,
                 after,
                 after_source,
-                cast("HelionKernel", kernel).call_args(),
+                cast("HelionKernel", kernel).call_args(mix_part),
             )
         # gpu=False keeps it out of the compile-time autotune block, which has
         # no PyCodeCache import.

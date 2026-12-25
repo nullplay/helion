@@ -749,7 +749,9 @@ def _cute_vector_atomic_site(
     naturally aligned (``cute_reduction_vector_layout_aligned`` plus a
     zero-origin tile whose extent is a multiple of ``V``), and every other
     coordinate and every guard is uniform across the V lanes.  Returns whether
-    the site was deferred (the caller then emits nothing else).
+    the site was deferred (the caller then emits nothing else). A reduction
+    lane instead tags the scalar call and returns False: the caller still
+    emits the atomic, which only the final sweep can turn into a packet.
     """
     from ..compile_environment import CompileEnvironment
     from ..lane_loop_context import lane_context
@@ -789,6 +791,52 @@ def _cute_vector_atomic_site(
         state, _cute_atomic_indexed_blocks(state, index)
     ):
         return False
+    # A reduction over x[i, :] can write its result to out[ids[i], :].
+    # The contiguous lane axis is a slice or part of a flat address, not a
+    # grid tile. Leave the real atomic in the body for barrier and ownership
+    # analysis until the final reduction sweep has been formed. Only then
+    # can persistent_branch_vec check the packet's guard and aliasing.
+    from ..reduction_strategy import LoopedReductionStrategy
+    from ..reduction_strategy import PersistentReductionStrategy
+    from .memory_ops import _cute_lane_strategy
+    from .memory_ops import _persistent_vec_is_exact_aligned
+    from .memory_ops import cute_update_has_own_base
+    from .packet_access import REDUCTION_ATOMIC_PACKET
+
+    widths = (
+        _CUTE_VECTOR_ATOMIC_WIDTHS
+        if target.dtype is torch.float32
+        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
+    )
+    for bid, ctx in state.device_function.lane_contexts.items():
+        if ctx.vec_lane_var is None:
+            continue
+        strategy = _cute_lane_strategy(state, bid)
+        if not isinstance(
+            strategy, (LoopedReductionStrategy, PersistentReductionStrategy)
+        ):
+            continue
+        if not cute_update_has_own_base(target):
+            break
+        # An aligned destination may be wider than the indexed extent:
+        # out[i, :127] in a 128-wide tensor still has a three-lane tail.
+        if (
+            isinstance(strategy, LoopedReductionStrategy)
+            and strategy._mask_var is not None
+            and not strategy._cute_reduction_chunk_uniform_mask
+        ):
+            continue
+        width = strategy._cute_reduction_vec_width
+        if width in widths and _persistent_vec_is_exact_aligned(
+            state, strategy, index_exprs, target, width
+        ):
+            setattr(
+                atomic_expr,
+                REDUCTION_ATOMIC_PACKET,
+                (ctx.vec_lane_var, width, _CUTE_VECTOR_ATOMIC_HELPERS[target.dtype]),
+            )
+            return False
+
     lane_axes = [
         (pos, block_id)
         for pos, idx in enumerate(index)
@@ -804,11 +852,7 @@ def _cute_vector_atomic_site(
     if context is None:
         return False
     vec_width = context.vec_width
-    if vec_width not in (
-        _CUTE_VECTOR_ATOMIC_WIDTHS
-        if target.dtype is torch.float32
-        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
-    ):
+    if vec_width not in widths:
         return False
     base_index_var = context.base_index_var
     lane_body = context.lane_body
