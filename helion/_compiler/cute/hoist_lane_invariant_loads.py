@@ -139,6 +139,7 @@ from typing import TypeGuard
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import binding_targets
 from ._ast_pass_utils import _FOLD_DOT_HELPER
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
@@ -158,6 +159,7 @@ from .hoist_lane_invariant_reductions import _is_atomic_call
 from .hoist_lane_invariant_reductions import _is_private_store_staging_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
+from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import call_write_roots
 from .packet_access import match_packet_access
 from .packet_access import store_pointer
@@ -459,6 +461,7 @@ def _loop_admits_hoisting(
                 or (tables and _policy_load(node) is not None)
                 or _is_private_store_staging_append(node)
                 or path in _LOOP_CALLS
+                or path == PERSISTENT_BRANCH_VEC_LOAD
                 or _trace_list_append(node, lists) is not None
             ):
                 return None
@@ -917,6 +920,9 @@ def _integral(node: ast.expr, integral: set[str], integer_tensors: set[str]) -> 
     if access is not None and access.kind == "arch_load":
         # A scalar ``cute.arch.load`` yields the carrier type it names.
         return access.carrier in CUTLASS_INTEGER_TYPE_NAMES
+    if isinstance(node, ast.Call) and call_path_str(node.func) in COMPARISON_CALLS:
+        # ``operator.lt(v_0, v_1)``, a tensor comparison's spelling.
+        return all(_integral(arg, integral, integer_tensors) for arg in node.args)
     if (binary := _binary(node)) is not None:
         op, left, right = binary
         if isinstance(op, (ast.Add, ast.Sub)) and _is_pointer(
@@ -1453,6 +1459,59 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     return [*used, *tables, outer]
 
 
+def _drop_repeated_loads(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
+    """``body`` without the scalar integer loads it makes again: each sweep of
+    a row gives up the same base::
+
+        base = (idx.iterator + ...).load()
+        for synthetic_lane_1 in range_constexpr(8): ...  # the mean
+        base = (idx.iterator + ...).load()               # dropped
+        for synthetic_lane_1 in range_constexpr(8): ...  # the variance
+
+    The kernel never writes the loaded tensors, and no statement in between
+    writes the name or a name of the address, so ``base`` holds the value."""
+    written = [
+        _write_roots(node, ctx)
+        for node in ast.walk(ast.Module(body=[*body, *ctx.body], type_ignores=[]))
+        if isinstance(node, ast.Call) and _is_store_call(node)
+    ]
+
+    def read_only(pointer: ast.AST) -> bool:
+        roots = _address_roots(pointer, ctx.tensor_names)
+        return (
+            roots is not None
+            and roots <= ctx.integer_tensors
+            and not any(
+                tensor_roots_may_alias(roots, destination, ctx.disjoint)
+                for destination in written
+            )
+        )
+
+    # Each name a load assigned: the value's text, and the names it reads.
+    held: dict[str, tuple[str, set[str]]] = {}
+    kept: list[ast.stmt] = []
+    for stmt in body:
+        loaded = None
+        if (assignment := name_assignment(stmt)) is not None:
+            name, value = assignment
+            pointer = _scalar_load_pointer(value)
+            if pointer is not None and read_only(pointer):
+                loaded = name, ast.unparse(value), ctx.canonical(names_read(value))
+                if held.get(name, ("",))[0] == loaded[1]:
+                    continue
+        writes = ctx.canonical(names_stored_or_deleted(stmt) | _mutation_roots(stmt))
+        held = {
+            name: (text, reads)
+            for name, (text, reads) in held.items()
+            if resolve_alias(name, ctx.rename_groups) not in writes
+            and not reads & writes
+        }
+        if loaded is not None:
+            held[loaded[0]] = loaded[1:]
+        kept.append(stmt)
+    return kept
+
+
 def _rewrite(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
     result: list[ast.stmt] = []
     for stmt in body:
@@ -1481,9 +1540,11 @@ def hoist_lane_invariant_loads(
     rename_groups: Mapping[str, str] | None = None,
     integer_names: Collection[str] = (),
     float_names: Collection[str] = (),
+    drop_repeats: bool = False,
 ) -> list[ast.stmt]:
     """Move lane-invariant integer loads in front of their lane loops (see
-    the module docstring).  ``integer_names`` and ``float_names`` are the
+    the module docstring), and with ``drop_repeats`` keep one load of each
+    (``_drop_repeated_loads``).  ``integer_names`` and ``float_names`` are the
     kernel's integer and float names that ``body`` reads without assigning
     them: constexprs and parameters."""
     rmem_names = {
@@ -1501,4 +1562,5 @@ def hoist_lane_invariant_loads(
         integer_names,
         float_names,
     )
-    return _rewrite(body, ctx)
+    result = _rewrite(body, ctx)
+    return _drop_repeated_loads(result, ctx) if drop_repeats else result

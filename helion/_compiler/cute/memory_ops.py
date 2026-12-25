@@ -78,7 +78,12 @@ from .cache_policy_loads import element_load_hint
 from .cache_policy_loads import hint_wide_packets
 from .cache_policy_loads import record_element_packet_policy
 from .cache_policy_loads import spelled_hint_excludes_element_hints
-from .chunk_lanes import chunk_lane_form
+from .chunk_lanes import BINARY_CALLS
+from .chunk_lanes import INTEGER_CASTS
+from .chunk_lanes import LaneChunk
+from .chunk_lanes import contiguous_lanes
+from .chunk_lanes import lane_form
+from .chunk_lanes import literal_form
 from .chunk_lanes import reads_name
 from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import analyze_tcgen05_aux_only_store_chain
@@ -169,6 +174,7 @@ from .topk_store_mask import cute_topk_store_mask_lane
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Hashable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from torch._guards import Source
@@ -1357,7 +1363,8 @@ def _cute_register_unroll_vec_hoist(
     mask_expr: str | None = None,
     eviction_suffix: str = "",
     lane_axis_pos: int | None = None,
-) -> tuple[str, str] | None:
+    predicated: bool = False,
+) -> tuple[str, str, bool] | None:
     """Register a packed vec load (an integer carrier, or the V bytes of one
     packed integer) to be hoisted above the constexpr V-loop in the active
     lane body and return the per-element extract expression with the
@@ -1368,6 +1375,10 @@ def _cute_register_unroll_vec_hoist(
     carrier lane bitcast back, or a byte shifted and masked out of a packed
     integer) so the existing cast/mul/accumulate pipeline keeps working
     unchanged.
+
+    With ``predicated`` a guarded packet leaves zeros where its guard fails,
+    unless a chunk may straddle the extent. The guard is each lane's mask, so
+    the lane is then the load's whole masked value (the third result).
     """
     context = strategy.lane_context
     lane_body = context.lane_body
@@ -1392,7 +1403,17 @@ def _cute_register_unroll_vec_hoist(
     scope, definitions = proof
     _cute_relocate_above_vloop(scope, definitions.moved)
     emitter = LanePacketEmitter(context)
-    base_ptr_expr = emitter.base_pointer(tensor_name, index_exprs, lane_pos)
+    base_ptr_expr = (
+        emitter.base_pointer(tensor_name, definitions.index_exprs, lane_pos)
+        if definitions.lane_base_expr is None
+        else _cute_scalar_pointer_expr(
+            tensor_name,
+            [
+                definitions.lane_base_expr if axis == lane_pos else expression
+                for axis, expression in enumerate(definitions.index_exprs)
+            ],
+        )
+    )
     # A mask predicates the whole packet.  Outer terms such as the row mask
     # (proven uniform across the chunk by the caller) apply whether or not
     # the roll itself is masked: a partially filled row tile must not read
@@ -1404,16 +1425,12 @@ def _cute_register_unroll_vec_hoist(
     # address rebases its guard too.  A masked-off thread reads the tensor's
     # first element instead; the per-element mask gate discards those bytes.
     guard_terms: list[str] = []
-    non_lane = (
-        _cute_vector_load_non_lane_mask(mask_expr, strategy._mask_var)
-        if mask_expr is not None
-        else None
-    )
-    if non_lane is not None:
-        guard_terms.append(non_lane)
+    if definitions.uniform_mask is not None:
+        guard_terms.append(definitions.uniform_mask)
     if strategy._mask_var is not None:
         guard_terms.append(strategy.cute_chunk_in_bounds_expr(state))
     guard = " and ".join(f"({term})" for term in guard_terms) or None
+    predicated = predicated and guard is not None and context.chunk_full_var is None
     anchor_ptr_expr = (
         _cute_scalar_pointer_expr(tensor_name, ["0"] * len(index_exprs))
         if guard is not None
@@ -1426,10 +1443,11 @@ def _cute_register_unroll_vec_hoist(
         base_ptr_expr=base_ptr_expr,
         vec_width=vec_width,
         eviction_suffix=eviction_suffix,
-        cache_tag=guard,
+        cache_tag=f"predicated {guard}" if predicated else guard,
         guard=PacketGuard(guard, anchor_ptr_expr),
         var_prefix="_unroll_vec_",
         wide_packets=hint_wide_packets(state.config.cute_wide_packet_hints),
+        predicated=predicated,
     )
     # The constexpr V-loop: the node recorded by codegen_device_loop (vec-store
     # flushes may sit after it, so it is not guaranteed to be the last
@@ -1452,8 +1470,8 @@ def _cute_register_unroll_vec_hoist(
             # A bool element loads as Int8; the select's branches must agree
             # with the extract's Uint8.
             scalar_load = f"cutlass.Uint8({scalar_load})"
-        return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_var
-    return extract, hoist_var
+        return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_var, False
+    return extract, hoist_var, predicated
 
 
 def _cute_reduction_packet_fill_is_dead(
@@ -1788,68 +1806,70 @@ def _persistent_vec_is_exact_aligned(
         strategy,
         index_exprs,
         preserve_lane_independent_aliases=True,
+        require_unit_affine=not _packet_row(state, strategy),
     )
     if rebased is None:
-        if _unrolled_masked_row(strategy) or _masked_vector_row(state, strategy):
-            return _unrolled_row_vec_is_exact_aligned(
-                state, strategy, index_exprs, tensor, vec_width
-            )
         return False
-
-    definitions = _persistent_assignment_definitions(state)
-    resolving: set[str] = set()
-
-    def is_aligned_offset(node: ast.expr) -> bool:
-        if isinstance(node, ast.Constant) and isinstance(node.value, int):
-            return node.value % vec_width == 0
-        if isinstance(node, ast.Name):
-            definition = definitions.get(node.id)
-            if definition is None or node.id in resolving:
-                return False
-            resolving.add(node.id)
-            result = is_aligned_offset(definition)
-            resolving.remove(node.id)
-            return result
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            return is_aligned_offset(node.operand)
-        if (
-            isinstance(node, ast.Call)
-            and len(node.args) == 1
-            and not node.keywords
-            and ast.unparse(node.func).startswith("cutlass.")
-        ):
-            return is_aligned_offset(node.args[0])
-        if isinstance(node, ast.BinOp):
-            if isinstance(node.op, (ast.Add, ast.Sub)):
-                return is_aligned_offset(node.left) and is_aligned_offset(node.right)
-            if isinstance(node.op, ast.Mult):
-                return is_aligned_offset(node.left) or is_aligned_offset(node.right)
-        return False
-
-    class _RemoveBase(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.AST:
-            if isinstance(node.ctx, ast.Load) and node.id == base_var:
-                return ast.copy_location(ast.Constant(value=0), node)
-            return node
-
-    dependent: list[tuple[int, ast.expr]] = []
+    integers, integer_tensors = _index_integers(state)
+    chunk = LaneChunk(
+        base_var,
+        vec_width,
+        _persistent_assignment_definitions(state),
+        integers=integers,
+        integer_tensors=integer_tensors,
+    )
+    dependent: list[int] = []
     for dim, expression in enumerate(rebased):
-        try:
-            parsed = ast.parse(expression, mode="eval").body
-        except SyntaxError:
+        parsed = ast.parse(expression, mode="eval").body
+        if not reads_name(parsed, base_var, chunk.definitions):
+            continue
+        # An NCHW tensor's channel row, ``784 * c + 100352 * (r // 784) + r %
+        # 784``, steps by one over a chunk's lanes from a multiple of the
+        # width: its runs of 784 elements hold whole packets.
+        if not contiguous_lanes(parsed, chunk):
             return False
-        if base_var in ReadWrites.from_ast(parsed).reads:
-            dependent.append((dim, parsed))
+        dependent.append(dim)
     if len(dependent) != 1:
         return False
-    offset = _RemoveBase().visit(
-        ast.parse(ast.unparse(dependent[0][1]), mode="eval").body
+    return _persistent_vec_tensor_admits(tensor, len(rebased), dependent[0], vec_width)
+
+
+def _index_integers(state: CodegenState) -> tuple[frozenset[str], frozenset[str]]:
+    """The names and the tensors that hold integers where an index is lowered:
+    the coordinates of the tiles and the rows, the integer parameters."""
+    from ..device_function import TensorArg
+    from .scalar_integer import integer_address_parameter_kinds
+
+    strategies: list[object] = [
+        loop.strategy
+        for loops in state.codegen.active_device_loops.values()
+        for loop in loops
+    ]
+    if (grid := state.codegen.current_grid_state) is not None:
+        strategies.append(grid.strategy)
+    strategies += [
+        _cute_lane_strategy(state, block.block_id)
+        for block in CompileEnvironment.current().block_sizes
+        if block.reduction
+    ]
+    names = {
+        name
+        for strategy in strategies
+        for variables in ("index_vars", "offset_vars")
+        for name in getattr(strategy, variables, {}).values()
+    }
+    arguments = state.device_function.arguments
+    parameters, _ = integer_address_parameter_kinds(
+        state.device_function, arguments, {}
     )
-    if not isinstance(offset, ast.expr) or not is_aligned_offset(offset):
-        return False
-    return _persistent_vec_tensor_admits(
-        tensor, len(rebased), dependent[0][0], vec_width
+    tensors = frozenset(
+        argument.name
+        for argument in arguments
+        if isinstance(argument, TensorArg)
+        and not argument.fake_value.dtype.is_floating_point
+        and not argument.fake_value.dtype.is_complex
     )
+    return parameters | names, tensors
 
 
 def _persistent_vec_tensor_admits(
@@ -1895,49 +1915,6 @@ def _persistent_vec_tensor_admits(
         elif stride_value * element_size % required_alignment:
             return False
     return True
-
-
-def _unrolled_row_vec_is_exact_aligned(
-    state: CodegenState,
-    strategy: ReductionStrategy,
-    index_exprs: list[str],
-    tensor: torch.Tensor,
-    vec_width: int,
-) -> bool:
-    """``_persistent_vec_is_exact_aligned`` for the flat index of a persistent
-    row whose chunks are packets, a multi-warp masked row
-    (``_plan_unrolled_masked_row``) or a masked vector row (``_masked_vector_row``),
-    that is no unit-affine
-    function of the row's index: an NCHW tensor's channel row read as
-    ``784 * c + 100352 * (r // 784) + r % 784``.  Each chunk of the row's
-    layout is ``vec_width`` consecutive indices from a multiple of the
-    width, and the index steps by one over its lanes from a multiple of the
-    width (``chunk_lane_form``): the runs of 784 elements hold whole
-    packets.  The packet lies in one dim of the tensor, which
-    ``_persistent_vec_tensor_admits`` checks as for a unit-affine index."""
-    base_var = strategy.lane_context.base_index_var
-    assert base_var is not None
-    rebased = _persistent_vec_base_index_exprs(
-        state,
-        strategy,
-        index_exprs,
-        preserve_lane_independent_aliases=True,
-        require_unit_affine=False,
-    )
-    if rebased is None:
-        return False
-    definitions = _persistent_assignment_definitions(state)
-    dependent: list[int] = []
-    for dim, expression in enumerate(rebased):
-        parsed = ast.parse(expression, mode="eval").body
-        if not reads_name(parsed, base_var, definitions):
-            continue
-        if chunk_lane_form(parsed, base_var, vec_width, definitions) != (1, 0):
-            return False
-        dependent.append(dim)
-    if len(dependent) != 1:
-        return False
-    return _persistent_vec_tensor_admits(tensor, len(rebased), dependent[0], vec_width)
 
 
 def _persistent_vec_scope_safe(
@@ -5894,8 +5871,8 @@ def _(state: CodegenState) -> ast.AST:
                         expanded = _cute_expanded(
                             site.index_exprs[lane_axis_pos], definitions
                         )
-                        form = _cute_lane_affine_alignment(expanded, vloop_scope.lane)
-                        if form is not None and form[0] == 1:
+                        form = lane_form(expanded, vloop_scope.lane.chunk)
+                        if form is not None and form.step == 1:
                             lane_coord = _cute_at_lane_base(expanded, vloop_scope.lane)
                     if lane_coord is None:
                         return None
@@ -6915,12 +6892,30 @@ class _CuteLaneIndexFacts:
     aligned: bool
     aligned_vars: frozenset[str] = frozenset()
     # Names known to hold integers: the index and offset vars of the active
-    # tiles (``_cute_lane_integer``).
+    # tiles (``chunk_lanes.lane_form``).
     integer_vars: frozenset[str] = frozenset()
     # True when the per-element lane index is proven nonnegative (e.g. a
     # flattened multi-dim grid starting at 0), so C-style ``%`` matches
     # floored modulo for positive divisors.
     nonnegative: bool = False
+    # What the names assigned above the lanes stand for, each one value for
+    # the packet: ``v_1 = indices_1 * 32`` is a multiple of 8.
+    outer: Mapping[str, ast.expr] = dataclasses.field(default_factory=dict)
+    # The tensors of integers a coordinate may load from (``idx[y]``).
+    integer_tensors: frozenset[str] = frozenset()
+
+    @functools.cached_property
+    def chunk(self) -> LaneChunk:
+        """The V lanes as ``chunk_lanes`` proves index forms over them."""
+        return LaneChunk(
+            self.index_var,
+            self.vec_width,
+            self.outer,
+            aligned=self.aligned_vars,
+            integers=self.integer_vars | {self.base_var, *self.aligned_vars},
+            integer_tensors=self.integer_tensors,
+            nonnegative=self.nonnegative,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7015,6 +7010,45 @@ class _CuteTileUnrollHoist:
     rows_at_lane_base: bool = False
 
 
+def _cute_rolled_lane_index_facts(
+    state: CodegenState, strategy: LoopedReductionStrategy, vec_lane_var: str
+) -> _CuteLaneIndexFacts | None:
+    """The lane facts of a rolled reduction's V-loop
+    (``CuteLoopedReductionEmitter.emit_lane_loop_body``):
+
+        for roffset_1 in range(0, 4096, 1024):
+            for reduction_lane_1 in range(1):
+                reduction_lane_base_1 = roffset_1 + thread_idx * 8 + ...
+                for reduction_vec_lane_1 in range_constexpr(8):
+                    rindex_1 = reduction_lane_base_1 + reduction_vec_lane_1
+
+    Each chunk starts at a multiple of the width: the loop starts at 0 and
+    steps by whole chunks of every thread."""
+    block_index = strategy.block_index
+    base_var = strategy.lane_context.base_index_var
+    vloop = strategy.lane_context.vloop
+    if base_var is None or vloop is None:
+        return None
+    width = strategy._cute_reduction_vec_width
+    own = {name for stmt in vloop.body for name in ReadWrites.from_ast(stmt).writes}
+    integers, integer_tensors = _index_integers(state)
+    return _CuteLaneIndexFacts(
+        strategy.index_var(block_index),
+        base_var,
+        vec_lane_var,
+        width,
+        aligned=True,
+        aligned_vars=frozenset((base_var, strategy.offset_var(block_index))),
+        integer_vars=integers,
+        integer_tensors=integer_tensors,
+        outer={
+            name: value
+            for name, value in _persistent_assignment_definitions(state).items()
+            if name not in own
+        },
+    )
+
+
 def _cute_looped_unroll_uniform_definitions(
     state: CodegenState,
     strategy: LoopedReductionStrategy,
@@ -7079,6 +7113,7 @@ def _cute_looped_unroll_uniform_definitions(
         [],
         lane_body,
         vloop,
+        _cute_rolled_lane_index_facts(state, strategy, vloop.target.id),
         index_var=index_var,
     )
     non_lane = (
@@ -7440,7 +7475,6 @@ def _cute_at_lane_base(node: ast.expr, lane: _CuteLaneIndexFacts) -> str:
     return ast.unparse(result)
 
 
-_CUTE_LANE_INT_CASTS = frozenset({"cutlass.Int32", "cutlass.Int64"})
 # The largest value every integer cast keeps.
 _CUTE_INT32_MAX = (1 << 31) - 1
 _CUTE_LANE_MIRRORED_COMPARE: dict[type[ast.cmpop], type[ast.cmpop]] = {
@@ -7451,17 +7485,10 @@ _CUTE_LANE_MIRRORED_COMPARE: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Eq: ast.Eq,
     ast.NotEq: ast.NotEq,
 }
-_CUTE_LANE_BINARY_CALLS: dict[str, type[ast.operator]] = {
-    "operator.add": ast.Add,
-    "operator.sub": ast.Sub,
-    "operator.mul": ast.Mult,
-    "operator.floordiv": ast.FloorDiv,
-    "operator.mod": ast.Mod,
-}
 # Calls the lane analysis evaluates as pure functions of their operands.
 _CUTE_LANE_PURE_CALLS = (
-    _CUTE_LANE_INT_CASTS
-    | _CUTE_LANE_BINARY_CALLS.keys()
+    INTEGER_CASTS
+    | BINARY_CALLS.keys()
     | COMPARISON_CALLS.keys()
     | {
         "_cute_python_mod",
@@ -7474,56 +7501,6 @@ _CUTE_LANE_PURE_CALLS = (
         "operator.invert",
     }
 )
-
-
-def _cute_lane_affine_form(node: ast.expr, index_var: str) -> tuple[int, int] | None:
-    """``(coefficient, offset)`` of an integer expression in ``index_var``.
-
-    Recognizes the index itself, integer literals, negation, addition and
-    subtraction (as operators or ``operator.add`` / ``operator.sub`` calls)
-    and integer casts.  ``None`` for anything else, including a coefficient
-    outside ``{0, 1}``.
-    """
-
-    def combine(
-        left: tuple[int, int] | None, right: tuple[int, int] | None, sign: int
-    ) -> tuple[int, int] | None:
-        if left is None or right is None:
-            return None
-        coefficient = left[0] + sign * right[0]
-        if coefficient not in (0, 1):
-            return None
-        return coefficient, left[1] + sign * right[1]
-
-    if isinstance(node, ast.Name):
-        return (1, 0) if node.id == index_var else None
-    if isinstance(node, ast.Constant):
-        return (0, node.value) if type(node.value) is int else None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        return combine(
-            (0, 0),
-            _cute_lane_affine_form(node.operand, index_var),
-            1 if isinstance(node.op, ast.UAdd) else -1,
-        )
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
-        return combine(
-            _cute_lane_affine_form(node.left, index_var),
-            _cute_lane_affine_form(node.right, index_var),
-            1 if isinstance(node.op, ast.Add) else -1,
-        )
-    if isinstance(node, ast.Call) and not node.keywords:
-        name = call_path_str(node.func)
-        if name in _CUTE_LANE_INT_CASTS and len(node.args) == 1:
-            return _cute_lane_affine_form(node.args[0], index_var)
-        if name in ("operator.add", "operator.sub") and len(node.args) == 2:
-            return combine(
-                _cute_lane_affine_form(node.args[0], index_var),
-                _cute_lane_affine_form(node.args[1], index_var),
-                1 if name == "operator.add" else -1,
-            )
-        if name == "operator.neg" and len(node.args) == 1:
-            return combine((0, 0), _cute_lane_affine_form(node.args[0], index_var), -1)
-    return None
 
 
 def _cute_lane_uniform_compare(
@@ -7552,26 +7529,25 @@ def _cute_lane_uniform_compare(
         # The row of a de-linearized subscript against its extent,
         # ``(index + k) // d < rows``: one value on every lane.
         return True
-    left_form = _cute_lane_affine_form(left, lane.index_var)
-    right_form = _cute_lane_affine_form(right, lane.index_var)
+    left_form = literal_form(left, lane.index_var)
+    right_form = literal_form(right, lane.index_var)
     if left_form is None or right_form is None:
         # A tile-relative bound, ``index - tile_offset < extent``, can be
         # uniform even though its scalar offset is not an integer literal.
         # Tile offsets are multiples of V whenever the lane base is aligned.
         # Prove the offset's residue instead of dropping this packet.
-        form = _cute_lane_affine_alignment(
-            ast.BinOp(left=left, op=ast.Sub(), right=right), lane
-        )
+        form = lane_form(ast.BinOp(left=left, op=ast.Sub(), right=right), lane.chunk)
         if form is None:
             return False
-        coefficient, alignment = form
-        if coefficient == 0:
+        if form.step == 0:
             # Unknown scalar offsets may wrap a narrowed integer at distinct
             # points. Do not infer cancellation through such casts.
             return ast.dump(left) == ast.dump(right)
-        if coefficient == -1:
+        if form.step == -1:
             op = _CUTE_LANE_MIRRORED_COMPARE[op]
-        return op in (ast.Lt, ast.GtE) and alignment % lane.vec_width == 0
+        elif form.step != 1:
+            return False
+        return op in (ast.Lt, ast.GtE) and form[1:] == (0, lane.vec_width)
     if left_form[0] == right_form[0]:
         # ``index + a  op  index + b``: a constant comparison.
         return True
@@ -7587,194 +7563,10 @@ def _cute_lane_uniform_compare(
     return False
 
 
-def _cute_lane_integer(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
-    """Whether ``node`` provably holds an integer: an integer literal, the
-    lane index or base, a tile index or offset var, an integer cast, or a
-    sum, product, quotient or remainder of integers.  A name the facts do
-    not know (a loaded value, say) may be a float.
-
-    The rule is deliberately narrow: other integer names -- a kernel
-    scalar, a module constant such as ``_BLOCK_SIZE_0``, a name assigned
-    above the V-loop -- count as unknown too, so ``row * d`` over them stays
-    unproved and the site keeps scalar loads.  The V-loop body's pure
-    single-assignment definitions are inlined first, so a name the body
-    assigns an integer expression is followed.
-
-    Not ``scalar_integer._integer_expression``: that one proves a value
-    replays exactly, so it takes a cast only of an integer (rounding before
-    the cast could change it), while here only the result's integrality
-    counts, so any integer cast does; and here the lowered index's
-    ``operator`` calls and ``_cute_python_mod`` are followed."""
-    if isinstance(node, ast.Name):
-        return node.id in {
-            lane.index_var,
-            lane.base_var,
-            *lane.aligned_vars,
-            *lane.integer_vars,
-        }
-    if isinstance(node, ast.Constant):
-        return type(node.value) is int
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        return _cute_lane_integer(node.operand, lane)
-    if isinstance(node, ast.BinOp) and isinstance(
-        node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
-    ):
-        return _cute_lane_integer(node.left, lane) and _cute_lane_integer(
-            node.right, lane
-        )
-    if isinstance(node, ast.Call) and not node.keywords:
-        name = call_path_str(node.func)
-        if name in _CUTE_LANE_INT_CASTS and len(node.args) == 1:
-            return True
-        if name in _CUTE_LANE_BINARY_CALLS or name in (
-            "_cute_python_mod",
-            "operator.neg",
-        ):
-            return all(_cute_lane_integer(arg, lane) for arg in node.args)
-    return False
-
-
-def _cute_lane_affine_alignment(
-    node: ast.expr, lane: _CuteLaneIndexFacts
-) -> tuple[int, int] | None:
-    """Coefficient of the lane index and a proved multiple of its offset.
-
-    Sums and negations follow their terms.  A product, quotient or remainder
-    of integer operands (``_cute_lane_integer``) that hold one value across
-    the packet (``_cute_lane_invariant``) has coefficient 0; a product
-    multiplies the operands' multiples, so it needs integer operands (``s *
-    8`` with ``s = 0.5`` is no multiple of 8).  An integer cast of a
-    non-integer holds one unknown integer; one of an integer keeps its form
-    only while the lanes hold one value or ascend: a cast wraps modulo a
-    power of two, which an aligned ascending packet never straddles, but a
-    descending one may right after its first lane (``cutlass.Int64(-index +
-    (-2147483648))`` as an Int32 sum).  The remainder ``(index + k) mod
-    d`` of a de-linearized subscript, ``k`` and ``d`` multiples of V, has
-    coefficient 1: on an aligned packet it is the base's remainder, a
-    multiple of V below ``d`` (Python's remainder by a positive ``d``), plus
-    the lane.
-    """
-    if isinstance(node, ast.Name):
-        if node.id == lane.index_var:
-            return 1, 0
-        return 0, lane.vec_width if node.id in lane.aligned_vars else 1
-    if isinstance(node, ast.Constant) and type(node.value) is int:
-        return 0, abs(node.value)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        return _cute_lane_negated(
-            _cute_lane_affine_alignment(node.operand, lane),
-            isinstance(node.op, ast.USub),
-        )
-    if isinstance(node, ast.Call) and not node.keywords:
-        name = call_path_str(node.func)
-        if name in _CUTE_LANE_INT_CASTS and len(node.args) == 1:
-            if _cute_lane_integer(node.args[0], lane):
-                form = _cute_lane_affine_alignment(node.args[0], lane)
-                if form is not None and form[0] in (0, 1):
-                    return form
-            return _cute_lane_uniform_integer(node, lane)
-        if name == "operator.neg" and len(node.args) == 1:
-            return _cute_lane_negated(
-                _cute_lane_affine_alignment(node.args[0], lane), True
-            )
-        if name in _CUTE_LANE_BINARY_CALLS and len(node.args) == 2:
-            return _cute_lane_affine_alignment(
-                ast.BinOp(
-                    left=node.args[0],
-                    op=_CUTE_LANE_BINARY_CALLS[name](),
-                    right=node.args[1],
-                ),
-                lane,
-            )
-        if name == "_cute_python_mod" and len(node.args) == 2:
-            dividend, divisor = node.args
-            if _cute_lane_divisor(divisor, lane) is not None and _cute_lane_contiguous(
-                dividend, lane
-            ):
-                return 1, lane.vec_width
-            return _cute_lane_uniform_integer(node, lane)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
-        left = _cute_lane_affine_alignment(node.left, lane)
-        right = _cute_lane_affine_alignment(node.right, lane)
-        if left is None or right is None:
-            return None
-        coefficient = left[0] + (
-            right[0] if isinstance(node.op, ast.Add) else -right[0]
-        )
-        if coefficient not in (-1, 0, 1):
-            return None
-        return coefficient, math.gcd(left[1], right[1])
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        if _cute_lane_uniform_integer(node, lane) is None:
-            return None
-        left = _cute_lane_affine_alignment(node.left, lane)
-        right = _cute_lane_affine_alignment(node.right, lane)
-        if left is None or right is None or left[0] or right[0]:
-            return None
-        return 0, left[1] * right[1]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        # Raw ``%`` lowers to C-style remainder, which matches floored modulo
-        # when the dividend is nonnegative: ``index + k`` with a nonnegative
-        # ``lane.index_var`` and ``k >= 0`` a multiple of V.
-        if lane.nonnegative and _cute_lane_divisor(node.right, lane) is not None:
-            dividend = _cute_lane_affine_form(node.left, lane.index_var)
-            if (
-                dividend is not None
-                and dividend[0] == 1
-                and dividend[1] >= 0
-                and dividend[1] % lane.vec_width == 0
-            ):
-                return 1, lane.vec_width
-        return _cute_lane_uniform_integer(node, lane)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv):
-        return _cute_lane_uniform_integer(node, lane)
-    return None
-
-
-def _cute_lane_uniform_integer(
-    node: ast.expr, lane: _CuteLaneIndexFacts
-) -> tuple[int, int] | None:
-    """``(0, 1)``, the form of an integer ``node`` holding one value across
-    the packet (``_cute_lane_integer``, ``_cute_lane_invariant``), else None."""
-    if _cute_lane_integer(node, lane) and _cute_lane_invariant(node, lane):
-        return 0, 1
-    return None
-
-
-def _cute_lane_negated(
-    form: tuple[int, int] | None, negate: bool
-) -> tuple[int, int] | None:
-    """``form`` of ``-x`` when ``negate`` (the multiple is unchanged)."""
-    if form is None or not negate:
-        return form
-    return -form[0], form[1]
-
-
-def _cute_lane_divisor(node: ast.expr, lane: _CuteLaneIndexFacts) -> int | None:
-    """The divisor of a lane quotient or remainder: a literal positive
-    multiple of V (else None).  Only a literal counts (after inlining the
-    body's definitions); a divisor held in a kernel argument or module
-    constant keeps the site scalar.  The affine form reads through integer
-    casts, so a literal above ``2**31 - 1`` is refused: a 32-bit cast wraps
-    it (``cutlass.Int32(4294967280)`` divides by -16)."""
-    form = _cute_lane_affine_form(node, lane.index_var)
-    if (
-        form is None
-        or form[0] != 0
-        or not 0 < form[1] <= _CUTE_INT32_MAX
-        or form[1] % lane.vec_width
-    ):
-        return None
-    return form[1]
-
-
 def _cute_lane_contiguous(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
     """Whether ``node`` is ``index + k`` with ``k`` a multiple of V, so the
     lanes of an aligned packet take consecutive values from a multiple of V."""
-    if not lane.aligned:
-        return False
-    form = _cute_lane_affine_alignment(node, lane)
-    return form is not None and form[0] == 1 and form[1] % lane.vec_width == 0
+    return lane.aligned and contiguous_lanes(node, lane.chunk)
 
 
 def _cute_lane_invariant(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
@@ -7794,8 +7586,8 @@ def _cute_lane_invariant(node: ast.expr, lane: _CuteLaneIndexFacts) -> bool:
     if isinstance(node, ast.BinOp):
         if (
             isinstance(node.op, ast.FloorDiv)
-            and _cute_lane_divisor(node.right, lane) is not None
             and _cute_lane_contiguous(node.left, lane)
+            and lane_form(node, lane.chunk) is not None
         ):
             return True
         operands = [node.left, node.right]
@@ -8858,13 +8650,35 @@ def _masked_vector_row(state: CodegenState, strategy: object) -> bool:
     several ``threads * V`` elements apart, each from a multiple of V with
     every lane live, as an unrolled masked row's live chunks are
     (``_plan_unrolled_masked_row``).  So a flat index that steps by one over
-    a chunk's lanes (``chunk_lane_form``) reads one packet there."""
+    a chunk's lanes (``chunk_lanes.lane_form``) reads one packet there."""
     from ..reduction_strategy import PersistentReductionStrategy
 
     return (
         isinstance(strategy, PersistentReductionStrategy)
         and strategy._synthetic_cute_lane_var
         in state.device_function.cute_state.lanes.vector_row_lanes
+    )
+
+
+def _rolled_vector_row(strategy: object) -> bool:
+    """Whether ``strategy`` is a rolled reduction whose lanes are V-wide
+    chunks, each from a multiple of V (``_cute_rolled_lane_index_facts``)."""
+    from ..reduction_strategy import LoopedReductionStrategy
+
+    return (
+        isinstance(strategy, LoopedReductionStrategy)
+        and strategy._cute_reduction_vec_width > 1
+        and strategy.lane_context.base_index_var is not None
+    )
+
+
+def _packet_row(state: CodegenState, strategy: object) -> bool:
+    """Whether ``strategy`` is a row whose lanes are V-wide chunks, each from
+    a multiple of V, that a flat index may read as packets."""
+    return (
+        _unrolled_masked_row(strategy)
+        or _masked_vector_row(state, strategy)
+        or _rolled_vector_row(strategy)
     )
 
 
@@ -8884,7 +8698,7 @@ def _cute_unrolled_row_index_block(
         if block_id is None:
             continue
         strategy = _cute_lane_strategy(state, block_id)
-        if _unrolled_masked_row(strategy) or _masked_vector_row(state, strategy):
+        if _packet_row(state, strategy):
             if found is not None:
                 return None
             found = block_id
@@ -9246,6 +9060,7 @@ def _cute_vector_load_ctx(
                     isinstance(strategy, LoopedReductionStrategy)
                     and lane_axis_pos == len(index_exprs) - 1
                 )
+                and not _masked_vector_row(state, strategy)
             )
             or lane_rebased
             or (
@@ -11024,6 +10839,9 @@ def _(state: CodegenState) -> object:
                 mask_expr=site.mask_expr,
                 eviction_suffix=eviction_suffix,
                 lane_axis_pos=rolled_lane_axis_pos,
+                predicated=_cute_tile_packet_loads_predicated(
+                    state, tensor, vec_width
+                ),
             )
             load_expr = None if hoisted is None else hoisted[0]
             # A persistent vec wrapper cannot hoist an address component
@@ -11037,6 +10855,8 @@ def _(state: CodegenState) -> object:
                 )
             ):
                 branch_vec_candidate = (vec_block_id, vec_width)
+            elif hoisted is not None and hoisted[2]:
+                value_expr = expr_from_string(hoisted[0])
             elif hoisted is not None and _cute_reduction_packet_fill_is_dead(
                 state, strategy, tensor, subscript, site.mask_expr, extra_mask
             ):

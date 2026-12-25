@@ -973,6 +973,37 @@ def _row_loads_slices(
     )
 
 
+def _gathered_row_block(env: CompileEnvironment, device_ir: DeviceIR) -> int | None:
+    """The one block that every reduction of a kernel of one root grid reduces,
+    where the kernel binds with static shapes and a load gathers the row
+    (``_row_loads_slices`` false), a rolled row too and under any tile axes.
+    The kernel's structure alone decides."""
+    spec = env.config_spec
+    fact = spec.reduction_kernel_fact
+    if (
+        not env.settings.static_shapes
+        or spec.matmul_facts
+        or fact is None
+        or len(device_ir.grid_block_ids) != 1
+        or any(
+            descriptor.category not in SIZED_REDUCTION_CATEGORIES
+            for descriptor in fact.reductions
+        )
+    ):
+        return None
+    blocks = {descriptor.block_id for descriptor in fact.reductions}
+    if len(blocks) != 1:
+        return None
+    (block_id,) = blocks
+    if (
+        block_id is None
+        or spec.cute_static_reduction_extents.get(block_id) is None
+        or _row_loads_slices(env, device_ir, block_id)
+    ):
+        return None
+    return block_id
+
+
 def _row_gathers_lanes_apart(
     env: CompileEnvironment, device_ir: DeviceIR, block_id: int
 ) -> bool:
@@ -1499,27 +1530,8 @@ class CuteLaneSplitCtaRowHeuristic(AutotunerHeuristic):
         of them gathers is a fact of the structure too."""
         spec = env.config_spec
         blocks = cute_lone_row_reduction(spec, spec.cute_vector_widths)
-        fact = spec.reduction_kernel_fact
-        if (
-            not env.settings.static_shapes
-            or blocks is None
-            or fact is None
-            or len(device_ir.grid_block_ids) != 1
-        ):
-            return None
-        block_id = blocks[1]
-        if (
-            not fact.reductions
-            or any(
-                descriptor.block_id != block_id
-                or descriptor.category not in SIZED_REDUCTION_CATEGORIES
-                for descriptor in fact.reductions
-            )
-            or spec.cute_static_reduction_extents.get(block_id) is None
-            or _row_loads_slices(env, device_ir, block_id)
-        ):
-            return None
-        return block_id
+        block_id = _gathered_row_block(env, device_ir)
+        return block_id if blocks is not None and blocks[1] == block_id else None
 
     @classmethod
     def register_facts(
@@ -1528,7 +1540,7 @@ class CuteLaneSplitCtaRowHeuristic(AutotunerHeuristic):
         # Independent of seed generation, so a pinned config of the knob and
         # a compilation without heuristics stay cache-safe; it runs before
         # the seeds, which spell the knob, on the same structure.
-        if cls._lone_row_block(env, device_ir) is None:
+        if _gathered_row_block(env, device_ir) is None:
             return frozenset()
         enable_cute_proven_bounds(env.config_spec)
         return cls.CACHE_SPECIALIZATION_FACTS
