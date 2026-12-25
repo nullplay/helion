@@ -2099,6 +2099,40 @@ def _hoist_transposed_vector_loads(s: _KernelDefState) -> None:
     )
 
 
+def _sink_transposed_vector_stores(s: _KernelDefState) -> None:
+    from ..memory_ops import cute_tensor_base_is_aligned
+    from ..packet_store_policy import POLICY_PACKET_BYTES
+    from ..packet_store_policy import policy_flush_names
+    from ..sink_transposed_vector_stores import sink_transposed_vector_stores
+    from ..target_facts import widest_packet_bytes
+
+    ctx = s.ctx
+    renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+    flush_names = policy_flush_names(
+        ctx.config.cute_store_policy, ctx.target_device_capability, torch.version.cuda
+    )
+    s.definition.body = sink_transposed_vector_stores(
+        s.definition.body,
+        tensors=tensors,
+        base_aligned=lambda tensor, nbytes: cute_tensor_base_is_aligned(
+            ctx.env, tensor, nbytes
+        ),
+        proven_disjoint_tensor_pairs=disjoint,
+        proven_tensor_stride_values={
+            (renamed.get(name, name), dim): value
+            for (name, dim), value in ctx.proven_tensor_stride_values.items()
+        },
+        constexpr_values=ctx.constexpr_values,
+        # A policy's flush helpers write 16 bytes.
+        max_packet_bytes=POLICY_PACKET_BYTES
+        if flush_names
+        else widest_packet_bytes(ctx.env.config_spec.target_device_capability),
+        flush_names=flush_names,
+        new_var=ctx.new_var,
+    )
+
+
 def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
     from ..hoist_vector_broadcast_loads import hoist_vector_broadcast_loads
 
@@ -2749,6 +2783,16 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # After ``stage_cta_loads``/``stage_cta_stores`` (so explicit SMEM
         # staging takes priority when enabled) and before ``guard_lanes`` /
         # ``predicate_element_loads`` / ``hint_element_loads``.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "sink_transposed_vector_stores",
+        _always,
+        _sink_transposed_vector_stores,
+        # After ``hoist_transposed_vector_loads``: a store sunk first would
+        # stand outside the guard that pass proves over the whole nest.
+        # The packets it writes take ``cute_store_policy`` themselves
+        # (``lower_packet_store_policy`` ran).
         requires=(RENAMED,),
     ),
     KernelDefPass(
