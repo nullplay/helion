@@ -9,6 +9,7 @@ from typing import cast
 import sympy
 from torch._inductor import config
 from torch._inductor import metrics
+from torch._inductor.codegen import simd
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import WorkspaceZeroMode
@@ -16,12 +17,17 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.codegen.triton_combo_kernel import ComboKernel
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import ConcatKernel
+from torch._inductor.ir import NonOwningLayout
 from torch._inductor.ir import Reduction
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
+from torch._inductor.scheduler import ForeachKernelSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
+from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
@@ -68,7 +74,6 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.multi_kernel import MultiKernel
     from torch._inductor.codegen.simd import SIMDKernel
     from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-    from torch._inductor.scheduler import FusedSchedulerNode
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
 
@@ -77,6 +82,15 @@ if TYPE_CHECKING:
 # SIMDKernelFeatures need not have a separate indexing schedule.
 _HAS_MATMUL_ROW_EPILOGUE = hasattr(
     SIMDScheduling, "_codegen_native_matmul_row_epilogue"
+)
+
+
+# Older Inductor versions need not have the feature builder and launch
+# helper used by the partitioned combo path. Keep their separate launches.
+_HAS_COMBO = (
+    hasattr(simd, "NodeInfo")
+    and hasattr(SIMDScheduling, "_kernel_features_from_nodes")
+    and hasattr(SIMDScheduling, "_launch_kernel_and_cleanup")
 )
 
 
@@ -275,6 +289,83 @@ class HelionScheduling(SIMDScheduling):
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
         self._template_scheduling = TritonScheduling(scheduler)
+        if scheduler is not None and config.cuda_backend == "helion":
+            self._keep_foreach_members_fusible()
+
+    @staticmethod
+    def _keep_foreach_members_fusible() -> None:
+        """SchedulerNode._compute_attrs builds the backend before
+        Scheduler.create_foreach_nodes, while individual members can still
+        stay available to normal fusion. Besides explicit foreach operations,
+        ConcatKernel.create registers a list under BackendFeature.FOREACH.
+        Grouping it now prevents fusion with reductions: for example,
+        `return torch.cat([x, y]), x.sum(-1)` can store the x slice in the
+        sum kernel (`out0[tile_x, :] = tmp0`); a foreach cannot fuse with
+        that sum, so `tmp0 = in0[tile_x, :]` runs in a second kernel too.
+        """
+        graph = V.graph
+
+        def writes_cat_slice(name: str) -> bool:
+            op = graph.name_to_op[name]
+            if not isinstance(op, ComputedBuffer):
+                return False
+            layout = op.get_layout()
+            if not isinstance(layout, NonOwningLayout) or layout.device.type != "cuda":
+                return False
+            cat = graph.get_buffer(layout.view.get_name())
+            # torch.cat(torch._foreach_neg([x, y])) also writes cat slices,
+            # but those stores belong to the negations, not to cat's copies.
+            return isinstance(cat, ConcatKernel) and not op.get_origins().isdisjoint(
+                cat.get_origins()
+            )
+
+        for key, names in list(graph.lists.items()):
+            if names and all(map(writes_cat_slice, names)):
+                del graph.lists[key]
+        if not graph.lists:
+            return
+
+        # Leave both ends of an edge to ordinary computation available for
+        # fusion. For a, b = torch._foreach_add([x, y], 1), grouping makes
+        # a * b reload both outputs instead of computing (x + 1) * (y + 1)
+        # in one loop. Likewise a.sum() or a sum feeding the foreach needs
+        # a separate launch: ForeachKernelSchedulerNode refuses reductions.
+        # Reads between foreach operations can still fuse member by member.
+        members = {name for names in graph.lists.values() for name in names}
+        computed = {
+            name: (op.get_name(), op.get_read_names())
+            for name, op in graph.name_to_op.items()
+            if isinstance(op, ComputedBuffer) and op.get_layout().device.type == "cuda"
+        }
+        outside = computed.keys() - members
+        outside_reads: set[str] = set()
+        outside_writes: set[str] = set()
+
+        def can_group(name: str) -> bool:
+            if name not in computed:
+                return True
+            output, inputs = computed[name]
+            return output not in outside_reads and outside_writes.isdisjoint(inputs)
+
+        # Follow the edges through chains of lists. With c, d = foreach_mul(
+        # [a, b], 2); return a, c*d, ungrouping just c and d still lets
+        # them fuse into the group of a and b, leaving c*d a second launch.
+        while outside and graph.lists:
+            for name in outside:
+                output, inputs = computed[name]
+                outside_reads.update(inputs)
+                outside_writes.add(output)
+            outside.clear()
+            for key, names in list(graph.lists.items()):
+                remaining = [name for name in names if can_group(name)]
+                if len(remaining) == len(names):
+                    continue
+                if len(remaining) > 1:
+                    graph.lists[key] = remaining
+                else:
+                    del graph.lists[key]
+                    remaining = []
+                outside.update((computed.keys() & set(names)) - set(remaining))
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -294,6 +385,17 @@ class HelionScheduling(SIMDScheduling):
         # whose online_softmax_reduce HelionKernel emits (HelionPostGradPass
         # applies a copy of the rewrite before 2.17).
         features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        if (
+            device.type == "cuda"
+            and _HAS_COMBO
+            and not config.generate_intermediate_hooks
+        ):
+            # foreach_group_loop and foreach_map register lists with Inductor.
+            # Without them torch._foreach_add([x, y], 1) launches two kernels
+            # instead of one with two loops. See _keep_foreach_members_fusible
+            # for exceptions. Keep the ordinary per-node schedules in debug
+            # mode: only those emit run_intermediate_hooks('neg', buf0).
+            features.add(BackendFeature.FOREACH)
         for feature in (
             MIX_ORDER_REDUCTION,
             DTYPE_SHAPE_PROPAGATION,
@@ -690,11 +792,114 @@ class HelionScheduling(SIMDScheduling):
                 template_node, epilogue_nodes, prologue_nodes, **kwargs
             )
 
-    def codegen_combo_kernel(self, combo_kernel_node: Any) -> None:  # noqa: ANN401
-        # SIMDScheduling's combo kernels are Triton's: "expected self.kernel_type
-        # to subclass TritonKernel". Only PyTorch before 2.17 hands one to a
-        # backend without BackendFeature.FOREACH (test_unsupported).
-        raise Unsupported("combo_kernels")
+    def codegen_combo_kernel(
+        self, combo_kernel_node: ForeachKernelSchedulerNode
+    ) -> None:
+        """Inductor groups the independent schedules, both for explicit
+        foreach operations and, with config.combo_kernels, after fusion.
+        Use its argument partitions but emit Helion loops, not the Triton
+        program-id arithmetic of SIMDScheduling.generate_combo_kernel_code.
+        """
+        assert self.scheduler is not None
+        # Older torch versions can form opt-in groups without asking for
+        # FOREACH, e.g. on MPS with its smaller buffer-argument budget.
+        device = combo_kernel_node.get_device()
+        if device is None or device.type != "cuda" or not _HAS_COMBO:
+            raise Unsupported("combo_kernels")
+        candidates: dict[BaseSchedulerNode, simd.NodeInfo] = {}
+        standalone: list[BaseSchedulerNode] = []
+        for node in combo_kernel_node.get_subkernel_nodes():
+            restore_unfused_reindex(node)
+            nodes = [
+                n
+                for n in node.get_nodes()
+                if n.get_name() not in self.scheduler.removed_ops
+            ]
+            if not nodes:
+                continue
+            # A reduction can need a workspace and a second launch; a dot
+            # can have a separate epilogue. Keep those schedules intact.
+            if config.generate_intermediate_hooks or any(
+                n.is_reduction() or has_dot(n) for n in nodes
+            ):
+                standalone.append(node)
+                continue
+            check_supported(nodes)
+            features = self._kernel_features_from_nodes(nodes)
+            schedule = features.node_schedule
+            tiling, scores = self.get_tiling_and_scores(
+                schedule, features.numel, features.reduction_numel
+            )
+            # Only a single flat loop can use the partition's shared x
+            # block. Keep a tiled transpose's [y, x] and a masked cat's
+            # separate segments (create_kernel_choices) as they are.
+            if set(tiling) != {"x", "r0_"} or masked_parts(schedule):
+                standalone.append(node)
+                continue
+            candidates[node] = simd.NodeInfo(
+                node_schedule=schedule,
+                tiling=tiling,
+                tiling_scores=scores,
+                numel=features.numel,
+                rnumel=features.reduction_numel,
+                features=features,
+                is_persistent_reduction=False,
+            )
+        if candidates:
+            for group in ComboKernel.horizontal_partition(
+                list(candidates),
+                self,
+                candidates,
+                custom_algorithm=combo_kernel_node.use_custom_partition_algo,
+            ):
+                if len(group) > 1:
+                    self._codegen_pointwise_combo([candidates[n] for n in group])
+                else:
+                    standalone.extend(group)
+        # The scheduler's last uses are for the *whole* foreach. Calling
+        # codegen_node twice must not emit `del y` after the first call in
+        # `kernel0(x); kernel1(y)`.
+        if standalone:
+            pending = self.scheduler.buffer_names_to_free
+            self.scheduler.buffer_names_to_free = OrderedSet()
+            try:
+                for node in standalone:
+                    assert isinstance(node, (SchedulerNode, FusedSchedulerNode))
+                    self.codegen_node(node)
+            finally:
+                self.scheduler.buffer_names_to_free = pending
+        self.free_buffers_in_scheduler()
+
+    def _codegen_pointwise_combo(self, pieces: list[simd.NodeInfo]) -> None:
+        # The first loop starts at pid 0. Put the most work there, leaving
+        # the short tails together at the end of the launch.
+        pieces.sort(key=lambda info: -int(info.numel))
+        roots: list[HelionKernel] = []
+        for info in pieces:
+            root = HelionKernel(
+                info.tiling, features=info.features, tiling_scores=info.tiling_scores
+            )
+            root.shared_x = True
+            if roots:
+                # Distinct indexing and CSE state per loop, but one parameter
+                # list. For example x + a and y + a refer to the same in1,
+                # and the second load of a is not a use of the first tmp1.
+                root.args = roots[0].args
+                root.arguments = roots[0].arguments
+                metrics.generated_kernel_count -= 1
+            self.process_kernel(root, info.node_schedule)
+            root.codegen_body()
+            roots.append(root)
+        first, *siblings = roots
+        for root in siblings:
+            first.inplace_update_buffers.update(root.inplace_update_buffers)
+            first.extra_imports.update(root.extra_imports)
+            first.uses_rand |= root.uses_rand
+        schedule = [n for info in pieces for n in info.node_schedule]
+        with V.set_kernel_handler(first):
+            source = first.codegen_kernel(siblings=siblings)
+        first.kernel_name = self.define_kernel(source, schedule, first)
+        self._launch_kernel_and_cleanup(first, schedule, free_buffers=False)
 
     def codegen_node_schedule_with_kernel(
         self, node_schedule: list[Any], kernel: SIMDKernel[Any]
