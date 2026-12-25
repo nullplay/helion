@@ -948,6 +948,37 @@ def cute_tensor_base_mod16(
     return None
 
 
+def cute_update_has_own_base(tensor: torch.Tensor) -> bool:
+    """Whether an update packet may rely on the traced base alignment.
+
+    ``flat = storage[3:]`` and ``x = flat.as_strided(size, stride, 5)``
+    give x an absolute offset of five, not eight. Adding the offset to the
+    stand-in's input residue could emit a misaligned vector load/store or
+    red.global.add. Even a view of fresh storage can take its offset from
+    flat.storage_offset(), which the stand-in traces as zero. Require the
+    allocation itself or a direct versioned input, never a wrapper view.
+
+    Even ``x.as_strided_(x.size(), x.stride(), x.storage_offset() // 4)``
+    leaves the stand-in's metadata unchanged but moves offset 8 to 2 at
+    launch. It bumps the stand-in's version. Decline where that counter
+    is missing or changed, or opaque host code voided storage provenance.
+    See KNOWN_GAPS.md: cute-packet-base-proof-places-views-on-the-stand-in,
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace and
+    aot-export-serves-other-input-classes.
+    """
+    env = CompileEnvironment.current()
+    if (
+        torch.is_inference(tensor)
+        or tensor._version != 0
+        or env.tensor_storage_provenance(tensor) is None
+    ):
+        return False
+    return (
+        not env.config_spec.unversioned_aot_code
+        and env.tensor_input_source(tensor) is not None
+    ) or env.allocation_is_non_overlapping(tensor)
+
+
 def cute_tensor_base_is_aligned(
     env: CompileEnvironment,
     tensor: torch.Tensor,
@@ -6082,6 +6113,7 @@ def _(state: CodegenState) -> ast.AST:
                 tensor_name=site.tensor_name,
                 vec_width=wrapper.vec_width,
                 dtype=tensor.dtype,
+                update_has_own_base=cute_update_has_own_base(tensor),
             )
         )
     elif store_uses_pointer and topk is None and not value_readdressed:
@@ -9873,6 +9905,7 @@ def _cute_record_sinkable_scalar_store(
         tensor_name=tensor_name,
         vec_width=wrapper.vec_width,
         dtype=tensor.dtype,
+        update_has_own_base=cute_update_has_own_base(tensor),
     )
 
 
