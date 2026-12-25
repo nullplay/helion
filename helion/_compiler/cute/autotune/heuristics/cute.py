@@ -5714,12 +5714,14 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
         shapes: tuple[tuple[int, int | None, int | None], ...],
         vec: int | None = None,
         blocks: Mapping[int, int] | None = None,
+        threads: Mapping[int, int] | None = None,
         **knobs: object,
     ) -> list[Config]:
         """A seed of ``plan``'s column and reduced tiles for each shape
         ``(column threads, row threads, rows per chunk)`` the tiles'
         fragments hold, every other block one split (or its size in
-        ``blocks``) on one thread: the column tile that many packets wide,
+        ``blocks``) on one thread (or its count in ``threads``): the column
+        tile that many packets wide,
         the whole loop's rows per chunk for None rows, and
         ``_column_row_threads`` row threads for None threads.  Packets are 16
         bytes unless ``vec`` gives their width in elements; ``knobs`` go into
@@ -5767,6 +5769,7 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
                     },
                     {
                         **splits,
+                        **(threads or {}),
                         column_block_id: column_threads,
                         reduced_block_id: row_threads,
                     },
@@ -6314,6 +6317,8 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     # The fewest CTAs a grid of two splits per CTA keeps for the two-split
     # seed: several per SM of a B200 or GB300.
     TWO_SPLIT_MIN_CTAS = 1024
+    # What a load fetches from memory at least on SM100.
+    SECTOR_BYTES = 32
     # The seeds' grid order (``_outnumbers_resident_ctas``) and whether a
     # seed's grid leaves SMs idle depend on the SM count as well.
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata", "device_num_sm"})
@@ -6717,10 +6722,94 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                         {column_block_id: vec, inner_split: 2},
                     ),
                 )
+        seeds += cls._transposed_input_seeds(env, plan, vec, splits)
         polynomial = cls._polynomial_seed(env, device_ir, plan, vec=vec)
         if polynomial is not None:
             seeds.append(polynomial)
         return dedupe_configs(seeds)
+
+    @classmethod
+    def _transposed_input_seeds(
+        cls,
+        env: CompileEnvironment,
+        plan: tuple[int, int, torch.Tensor],
+        vec: int,
+        splits: Mapping[int, int],
+    ) -> list[Config]:
+        """Seeds with threads along another grid axis, for a loop that also
+        loads an input contiguous along that axis: the first kernel of ``y = x
+        + w.transpose(1, 2)`` and ``y.sum(0)``, split in chunks of rows::
+
+            for tile_s, tile_h, tile_c in hl.tile([splits, H, C]):
+                acc = hl.zeros([tile_s, tile_h, tile_c], dtype=torch.float32)
+                for tile_r in hl.tile(rows_per_split):
+                    y = (
+                        x[tile_s, tile_h, tile_r, tile_c]
+                        + w_t[tile_s, tile_h, tile_r, tile_c]
+                    )  # w_t's stride is 1 along tile_h
+                    out[tile_s, tile_h, tile_r, tile_c] = y
+                    acc = acc + torch.sum(y, -2)
+
+        At one ``tile_h`` per CTA, as in the seeds above, each element of
+        ``w_t`` fetches a memory sector of 32 bytes for itself.  These give
+        ``tile_h`` a sector's elements, one per thread (16 of bf16), beside 2
+        or 4 packets of columns and 8 row threads.  The default search does
+        not come to that from the seeds above: two of three quick searches of
+        such a kernel ended at one ``tile_h`` per CTA, at 100 us, the third
+        at 29.  Measured on B200 (trace timer, cold L2; the best of the
+        seeds above, then these two; bf16, us): 13 splits of 105 rows over
+        [96, 96], 95.5, 21.0 and 18.4, with two transposed inputs of four
+        185.5, 31.7 and 33.3; 16 splits of 64 rows over [64, 256] 118.0,
+        21.7 and 21.6.  The stores go in the accumulating pass and the row
+        loop unrolls 4 and 2 deep (28.2, 45.3 and 31.6 us with 8 and plain
+        stores), and the columns come first in the grid order (34 to 73 us in
+        the default order)."""
+        column_block_id, reduced_block_id, _source = plan
+        spec = env.config_spec
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        # The grid axis, and the element size, of a load contiguous along
+        # neither the columns nor the rows.
+        across = {
+            block_id: op.dtype.itemsize
+            for op in spec.memory_op_facts
+            if op.kind == "load"
+            and op.dtype in cls.SEED_DTYPES
+            and {column_block_id, reduced_block_id} <= set(op.subscript_block_ids)
+            for block_id, stride in zip(
+                op.subscript_block_ids, op.subscript_strides, strict=True
+            )
+            if stride == 1 and block_id in splits
+        }
+        if len(across) != 1:
+            return []
+        ((block_id, itemsize),) = across.items()
+        tile = min(
+            cls.SECTOR_BYTES // itemsize,
+            next_power_of_2(max(1, block_specs[block_id].size_hint)),
+        )
+        fragment = block_specs[block_id]._fragment(spec)
+        if tile < 2 or not fragment.low <= tile <= fragment.high:
+            return []
+        accumulates = bool(spec.cute_accumulate_store_sites)
+        orders = cls._column_first_orders(env, column_block_id)
+        seeds = []
+        for column_threads, unroll in ((2, 4), (4, 2)):
+            knobs: dict[str, object] = {}
+            if accumulates:
+                knobs["cute_accumulate_stores"] = True
+                knobs["cute_lane_unroll"] = unroll
+            if orders is not None:
+                knobs["loop_orders"] = orders
+            seeds += cls._shape_seeds(
+                spec,
+                plan,
+                ((column_threads, 8, 64),),
+                vec=vec,
+                blocks={block_id: tile},
+                threads={block_id: tile},
+                **knobs,
+            )
+        return seeds
 
     # The device-loop targets whose fp32 forms are polynomial evaluations of
     # a dozen or more instructions per element (``cute.math.erf``,
@@ -6803,6 +6892,7 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             ((4 * scale, max(1, 8 // scale), 64),),
             vec=half,
             blocks=None,
+            threads=None,
             **knobs,
         )
         return seeds[0] if seeds else None
@@ -7431,6 +7521,21 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     # unroll.
     WHOLE_CHUNK_ROWS = 256
     WHOLE_CHUNK_UNROLL = 16
+    # The shapes a loop that stores its slab gets beside the measured ones:
+    # one L2 line of a row per CTA (8 packets of 16 bytes) and half of one,
+    # over 32 and 64 reduction threads. Such a loop streams its rows in and
+    # out, and rows of 256 bytes or more keep too few of them in flight.
+    # B200, trace timer, cold L2 (us; the best of the shapes above, then
+    # these two): y = x * w and y.sum(0) of [1024, 8192] bf16 16.8, 10.8 and
+    # 10.6, of [4096, 8192] 65.4, 38.8 and 38.5; silu and its sum over
+    # [2048, 16384] bf16 39.4, 32.2 and 32.1, [2048, 8192] fp32 30.8, 22.8
+    # and 23.0, and the middle dim of [64, 784, 512] bf16 29.2, 27.9 and
+    # 25.5. A sum alone reads 14.5, 15.7 and 14.2 and keeps its seeds, and so
+    # does a reduction no longer than their chunk of 256 rows (not measured).
+    STREAMED_SLAB_SHAPES: ClassVar[list[tuple[int, int, int, int]]] = [
+        (8, 32, 256, 8),
+        (4, 64, 256, 4),
+    ]
     # An L2 line: an input whose CTA rows are narrower in its dtype, or one
     # line wide off the line boundaries, shares its lines with the
     # neighboring CTAs, so it keeps the default policy
@@ -7520,6 +7625,16 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             reduction_threads,
             reduction_threads * cls.NARROW_UNROLL,
             cls.NARROW_UNROLL,
+        )
+
+    @staticmethod
+    def _stores_its_slab(spec: ConfigSpec, tile_block_id: int, reduced: int) -> bool:
+        """Whether a value loaded over the reduced slab is stored over it as
+        well: ``out[:, tile_c] = y`` beside ``y.sum(0)``."""
+        return any(
+            {tile_block_id, reduced} <= set(store)
+            for op in spec.memory_op_facts
+            for store in op.stores_fed
         )
 
     @staticmethod
@@ -7964,6 +8079,12 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # 4-deep unroll) are also the line-per-warp twins'.
         sixteen_thread_rows = (16, 128, 4)
         measured = [(16, 8, 128, 8), (32, 8, 64, 8), (16, *sixteen_thread_rows)]
+        if cls._stores_its_slab(spec, tile_block_id, reduction_block_id):
+            measured += [
+                shape
+                for shape in cls.STREAMED_SLAB_SHAPES
+                if shape[2] < rl_spec.size_hint
+            ]
         # The 128-row-chunk shape the one-chunk seed extends.
         base_index = 0
         if widen > 1:
