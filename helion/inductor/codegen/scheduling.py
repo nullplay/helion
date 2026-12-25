@@ -35,6 +35,7 @@ from ..._compiler.backend_registry import get_backend
 from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
 from ..choices import HelionChoices
+from ..choices import SplitReindex
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
 from ..support import DTYPE_SHAPE_PROPAGATION
@@ -275,6 +276,9 @@ class HelionScheduling(SIMDScheduling):
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
         self._template_scheduling = TritonScheduling(scheduler)
+        self.split_reindexes: dict[
+            tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex
+        ] = {}
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -518,7 +522,24 @@ class HelionScheduling(SIMDScheduling):
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
 
-    can_fuse_vertical = can_fuse
+    def can_fuse_vertical(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        # Scheduler.can_fuse_vertical needs the reindexed write to match the
+        # split's read. This is the last check on its success path; Inductor
+        # rolls back earlier failures. Leaving the write reindexed would
+        # change the score of another pair before either is selected. For
+        # y = x * x.sum(-1, keepdim=True), return y, y.sum(0), that can give
+        # the sum over r an output buffer that its own epilogue reads back:
+        #     out0[tile_x] = torch.sum(in0[tile_x, :], -1)
+        #     ...
+        #     tmp0 = in0[tile_y, tile_r, tile_x]
+        #     tmp1 = in1[tile_y, tile_r]
+        try:
+            return self.can_fuse(node1, node2)
+        finally:
+            if trial := self.split_reindexes.get((node1, node2)):
+                trial.install(node1, trial.before)
 
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -614,6 +635,8 @@ class HelionScheduling(SIMDScheduling):
             # two-argument call matches every torch that reaches it.
             # pyrefly: ignore [missing-argument]
             return FusedMixOrderReductions(node1, node2)
+        if trial := self.split_reindexes.pop((node1, node2), None):
+            trial.install(node1, trial.after)
         fused = super().fuse(node1, node2)
         fused_reindex(fused)
         return fused
