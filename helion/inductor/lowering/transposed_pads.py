@@ -47,7 +47,11 @@ reader left, and the scheduler drops it.
 
 The values do not change: the pad computes the ops that stored z, in the
 same order on the same inputs, and is stored, and the transposes copy it.
-Declines (the pads then read the stored value, as before): a value that
+A pointwise value that is still inline needs no such copy. Keep its plain
+pad pointwise like its transposes, so one kernel can store all the layouts
+from a single computation rather than writing the fill separately.
+
+The recomputation into a stored pad declines for a value that
 another op than the pads reads; pads that are not one pad and its transposes
 (other paddings, other fills, a fill of the other sign, permutations); a
 value Inductor did not store, or stored for another reason (a reduction, an
@@ -354,13 +358,12 @@ def _pad_of_value(
 
 
 def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> object:
-    """The lowering of the pad V.graph.current_node lowers, with
-    cuda_backend "helion" on a CUDA device, when it belongs to
-    TransposedPads.find() and Inductor stored the value it pads: the pad of
-    the value recomputed, through `replaced` (the lowering of
-    aten.constant_pad_nd this one replaced, a user's) or, where that returns
-    None, Inductor's, and stored (a pad other than one right pad comes back
-    unrealized), or the copy of its transpose; None otherwise."""
+    """Lower a group from TransposedPads.find() with Helion on CUDA.
+
+    For a stored pointwise value recompute it into a pad and copy the
+    transposes. For an inline one keep the plain pad pointwise too. Use a
+    user's replaced lowering before Inductor's. Return None to decline.
+    """
     node = V.graph.current_node
     if not (
         inductor_config.cuda_backend == "helion"
@@ -381,6 +384,27 @@ def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> obj
         lowered[pads.pad] = _pad_of_value(x, pads, replaced)
     padded = lowered[pads.pad]
     if padded is None:
+        # For z = -x with x shaped [m, 4], F.pad(z, (0, 4)) and
+        # F.pad(z.T, (0, 0, 0, 4)), pad-as-cat normally writes -x and
+        # the fill into separate slices. The transpose reads -x back:
+        #     for y, x in hl.tile([m, 4]): ...  # -x
+        #     for y, x in hl.tile([m, 4]): ...  # fill
+        #     for y, x in hl.tile([8, m]): ...  # transposed pad
+        # Keep both pads pointwise. The scheduler can then emit both
+        # stores from the same masked value, with out1 transposed:
+        #     for y, x in hl.tile([8, m]):
+        #         out0[y, x] = tmp
+        #         out1[y, x] = tmp
+        storage = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+        if (
+            replaced is None
+            and isinstance(storage, ir.StorageBox)
+            and type(storage.data) is ir.Pointwise
+        ):
+            with inductor_config.patch(force_pointwise_cat=True, inplace_padding=False):
+                return inductor_lowering.lowerings[PAD](
+                    x, *node.args[1:], **node.kwargs
+                )
         return None
     if node is pads.pad:
         return padded
