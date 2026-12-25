@@ -65,6 +65,31 @@ def grid_pick_column(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def broadcast_range_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sum the first 48 values in each group of 64, by a flat index."""
+    out = torch.empty([x.numel() // 64], dtype=x.dtype, device=x.device)
+    for i in hl.tile(out.size(0)):
+        r = hl.arange(48)
+        out[i] = x[i.index[:, None] * 64 + r].sum(-1)
+    return out
+
+
+def broadcast_range_updates(
+    x: torch.Tensor, ids: torch.Tensor, dst: torch.Tensor, acc: torch.Tensor
+) -> torch.Tensor:
+    """Sum, store and add at the first 48 ids, broadcast along either axis."""
+    out = torch.empty([x.numel() // 64], dtype=x.dtype, device=x.device)
+    for i in hl.tile(out.size(0)):
+        offsets = ids[hl.arange(48)]
+        pos = i.index[:, None] * 64 + offsets.unsqueeze(0)
+        transposed = i.index[None, :] * 64 + offsets.unsqueeze(-1)
+        values = x[pos]
+        out[i] = (values + 1).sum(-1)
+        dst[pos] = values + 2
+        hl.atomic_add(acc, [transposed], x[transposed] + 3)
+    return out
+
+
 def grid_padded_range_sum(x: torch.Tensor) -> torch.Tensor:
     """Sums each row through a load over ``hl.arange(n)``, which pads ``n``."""
     m, n = x.shape

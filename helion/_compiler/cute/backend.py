@@ -3804,10 +3804,23 @@ class CuteBackend(Backend):
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_launch_bounds import flat_gather_default
+
+        if bound.host_function is not None:
+            config = flat_gather_default(bound.env, bound.host_function.device_ir)
+            if config is not None:
+                return config
+        return super().unsearched_default_config(bound)
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .autotune.heuristics import CutePointwiseVecHeuristic
+        from .autotune.heuristics import CuteResidentReductionHeuristic
         from .q4_kv_attention import check_q4_views_follow_their_storage
 
         check_q4_views_follow_their_storage(bound, args)
+        CuteResidentReductionHeuristic.promote_for_column_carry(bound, args)
+        CutePointwiseVecHeuristic.promote_for_siblings(bound, args)
 
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
@@ -4227,6 +4240,7 @@ class CuteBackend(Backend):
         if not isinstance(policies, list) or not any(policies):
             return config
         from .autotune.config_keys import CUTE_LOAD_HINT_FORM_KEYS
+        from .autotune.search_surface import policy_reset_groups
 
         def with_policies(values: list[object]) -> Config:
             return config.from_dict(
@@ -4253,13 +4267,14 @@ class CuteBackend(Backend):
         accepted = config
         live = list(policies)
 
-        def reset(group: Sequence[int]) -> bool:
+        def reset(group: Sequence[tuple[int, ...]]) -> bool:
             """Reset the policies of ``group`` where the source allows;
             whether it did."""
             nonlocal accepted, live
             trial = [*live]
-            for index in group:
-                trial[index] = ""
+            for unit in group:
+                for index in unit:
+                    trial[index] = ""
             # Without a form knob every policy reset is ``cleared``, which
             # is answered.
             if not (forms or any(trial)):
@@ -4271,7 +4286,11 @@ class CuteBackend(Backend):
             accepted = candidate
             return True
 
-        pending = [index for index, policy in enumerate(policies) if policy != ""]
+        # For sibling streams a slot in the procedure above is a class
+        # of hints, not a single load. Stop splitting there: if a copy
+        # keeps its hinted packet, a plain load in the same class keeps
+        # its unused hint too, rather than rendering once per load.
+        pending = policy_reset_groups(config_spec, config, policies)
         dead = kept = 0
         while pending:
             ratio = (dead + 1) // (kept + 1)
@@ -4617,6 +4636,7 @@ class CuteBackend(Backend):
             "_cute_resident_load_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_load_vector",
             "_cute_resident_store_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_store_vector",
             "_cute_resident_copy_async": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async",
+            "_cute_resident_copy_within": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_within",
             "_cute_resident_sums": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums",
             "_cute_resident_sums_disjoint": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums_disjoint",
             "_cute_try_paired_sum_cast": "from helion.runtime.cute.paired_sum import try_paired_sum_cast as _cute_try_paired_sum_cast",
@@ -4664,6 +4684,7 @@ class CuteBackend(Backend):
             "_cute_signed_bitfield_to_bf16_packed": "from helion._compiler.cute.vec_utils import signed_bitfield_to_bf16_packed as _cute_signed_bitfield_to_bf16_packed",
             "_cute_signed_bytes_to_bf16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_bf16_words as _cute_signed_bytes_to_bf16_words",
             "_cute_signed_bytes_to_f16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_f16_words as _cute_signed_bytes_to_f16_words",
+            "_cute_ldmatrix_x4_trans": "from helion._compiler.cute.affine_recurrence_primitives import ldmatrix_x4_trans as _cute_ldmatrix_x4_trans",
             "_cute_store_u16_vec": "from helion._compiler.cute.vec_utils import store_u16_vec as _cute_store_u16_vec",
             "_cute_store_u8_vec": "from helion._compiler.cute.vec_utils import store_u8_vec as _cute_store_u8_vec",
             "_cute_store_u8_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_l2_evict_last as _cute_store_u8_vec_l2_evict_last",
@@ -7414,6 +7435,7 @@ class CuteBackend(Backend):
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
         from .pointwise_row_packets import lower_pointwise_row_packets
+        from .sibling_stores import guard_sibling_stores
         from .single_row_publication import partition_row_publication
         from .thread_budget import record_root_read_axes
         from .warp_row_partition import partition_row_sums
@@ -7427,7 +7449,10 @@ class CuteBackend(Backend):
             return True
         partition_row_sums(codegen, grid_state, body)
         partition_row_publication(codegen, grid_state, body)
-        return try_lower_direct_affine_root(codegen, grid_state, body)
+        if try_lower_direct_affine_root(codegen, grid_state, body):
+            return True
+        guard_sibling_stores(codegen, grid_state)
+        return False
 
     def explain_root_failure(
         self, codegen: GenerateAST, error: exc.BackendUnsupported

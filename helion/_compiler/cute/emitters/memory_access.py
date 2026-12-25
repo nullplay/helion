@@ -41,7 +41,7 @@ from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..cache_policy_loads import CachePolicy
 from ..dtypes import cute_unsigned_read
-from ..iota_utils import cute_arange_index_source
+from ..iota_utils import cute_arange_index_sources
 from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
 
@@ -1383,6 +1383,23 @@ def _cute_tile_id_thread_extent_is_complete(
     return 0 <= axis < len(planned) and 0 < planned[axis] <= extent
 
 
+def _cute_padded_range_bound(state: CodegenState, iota: torch.fx.Node) -> str | None:
+    # A reduction over the padded size has no mask of its own. For
+    # x[ids[r]], the bound must test the lane of r, not the id it read:
+    # ids[r] is zero on the extra lanes, a valid address in x.
+    block_id = cute_codegen_state(state.codegen).padded_range_blocks.get(iota)
+    if block_id is None:
+        return None
+    index_var = _cute_active_index_var(state, block_id)
+    if index_var is None:
+        raise exc.BackendUnsupported(
+            "cute",
+            "an access over a padded hl.arange outside the lanes of its reduction dim",
+        )
+    length = iota.meta["val"].size(0)
+    return f"{CompileEnvironment.current().index_type()}({index_var}) < {length}"
+
+
 def _cute_combined_mask(
     state: CodegenState,
     subscript: list[object] | tuple[object, ...],
@@ -1628,45 +1645,22 @@ def _cute_combined_mask(
             # tensor (lanes 5..7 read columns 6..8 into a reduction).
             fx_node = state.fx_node
             fx_index = fx_node.args[1] if fx_node is not None else None
-            iota = (
-                cute_arange_index_source(fx_index[pos])
-                if isinstance(fx_index, (list, tuple))
-                and len(fx_index) == len(subscript)
-                else None
-            )
-            length = iota.meta["val"].size(0) if iota is not None else None
-            if (
-                iota is not None
-                and (block_id := env.resolve_block_id(length)) is not None
-                and env.block_sizes[block_id].reduction
-                and (mask_var := mask_var_for_block_id(block_id)) is not None
-                and mask_var not in terms
-            ):
-                terms.append(mask_var)
-            # The same for a range on the reduction axis of its padded size
-            # (``cute_padded_range_reduction_block``), which has no mask.  It
-            # is spelled as the address bound below, which is the same term
-            # for ``hl.arange(n)`` over a row of ``n``.
-            bound_block = (
-                cute_codegen_state(state.codegen).padded_range_blocks.get(iota)
-                if iota is not None
-                else None
-            )
-            if bound_block is not None:
-                index_var = active_index_var(bound_block)
-                if index_var is None:
-                    # A sum of this load skips its own mask, since the zeros
-                    # the load fills in are its identity
-                    # (``_reads_padded_range_load``): without the term the
-                    # lanes past the range would add data.
-                    raise exc.BackendUnsupported(
-                        "cute",
-                        "an access over a padded hl.arange outside the lanes "
-                        "of its reduction dim",
-                    )
-                term = f"{env.index_type()}({index_var}) < {length}"
-                if term not in terms:
-                    terms.append(term)
+            if isinstance(fx_index, (list, tuple)) and len(fx_index) == len(subscript):
+                for iota in cute_arange_index_sources(
+                    fx_index[pos],
+                    bound=bool(cute_codegen_state(state.codegen).padded_range_blocks),
+                ):
+                    length = iota.meta["val"].size(0)
+                    if (
+                        (block_id := env.resolve_block_id(length)) is not None
+                        and env.block_sizes[block_id].reduction
+                        and (mask_var := mask_var_for_block_id(block_id)) is not None
+                        and mask_var not in terms
+                    ):
+                        terms.append(mask_var)
+                    bound_term = _cute_padded_range_bound(state, iota)
+                    if bound_term is not None and bound_term not in terms:
+                        terms.append(bound_term)
             # A free ``hl.arange`` mapped onto a synthetic thread axis carries no
             # block id, so the loops below add no bound for it. Emit its lane
             # bound explicitly to mask the out-of-bounds lanes a wider sibling
