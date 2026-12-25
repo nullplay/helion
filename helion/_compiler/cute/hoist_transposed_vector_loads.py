@@ -127,6 +127,7 @@ from .hoist_lane_invariant_loads import _address_roots
 from .hoist_lane_invariant_reductions import _is_atomic_call
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
+from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
 
@@ -433,6 +434,14 @@ def _rewrite_mask_for_base(
             parts.append(sub)
         return ast.BoolOp(op=ast.And(), values=parts)
     if (
+        isinstance(pred, ast.Call)
+        and call_path_str(pred.func) == "operator.lt"
+        and len(pred.args) == 2
+        and not pred.keywords
+    ):
+        # A program's own ``tile.index < 1900``, as an extra_mask.
+        pred = ast.Compare(pred.args[0], [ast.Lt()], [pred.args[1]])
+    if (
         isinstance(pred, ast.Compare)
         and len(pred.ops) == 1
         and len(pred.comparators) == 1
@@ -603,6 +612,15 @@ def _strip_guard_if(stmts: list[ast.stmt], mask_var: str) -> list[ast.stmt]:
     return out
 
 
+def _is_inner_packet_load(stmt: ast.stmt) -> bool:
+    """``_tile_unroll_vec_2_0 = <a packet load>``."""
+    assigned = name_assignment(stmt)
+    if assigned is None:
+        return False
+    access = match_packet_access(assigned[1])
+    return access is not None and access.is_vector
+
+
 def _is_range_one_loop(stmt: ast.stmt) -> str | None:
     """If ``stmt`` is ``for <var> in range(1):`` (no orelse), return ``<var>``."""
     if (
@@ -754,6 +772,10 @@ def _try_hoist_outer_vloop(
                     local_setup.append(sub_const)
                     hoisted_setup_names.add(assigned[0])
                     b_setup_defs[assigned[0]] = assigned[1]
+                    continue
+                if _is_inner_packet_load(sub):
+                    # Another tensor's packet along the inner axis, one per
+                    # ``vec_lane_A``: it stays above the inner loop.
                     continue
                 return None
             if next_for_idx is None:

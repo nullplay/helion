@@ -40,6 +40,7 @@ from ...transposed_stores import permuted_inner_stores
 from ...transposed_stores import rank2_staged_load_stores
 from ...transposed_stores import rolled_transposed_stores
 from ...transposed_stores import root_tile_begins_at_multiple
+from ...transposed_stores import tiles_stored_both_ways
 from ...transposed_stores import transposed_accesses
 from ...transposed_stores import transposed_stores
 from ..search_surface import explicit_reduction_chunk
@@ -364,6 +365,16 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                         if seed not in seeds:
                             seeds.append(seed)
                     for seed in cls._register_transpose_seeds(env, device_ir, batched):
+                        if seed not in seeds:
+                            seeds.append(seed)
+        both_ways = cls._tiled_layout_stores(
+            env, tiles_stored_both_ways(env, device_ir)
+        )
+        if both_ways:
+            assert host_function is not None
+            with host_function:
+                for pair in both_ways:
+                    for seed in cls._register_transpose_seeds(env, device_ir, pair):
                         if seed not in seeds:
                             seeds.append(seed)
         rolled_stores = cls._rolled_stores(env, device_ir)
@@ -1049,6 +1060,14 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         and vectorizes and one loop orders, as for ``_stores``: the tiles of
         one ``hl.tile``, in a kernel that renders the seeds' layout
         (``_layout_holds``)."""
+        return cls._tiled_layout_stores(env, batched_layout_stores(env, device_ir))
+
+    @classmethod
+    def _tiled_layout_stores(
+        cls,
+        env: CompileEnvironment,
+        stores: list[BatchedLayoutStore],
+    ) -> list[BatchedLayoutStore]:
         spec = env.config_spec
         tiled = (
             set(spec.block_sizes.valid_block_ids())
@@ -1058,7 +1077,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         ordered = [set(item.block_ids) for item in spec.loop_orders]
         return [
             store
-            for store in batched_layout_stores(env, device_ir)
+            for store in stores
             if (blocks := {store.other, store.contiguous, *store.batch}) <= tiled
             and blocks in ordered
             and cls._layout_holds(spec, blocks)

@@ -1749,6 +1749,27 @@ class _RuntimeInputSpecializationExtractor:
         return self.classifier(self.source_values(args))
 
 
+def _persistent_results(
+    extra_fns: Sequence[Callable[[Sequence[object]], Hashable]],
+) -> Callable[[tuple[Hashable, ...]], tuple[Hashable, ...]] | None:
+    """What turns the results of ``extra_fns`` into those that a key outliving
+    the process holds (``RuntimeInputSpecialization.persistent_result``), or
+    None where every one is held as it is."""
+    held = tuple(
+        extractor.specialization.persistent_result
+        if isinstance(extractor, _RuntimeInputSpecializationExtractor)
+        and extractor.specialization is not None
+        else None
+        for extractor in extra_fns
+    )
+    if not any(held):
+        return None
+    return lambda results: tuple(
+        result if hold is None else hold(result)
+        for hold, result in zip(held, results, strict=True)
+    )
+
+
 def _fast_canonical_metadata_dispatch(
     extractor: _RuntimeInputSpecializationExtractor,
     expected: Hashable,
@@ -3706,6 +3727,8 @@ class Kernel(Generic[_R]):
         ``signature`` into the extras of a key that outlives the process (an
         autotune cache key, the workload key of ``autotune_multi``,
         ``specialization_key``), or None where the results are those extras.
+        A result is held as its specialization's ``persistent_result`` where
+        it has one (``_persistent_results``).
 
         A schema grows in the order in which a process makes its bindings
         and generates their code, so its results alone do not say what they
@@ -3748,8 +3771,9 @@ class Kernel(Generic[_R]):
                 return (canonical_namer(packed),)
 
             return packed_named
+        coarse = _persistent_results(extra_fns)
         if signature not in self._bind_extended_signatures:
-            return None
+            return coarse
         described: dict[int, str] = {
             id(extractor): repr(descriptor)
             for descriptor, extractor in self._bind_specialization_descriptors.get(
@@ -3775,6 +3799,8 @@ class Kernel(Generic[_R]):
         names = tuple(name(extractor) for extractor in extra_fns)
 
         def named(extra_results: tuple[Hashable, ...]) -> tuple[Hashable, ...]:
+            if coarse is not None:
+                extra_results = coarse(extra_results)
             return ((_NAMED_EXTRAS, tuple(zip(names, extra_results, strict=True))),)
 
         return named
@@ -3898,6 +3924,8 @@ class Kernel(Generic[_R]):
         own_extra_fns = extra_fns
         if not bound_kernel._cache_managed:
             extra_results = tuple(s(args) for s in extra_fns)
+            if persistent and (coarse := _persistent_results(extra_fns)) is not None:
+                extra_results = coarse(extra_results)
             compiler_seed_results = tuple(s(args) for s in compiler_seed_fns)
             return BoundKernelInMemoryCacheKey(
                 signature,

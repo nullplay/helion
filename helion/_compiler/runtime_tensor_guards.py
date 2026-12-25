@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Hashable
+from contextlib import contextmanager
+from contextvars import ContextVar
 import dataclasses
+from functools import cached_property
 import itertools
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import TypeVar
 from typing import cast
 
@@ -28,6 +32,7 @@ from .compile_environment import _symint_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -93,10 +98,74 @@ def _mps_storage_span(storage: torch.UntypedStorage) -> tuple[int, int]:
     return _UNPROVEN_MPS_SPAN
 
 
+# The entry of two tensors that share a storage and no element of it, as
+# ``out[:, :32]`` and ``out[:, 32:]`` do.  Not True, which says the storages lie
+# apart: another view of either storage may still meet the other tensor.
+ELEMENTS_APART = "elements"
+
+
+def elements_lie_apart(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Whether two strided tensors provably share no element: their address
+    ranges do not meet, or they are boxes of one lattice whose coordinates
+    differ along some dim.  ``out[:, :32]`` and ``out[:, 32:]`` of a ``[4, 64]``
+    tensor interleave in memory, with strides ``(64, 1)`` and 32 elements
+    between their first ones: that offset is 32 along the dim of stride 1,
+    past the 32 indices of the left one there.  Views that lie apart with a
+    negative offset along some dim may go unproven."""
+    itemsize = left.dtype.itemsize
+    if not left.numel() or not right.numel():
+        return True
+    if itemsize != right.dtype.itemsize:
+        return False
+    offset = right.data_ptr() - left.data_ptr()
+    if offset < 0:
+        left, right, offset = right, left, -offset
+    if offset % itemsize:
+        return False
+    offset //= itemsize
+    if offset > sum(
+        (size - 1) * stride
+        for size, stride in zip(left.shape, left.stride(), strict=True)
+    ):
+        return True
+    if left.ndim != right.ndim:
+        return False
+    # Per stride, the elements of each along it; stride 1 may be no dim's, as
+    # in ``x[::2]`` beside ``x[1::2]``.
+    extents: dict[int, tuple[int, int]] = {}
+    for n, s, m, t in zip(
+        left.shape, left.stride(), right.shape, right.stride(), strict=True
+    ):
+        if n == 1 and m == 1:
+            continue
+        stride = t if n == 1 else s
+        if (n > 1 and m > 1 and s != t) or stride == 0 or stride in extents:
+            return False
+        extents[stride] = n, m
+    extents.setdefault(1, (1, 1))
+    apart = False
+    steps = []
+    for stride in sorted(extents, reverse=True):
+        n, m = extents[stride]
+        start, offset = divmod(offset, stride)
+        apart = apart or start >= n
+        steps.append((stride, max(n, start + m)))
+    # The coordinates of both boxes name distinct addresses where each stride
+    # steps past all the ones below it.
+    reach = 0
+    for stride, extent in reversed(steps):
+        if stride <= reach:
+            return False
+        reach += stride * (extent - 1)
+    return apart
+
+
 def _tensor_storage_disjoint_matrix_signature(
     values: Sequence[object],
 ) -> Hashable:
-    """Classify every pair while reading each tensor's storage only once."""
+    """Classify every pair while reading each tensor's storage only once:
+    True for storages that lie apart, ``ELEMENTS_APART`` for two views of
+    overlapping storages that share no element, else False."""
     spans: list[tuple[torch.device, int, int] | None] = []
     for value in values:
         if not isinstance(value, torch.Tensor) or isinstance(value, FakeTensor):
@@ -110,15 +179,44 @@ def _tensor_storage_disjoint_matrix_signature(
             end = start + storage.nbytes()
         spans.append((value.device, start, end))
 
-    result: list[bool] = []
-    for left, right in itertools.combinations(spans, 2):
+    result: list[bool | str] = []
+    for (i, left), (j, right) in itertools.combinations(enumerate(spans), 2):
         if left is None or right is None:
             result.append(False)
-        elif left[1] == left[2] or right[1] == right[2] or left[0] != right[0]:
+        elif (
+            left[1] == left[2]
+            or right[1] == right[2]
+            or left[0] != right[0]
+            or left[2] <= right[1]
+            or right[2] <= left[1]
+        ):
             result.append(True)
         else:
-            result.append(left[2] <= right[1] or right[2] <= left[1])
+            result.append(
+                _views_lie_apart(
+                    cast("torch.Tensor", values[i]), cast("torch.Tensor", values[j])
+                )
+                and ELEMENTS_APART
+            )
     return tuple(result)
+
+
+def _storages_apart(matrix: Hashable) -> Hashable:
+    """The entries of ``matrix`` that say the storages lie apart, all that the
+    key of a saved config holds: it is as good for ``out[:, :32]`` beside
+    ``out[:, 32:]`` as for two views that overlap."""
+    assert isinstance(matrix, tuple)
+    return tuple(entry is True for entry in matrix)
+
+
+def _views_lie_apart(left: torch.Tensor, right: torch.Tensor) -> bool:
+    # An MPS data pointer is a buffer handle and no address.
+    return (
+        not left.is_mps
+        and left.layout is torch.strided
+        and right.layout is torch.strided
+        and elements_lie_apart(left, right)
+    )
 
 
 def _tensor_storage_disjoint_prepared_guard(
@@ -135,10 +233,14 @@ def _tensor_storage_disjoint_prepared_guard(
     costs a fallback to the full dispatch path.  A pair's spans are compared
     before either is asked whether it is empty: every call evaluates the
     predicate of every pair, and two storages that hold elements apart are
-    the common answer.  A CPU or CUDA storage's span is read inline; only
-    an MPS storage takes the call to ``_mps_storage_span``.
+    the common answer.  Only a pair whose storages overlapped is asked whether
+    its elements do (``_views_lie_apart``).  A CPU or CUDA storage's span is
+    read inline; only an MPS storage takes the call to ``_mps_storage_span``.
     """
-    namespace: dict[str, object] = {"_mps_storage_span": _mps_storage_span}
+    namespace: dict[str, object] = {
+        "_mps_storage_span": _mps_storage_span,
+        "_views_lie_apart": _views_lie_apart,
+    }
     lines = ["def guard(args):"]
     for index, extract in enumerate(source_extractors):
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
@@ -159,14 +261,21 @@ def _tensor_storage_disjoint_prepared_guard(
     conditions: list[str] = []
     for (left, right), disjoint in zip(
         itertools.combinations(range(len(source_extractors)), 2),
-        cast("tuple[bool, ...]", expected),
+        cast("tuple[bool | str, ...]", expected),
         strict=True,
     ):
         predicate = (
             f"(end_{left} <= start_{right} or end_{right} <= start_{left}"
             f" or start_{left} == end_{left} or start_{right} == end_{right})"
         )
-        conditions.append(predicate if disjoint else f"not {predicate}")
+        if disjoint is True:
+            conditions.append(predicate)
+            continue
+        apart = "" if disjoint == ELEMENTS_APART else "not "
+        conditions.append(
+            f"not {predicate}"
+            f" and {apart}_views_lie_apart(tensor_{left}, tensor_{right})"
+        )
     lines.append(f"    return {' and '.join(conditions) or 'True'}")
     return exec_guard_source("\n".join(lines), namespace, "guard")
 
@@ -191,7 +300,12 @@ def _tensor_alias_sources(env: CompileEnvironment) -> tuple[Source, ...]:
     return tuple(sources)
 
 
-_TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY = "tensor_storage_disjoint_matrix_v1"
+# (of the views: their data pointers, beside the shapes and strides that every
+# dispatch pins)
+_DISJOINT_MATRIX_PROPERTIES: frozenset[
+    Literal["data_ptr", "storage_span", "int_value"]
+] = frozenset(("data_ptr", "storage_span"))
+_TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY = "tensor_storage_disjoint_matrix_v2"
 
 
 def _canonical_contiguous_layout(values: Sequence[object]) -> bool:
@@ -527,12 +641,13 @@ def register_tensor_alias_specializations(env: CompileEnvironment) -> None:
         RuntimeInputSpecialization(
             sources=sources,
             classifier_identity=(
-                "storage_span_disjoint_matrix_v1",
+                "storage_span_disjoint_matrix_v2",
                 tuple(map(repr, sources)),
             ),
             classifier=_tensor_storage_disjoint_matrix_signature,
-            reusable_tensor_properties=frozenset(("storage_span",)),
+            reusable_tensor_properties=_DISJOINT_MATRIX_PROPERTIES,
             prepared_guard_factory=_tensor_storage_disjoint_prepared_guard,
+            persistent_result=_storages_apart,
         ),
     )
 
@@ -572,17 +687,22 @@ def runtime_tensors_are_proven_disjoint(
     right: torch.Tensor,
     *,
     allow_unbound: bool = False,
+    views: bool = False,
 ) -> bool:
-    """Return a cache-specialized positive runtime storage-disjointness fact."""
+    """Return a cache-specialized positive runtime storage-disjointness fact.
+    With ``views``, also for two arguments that are views of one storage and
+    share no element of it (``ELEMENTS_APART``): a fact of the arguments
+    themselves, which a tensor derived from one does not inherit
+    (``x.as_strided`` reaches past ``x``)."""
     if not env.tensor_storage_provenance(left) or not env.tensor_storage_provenance(
         right
     ):
         return False
     left_source = env.tensor_input_source(left)
     right_source = env.tensor_input_source(right)
-    if left_source is None:
+    if left_source is None and not views:
         left_source = env.tensor_storage_input_source(left)
-    if right_source is None:
+    if right_source is None and not views:
         right_source = env.tensor_storage_input_source(right)
     if left_source is None or right_source is None:
         return False
@@ -591,6 +711,7 @@ def runtime_tensors_are_proven_disjoint(
         left_source,
         right_source,
         allow_unbound=allow_unbound,
+        views=views,
     )
 
 
@@ -600,8 +721,11 @@ def runtime_tensor_sources_are_proven_disjoint(
     right_source: Source,
     *,
     allow_unbound: bool = False,
+    views: bool = False,
 ) -> bool:
     """Return a cache-specialized storage fact for explicit input Sources.
+    With ``views``, also for two that share a storage and no element of it: a
+    fact of these two tensors alone (``ELEMENTS_APART``).
 
     Search registration runs during binding, before its immutable facts are
     recorded. It may opt into live facts from the registered classifier.
@@ -609,24 +733,85 @@ def runtime_tensor_sources_are_proven_disjoint(
     """
     if left_source == right_source:
         return False
-    from .host_function import HostFunction
+    query = _storage_query(env, allow_unbound)
+    if not query.valid_source(left_source) or not query.valid_source(right_source):
+        return False
+    if query.matrix is None:
+        return False
+    indices, facts = query.matrix
+    if left_source not in indices or right_source not in indices:
+        return False
+    i, j = sorted((indices[left_source], indices[right_source]))
+    # itertools.combinations emits rows of length n-1, n-2, ... .
+    offset = i * (2 * len(indices) - i - 1) // 2
+    fact = facts[offset + j - i - 1]
+    return fact is True or (views and fact == ELEMENTS_APART)
 
-    # Input-span guards describe arguments at entry, not their storage after a
-    # host mutation. Explicit Sources (including duplicate argument aliases)
-    # must not bypass the tensor-level invalidation check above.
-    for source in (left_source, right_source):
+
+@dataclasses.dataclass
+class _StorageQuery:
+    env: CompileEnvironment
+    allow_unbound: bool
+    _valid: dict[Source, bool] = dataclasses.field(default_factory=dict, init=False)
+
+    @cached_property
+    def input_storages(self) -> dict[torch.UntypedStorage, torch.Tensor]:
+        return {t.untyped_storage(): t for t in self.env.input_sources}
+
+    @cached_property
+    def matrix(self) -> tuple[dict[Source, int], tuple[bool | str, ...]] | None:
+        return _validated_storage_matrix(self.env, self.allow_unbound)
+
+    def valid_source(self, source: Source) -> bool:
+        if source in self._valid:
+            return self._valid[source]
+        from .host_function import HostFunction
+
+        # Input-span guards describe arguments at entry, not their storage
+        # after a host mutation. Check registered aliases too.
         tensor = _replay_tensor_input_source(
             source, HostFunction.current().params.arguments
         )
-        if isinstance(tensor, torch.Tensor) and not env.tensor_storage_provenance(
-            tensor
-        ):
-            return False
-        if any(
-            registered_source == source and not env.tensor_storage_provenance(value)
-            for value, registered_source in env.input_sources.items()
-        ):
-            return False
+        env = self.env
+        valid = not (
+            isinstance(tensor, torch.Tensor)
+            and not env.tensor_storage_provenance(tensor)
+        ) and not any(
+            registered == source and not env.tensor_storage_provenance(value)
+            for value, registered in env.input_sources.items()
+        )
+        self._valid[source] = valid
+        return valid
+
+
+_QUERY: ContextVar[_StorageQuery | None] = ContextVar("storage_query", default=None)
+
+
+@contextmanager
+def storage_query(env: CompileEnvironment, *, allow_unbound: bool) -> Iterator[None]:
+    """Share checks through backend callbacks for one read-only scan.
+
+    For out[i] = a[i] + b[i] + c[i] + ..., rebuilding the whole input
+    matrix for each pair is quartic. Revalidate on the next scan, even on
+    the same bound kernel, since its arguments may now alias.
+    """
+    token = _QUERY.set(_StorageQuery(env, allow_unbound))
+    try:
+        yield
+    finally:
+        _QUERY.reset(token)
+
+
+def _storage_query(env: CompileEnvironment, allow_unbound: bool) -> _StorageQuery:
+    query = _QUERY.get()
+    if query is not None and query.env is env and query.allow_unbound == allow_unbound:
+        return query
+    return _StorageQuery(env, allow_unbound)
+
+
+def _validated_storage_matrix(
+    env: CompileEnvironment, allow_unbound: bool
+) -> tuple[dict[Source, int], tuple[bool | str, ...]] | None:
     specialization = env.runtime_input_specializations.get(
         _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
     )
@@ -635,10 +820,10 @@ def runtime_tensor_sources_are_proven_disjoint(
         specialization is None
         or specialization.sources != sources
         or specialization.classifier_identity
-        != ("storage_span_disjoint_matrix_v1", tuple(map(repr, sources)))
-        or specialization.reusable_tensor_properties != frozenset(("storage_span",))
+        != ("storage_span_disjoint_matrix_v2", tuple(map(repr, sources)))
+        or specialization.reusable_tensor_properties != _DISJOINT_MATRIX_PROPERTIES
     ):
-        return False
+        return None
     # This immutable matrix was recorded from the bound kernel's dispatch key.
     # Recompilation may outlive its construction tensors, which are held only
     # weakly. Missing live arguments do not invalidate a cache-specialized fact.
@@ -660,9 +845,9 @@ def runtime_tensor_sources_are_proven_disjoint(
     if (
         not isinstance(facts, tuple)
         or len(facts) != len(sources) * (len(sources) - 1) // 2
-        or any(type(fact) is not bool for fact in facts)
+        or any(type(fact) is not bool and fact != ELEMENTS_APART for fact in facts)
     ):
-        return False
+        return None
     live = tuple(
         isinstance(value, torch.Tensor) and not isinstance(value, FakeTensor)
         for value in runtime_values
@@ -675,12 +860,8 @@ def runtime_tensor_sources_are_proven_disjoint(
             itertools.combinations(live, 2), live_facts, facts, strict=True
         )
     ):
-        return False
-    wanted = frozenset((left_source, right_source))
-    for pair, fact in zip(itertools.combinations(sources, 2), facts, strict=True):
-        if frozenset(pair) == wanted:
-            return fact is True
-    return False
+        return None
+    return {source: i for i, source in enumerate(sources)}, facts
 
 
 def tensors_have_proven_disjoint_storage(
@@ -707,7 +888,7 @@ def tensors_have_proven_disjoint_storage(
         return env.fresh_allocation_is_disjoint_from_input(
             left, right
         ) or env.fresh_allocation_is_disjoint_from_input(right, left)
-    input_storages = {tensor.untyped_storage(): tensor for tensor in env.input_sources}
+    input_storages = _storage_query(env, allow_unbound).input_storages
     for (left_storage, left_fresh), (right_storage, right_fresh) in itertools.product(
         left_origins, right_origins
     ):
@@ -747,7 +928,9 @@ def tensor_pairs_with_proven_disjoint_storage(
     fresh allocations. Host joins require every possible origin pair to pass;
     their synthetic fake storage is not an allocation. External pairs need the
     backend's immutable bound proof, or the same registered runtime classifier's
-    live facts when discovery explicitly allows them.
+    live facts when discovery explicitly allows them. Two arguments that are
+    views of one storage count where they share no element: the kernel reads
+    and writes no other element of either.
     """
     from .host_function import HostFunction
 
@@ -764,12 +947,27 @@ def tensor_pairs_with_proven_disjoint_storage(
         root = origin.root_rw_name() if origin is not None else None
         if root is not None:
             roots[key] = root
-    result = set()
-    for (left, left_root), (right, right_root) in itertools.combinations(
-        roots.items(), 2
-    ):
-        if left_root != right_root and tensors_have_proven_disjoint_storage(
-            env, tensors[left], tensors[right], runtime_proof=disjoint_inputs
-        ):
-            result.add(frozenset((left, right)))
-    return result
+    with storage_query(env, allow_unbound=allow_unbound):
+        return {
+            frozenset((left, right))
+            for (left, left_root), (right, right_root) in itertools.combinations(
+                roots.items(), 2
+            )
+            if left_root != right_root
+            and (
+                tensors_have_proven_disjoint_storage(
+                    env,
+                    tensors[left],
+                    tensors[right],
+                    allow_unbound=allow_unbound,
+                    runtime_proof=disjoint_inputs,
+                )
+                or env.backend.tensors_proven_disjoint(
+                    env,
+                    tensors[left],
+                    tensors[right],
+                    allow_unbound=allow_unbound,
+                    views=True,
+                )
+            )
+        }

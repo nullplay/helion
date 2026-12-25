@@ -250,6 +250,14 @@ class RuntimeInputSpecialization:
     prepared_guard_given: tuple[str, GivenPreparedGuardFactory] | None = (
         dataclasses.field(default=None, compare=False, repr=False)
     )
+    # What a key that outlives the process (a saved config's) holds of a
+    # result, where the results differ in facts that code generation reads and
+    # a config is good for either: a finer classifier then leaves the saved
+    # configs where they were.  The bound kernel cache, which holds compiled
+    # code, is keyed on the result itself.
+    persistent_result: typing.Callable[[typing.Hashable], typing.Hashable] | None = (
+        dataclasses.field(default=None, compare=False, repr=False)
+    )
     # Captured objects distinguish otherwise identical classifiers between
     # bindings. Retain them, compare only identity, and never serialize them.
     binding_anchors: tuple[object, ...] = dataclasses.field(
