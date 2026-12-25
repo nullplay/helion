@@ -75,6 +75,10 @@ _VECTOR_TYPE = ("ir", "VectorType", "get")
 # ``STORE(block, width, dtype, PTR, value, mask)``.
 PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
 PERSISTENT_BRANCH_VEC_STORE = "_helion_persistent_branch_vec_store"
+# Metadata on an unused, relaxed atomic_add: its aligned reduction lane,
+# packet width and matching red.global.add helper. Not a placeholder: a
+# scalar fallback needs no rewrite and retains its original guard.
+REDUCTION_ATOMIC_PACKET = "_helion_reduction_atomic_packet"
 # Calls that write no tensor besides those the relocation proofs accept:
 # the loops' iterators, a thread's fresh register tensor, the vectorizer's
 # load marker, the register conversions of packed bf16 and fp4, warp

@@ -10,6 +10,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+from collections import Counter
 import dataclasses
 import itertools
 import logging
@@ -32,6 +33,7 @@ from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
 from ....autotuner.config_fragment import EnumFragment
+from ....autotuner.config_fragment import ListOf
 from ....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from ....autotuner.config_spec import ReductionLoopSpec
 from ....autotuner.config_spec import _as_sequence
@@ -5956,6 +5958,21 @@ def normalize_knobs(
         fix_invalid=fix_invalid,
         fill=False,
     )
+    if "cute_matrix_transpose" in config:
+        _normalize_gated_boolean(
+            config,
+            "cute_matrix_transpose",
+            enabled=matrix_transpose_offered(config_spec),
+            requirement=(
+                "a full-tile fp16 or bf16 load feeding a full-tile store in a "
+                "static pointwise kernel eligible for cute_staged_load"
+            ),
+            fix_invalid=fix_invalid,
+            fill=False,
+        )
+        # Without a shared image both settings emit the same global load.
+        if not config.get("cute_staged_load"):
+            config.pop("cute_matrix_transpose", None)
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
@@ -7426,6 +7443,127 @@ def pdl_fields(
     )
 
 
+@dataclasses.dataclass
+class _StreamPolicies(ListOf):
+    """Coalesce proposals, not the config slots: autotune_multi exchanges
+    the same per-load lists between contiguous and strided bindings.
+    """
+
+    reused: tuple[bool, ...]
+
+    def random(self) -> list[object]:
+        hints = {key: self.inner.random() for key in dict.fromkeys(self.reused)}
+        return [hints[key] for key in self.reused]
+
+    def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
+        assert isinstance(current, list) and len(current) == self.length
+        assert isinstance(self.inner, EnumFragment)
+        neighbors: list[object] = []
+        mixed = any(self.reused) and not all(self.reused)
+        for hint in self.inner._active_choices():
+            uniform = [hint] * self.length
+            if uniform != current:
+                neighbors.append(uniform)
+            if mixed:
+                for key in (True, False):
+                    move = [
+                        hint if reused == key else old
+                        for old, reused in zip(current, self.reused, strict=True)
+                    ]
+                    if move != current and move != uniform and move not in neighbors:
+                        neighbors.append(move)
+        return neighbors
+
+
+def _pointwise_load_policies(spec: ConfigSpec) -> ListOf:
+    """For sibling loops reading x[tile] and y[tile] on a shared block,
+    propose ["first", "first"], without also compiling ["first", ""] and
+    ["", "first"]. Retain separate moves for streams from repeated host
+    arguments: x[tile], y[tile], x[tile] can try ["last", "", "last"].
+    A tensor list has one host name, so its streams move together too.
+    """
+    policies = spec.load_eviction_policies
+    grid = spec.kernel_grid_fact
+    if not grid or len(grid.roots) < 2 or not spec.pointwise_facts:
+        return policies
+    axes = grid.roots[0].block_ids
+    if len(axes) != 1 or any(root.block_ids != axes for root in grid.roots):
+        return policies
+    roots = {root.root_graph_id for root in grid.roots}
+    loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+    if (
+        len(loads) != policies.length
+        or {load.graph_id for load in loads} != roots
+        or len({load.dtype for load in loads}) != 1
+        or any(
+            load.eviction_index != index
+            or load.subscript_block_ids != axes
+            or any(load.subscript_is_scalar)
+            or load.subscript_index_scales != (1,)
+            or (load.subscript_strides != (1,) and load.subscript_extents != (1,))
+            or load.reductions_fed
+            or load.loaded_index_block_ids
+            for index, load in enumerate(loads)
+        )
+    ):
+        return policies
+    uses = Counter(load.tensor_name for load in loads)
+    return _StreamPolicies(
+        policies.inner,
+        policies.length,
+        tuple(uses[load.tensor_name] > 1 for load in loads),
+    )
+
+
+def policy_reset_groups(
+    spec: ConfigSpec, config: Config, policies: list[object]
+) -> list[tuple[int, ...]]:
+    """The units of the selected kernel's load-policy simplification."""
+    pending = [i for i, policy in enumerate(policies) if policy != ""]
+    widths = config.get("cute_vector_widths")
+    if isinstance(widths, list) and (grid := spec.kernel_grid_fact) is not None:
+        streams = _pointwise_load_policies(spec)
+        if isinstance(streams, _StreamPolicies) and streams.length == len(policies):
+            width = spec.cute_vector_widths.config_get(
+                widths, grid.roots[0].block_ids[0], 1
+            )
+            # For x[i], y[j], z[k] with a shared width of 8 and lengths
+            # 512, 256, 19, the first two can emit hinted packet loads
+            # while the third emits a plain element load. Try clearing the
+            # tail hints together, not rendering the whole kernel once for
+            # every x, y, ... that still needs its hint. Alignment is only
+            # a proposal: a mixed class can keep an inert hint, never lose
+            # a live one, because the search still compares the full source.
+            loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+            groups: dict[tuple[bool, object, bool], list[int]] = {}
+            for i in pending:
+                packet = loads[i].subscript_extents[0] % width == 0
+                key = streams.reused[i], policies[i], packet
+                groups.setdefault(key, []).append(i)
+            return [tuple(group) for group in groups.values()]
+    return [(i,) for i in pending]
+
+
+def matrix_transpose_offered(spec: ConfigSpec) -> bool:
+    """A full-tile 16-bit load feeding a full-tile pointwise store.
+
+    The broader ``cute_staged_load`` gate also admits kernels with
+    gathers or broadcast bias. Neither supplies the tile of halfwords
+    for a matrix read. Test the subscripts here, not the packet sizes
+    or whether a seed fits: those can change with the extents.
+    """
+    if not spec.cute_transposed_load_sites or not spec.pointwise_facts:
+        return False
+    blocks = set(spec.num_threads.valid_block_ids())
+    return len(blocks) >= 2 and any(
+        op.kind == "load"
+        and op.dtype in (torch.float16, torch.bfloat16)
+        and set(op.subscript_block_ids) == blocks
+        and any(set(store) == blocks for store in op.stores_fed)
+        for op in spec.memory_op_facts
+    )
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7882,7 +8020,7 @@ def cute_flat_fields(
             config_spec.supports_config_key("load_eviction_policies")
             and config_spec.load_eviction_policies.length > 0
         ):
-            fields["load_eviction_policies"] = config_spec.load_eviction_policies
+            fields["load_eviction_policies"] = _pointwise_load_policies(config_spec)
         # Universal pid emission honors ``loop_orders`` and the
         # better order is shape-dependent. tcgen05 exposes the same
         # field from tcgen05_config.surface.flat_fields().
@@ -7980,6 +8118,8 @@ def cute_flat_fields(
             # proven to read a box of rows per block (a masked load, a
             # gather) the code stays as it is (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
+            if matrix_transpose_offered(config_spec):
+                fields["cute_matrix_transpose"] = BooleanFragment()
         if (
             config_spec.cute_lane_gather_store_sites
             or config_spec.cute_staged_batched_store_sites
