@@ -1163,7 +1163,14 @@ class Settings(_Settings):
             "(a compiler-promoted default when there is one, else the conservative "
             "autotuning reference, which is also the fallback when the promoted "
             "default fails to compile or run). A NaN that matches a NaN at the "
-            "same position counts as accurate; a NaN on one side only does not."
+            "same position counts as accurate; a NaN on one side only does not. "
+            "For fp16 and bf16 output or written argument tensor leaves, the default "
+            "check also accepts errors up to ten times the local tolerance when the "
+            "relative L2 error is at most one unit roundoff (eps/2). A second local "
+            "baseline run can raise either limit to twice its observed error if "
+            "that error exceeds the limit and twice the relative L2 is below 1. Setting "
+            "either baseline tolerance, a custom baseline or a custom check disables "
+            "this allowance and the extra run."
         ),
         "autotune_rebenchmark_threshold": "If a config is within threshold*best_perf, re-benchmark it to avoid outliers. Defaults to effort profile value. Set HELION_REBENCHMARK_THRESHOLD to override.",
         "autotune_suspicious_rebenchmark_ratio": "When subprocess benchmarking is enabled, recheck rebenchmark timings below ratio*previous_timing before accepting them. Defaults to 0.9. Set HELION_AUTOTUNE_SUSPICIOUS_REBENCHMARK_RATIO=0 to disable.",
@@ -1333,10 +1340,7 @@ class Settings(_Settings):
             "CuTe only. The optimization level ptxas assembles the kernel at "
             "(0 to 3, its -O option); None (the default) keeps ptxas's own "
             "default, -O3. Set HELION_CUTE_PTXAS_OPT_LEVEL to apply one to "
-            "every kernel. helion.inductor sets 2 on the kernels that store "
-            "the parts of a complex output: ptxas -O3 of CUDA 13.0 "
-            "miscompiles some configs of such kernels (KNOWN_GAPS.md, "
-            "cute-ptxas-o3-tile-loop-miscompile)."
+            "every kernel."
         ),
         "cute_promote_half_atomic_outputs": (
             "If True, a fresh float16 allocation that the CuTe kernel only "
