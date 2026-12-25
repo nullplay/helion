@@ -237,6 +237,20 @@ def _collector_widths(loop: ast.For, widths: dict[str, int]) -> dict[str, int]:
     }
 
 
+def policy_flush_names(
+    policy: str,
+    target_device_capability: tuple[int, int] | None,
+    cuda_version: str | None,
+) -> dict[str, str]:
+    """The form ``policy`` gives each plain flush of a 16-byte packet: empty
+    for the default policy and for one the target has no hint for."""
+    if policy == "l2_evict_last" and not fixed_l2_evict_last_store_policy_supported(
+        target_device_capability, cuda_version
+    ):
+        return {}
+    return PACKET_FLUSH_BY_POLICY.get(policy, {})
+
+
 def lower_packet_store_policy(
     body: list[ast.stmt],
     *,
@@ -257,13 +271,8 @@ def lower_packet_store_policy(
     several packets per site.  Any other use of the list keeps the default
     store.  Flushes the async-store policy already renamed are left alone.
     """
-    helpers = PACKET_FLUSH_BY_POLICY.get(policy)
-    if helpers is None or (
-        policy == "l2_evict_last"
-        and not fixed_l2_evict_last_store_policy_supported(
-            target_device_capability, cuda_version
-        )
-    ):
+    helpers = policy_flush_names(policy, target_device_capability, cuda_version)
+    if not helpers:
         return body
     # A rebound tensor parameter no longer names its global argument.
     global_tensor_names = frozenset(global_tensor_names) - {
