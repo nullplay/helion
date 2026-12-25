@@ -814,25 +814,80 @@ class TileStrategyDispatch:
 
         return self._branch_by_tile_loops(self._root_branches())
 
+    @functools.cached_property
+    def _independent_root_reductions(self) -> bool:
+        """Whether the roots request one common, independent reduction axis."""
+        env = CompileEnvironment.current()
+        ir = HostFunction.current().device_ir
+        if (
+            len(self._reduction_block_ids) < 2
+            or len(ir.grid_block_ids) < 2
+            or len(ir.phases) > 1
+            or not env.backend.shares_sibling_thread_axes()
+            or not env.backend.reduction_axis_first()
+            or env.config_spec.matmul_facts
+        ):
+            return False
+        # Without a common request, keep the usual per-reduction layout:
+        # e.g. a later, narrower reduction may use just a single thread.
+        counts = {
+            env.config_spec.num_threads.config_get(
+                self._device_function.config.num_threads, block, 0
+            )
+            for block in self._reduction_block_ids
+        }
+        if (
+            len(counts) != 1
+            or next(iter(counts)) <= 1
+            or any(self._root_loops())
+            or set(self._reduction_block_ids) != self._reduced_block_ids
+        ):
+            return False
+        # A registered block can occur in several grids. Keep the general
+        # layout when the same grid strategy would see different reductions.
+        seen: dict[tuple[int, ...], frozenset[int]] = {}
+        for grid, used in zip(
+            ir.grid_block_ids, self._root_reduction_block_ids, strict=True
+        ):
+            if len(used) > 1 or seen.setdefault(tuple(grid), used) != used:
+                return False
+        return set().union(*seen.values()) == self._reduced_block_ids
+
     def _root_branches(self) -> list[list[TileStrategy]]:
         """Each grid root's strategy and the loop strategies it runs.
 
         A tile loop's strategy goes to the roots whose graphs hold the loop
-        (:meth:`_root_loops`).  Any other strategy (a reduction) goes by block
-        id: a loop's block gets its id while its root is traced, between the
-        root's grid ids and the next root's.
+        (:meth:`_root_loops`). Independent reductions sharing one requested
+        axis go by their graphs too. Otherwise reductions go by block id: a
+        loop's block gets its id while its root is traced, between the root's
+        grid ids and the next root's.
         """
         device_ir = HostFunction.current().device_ir
         num_grids = len(device_ir.grid_block_ids)
         grid_strategies = self.strategies[:num_grids]
+        branches: list[list[TileStrategy]] = []
+        if self._independent_root_reductions:
+            # With grids 1, 3, 0 (a registered tile last), block ranges
+            # would assign both reductions 2 and 4 to the last grid and
+            # put one on thread_idx()[1]. Use the actual graph owners.
+            owners = self._root_reduction_block_ids
+            for grid, ids in zip(grid_strategies, owners, strict=True):
+                branch = [grid]
+                for block in ids:
+                    # Only reductions already sized have strategies.
+                    if (
+                        strategy := self.block_id_to_strategy.get((block,))
+                    ) is not None:
+                        branch.append(strategy)
+                branches.append(branch)
+            return branches
         root_loops = self._root_loops()
         walked = set().union(*root_loops)
         loop_strategies = self.strategies[num_grids:]
-        branches: list[list[TileStrategy]] = []
         for i, (grid_strat, (grid_max, next_min)) in enumerate(
             zip(grid_strategies, self._root_block_ranges(), strict=True)
         ):
-            branch: list[TileStrategy] = [grid_strat]
+            branch = [grid_strat]
             for ls in loop_strategies:
                 loop = tuple(ls.block_ids)
                 if (
@@ -925,7 +980,9 @@ class TileStrategyDispatch:
         refused on another root's wider axis, so it takes that axis only where
         ``keeps_threads`` says the count survives.
 
-        A threaded reduction also reserves one more leading axis kernel-wide
+        Independent root reductions requesting the same count reserve just
+        their one shared axis (:meth:`_independent_root_reductions`). Otherwise
+        a threaded reduction reserves one more leading axis kernel-wide
         (:meth:`reserved_reduction_axes`), which moves every tile up one axis,
         so the count must leave the moved layout launchable: no tile may leave
         the launch's three axes (it would run as a lane loop in every thread)
@@ -972,6 +1029,47 @@ class TileStrategyDispatch:
             or self._collective_sibling_thread_axes
         ):
             return None
+        axis = self._shared_reduction_axis(block_id)
+        if axis is None:
+            return None
+        dims = self.thread_block_dims()
+        if axis >= len(dims) or math.prod(dims) > MAX_THREADS_PER_BLOCK:
+            return None
+        reserved = self.reserved_reduction_axes()
+        if axis < reserved and dims[axis] > 1:
+            # Exactly another root's threads on the axis, which its lanes
+            # must not fold narrower.
+            threads = dims[axis]
+            if (
+                requested < threads
+                or threads & (threads - 1)
+                or (keeps_threads is not None and not keeps_threads(threads))
+            ):
+                return None
+            if self._independent_root_reductions:
+                # Every branch has just one reduction axis: adding another
+                # root reuses that axis and moves no tile.
+                return threads
+        else:
+            threads = fit_reduction_threads(requested, math.prod(dims))
+        if threads > 1:
+            # The tiles sit above the reserved axes; one more reserved axis
+            # moves each up by one, and the one on the last axis off the launch.
+            tiles = list(dims[reserved:])
+            if tiles and tiles[-1] > 1:
+                return None
+            moved = [*dims[:reserved], 1, *tiles[:-1]][: len(dims)]
+            moved[axis] = max(moved[axis], threads)
+            limits = env.backend.thread_axis_extent_limits() or ()
+            if math.prod(moved) > MAX_THREADS_PER_BLOCK or any(
+                extent > limit for extent, limit in zip(moved, limits, strict=False)
+            ):
+                return None
+        return threads
+
+    def _shared_reduction_axis(self, block_id: int) -> int | None:
+        if self._independent_root_reductions:
+            return 0
         ranges = self._root_block_ranges()
         index = next(
             (i for i, (low, high) in enumerate(ranges) if low < block_id < high),
@@ -1009,37 +1107,7 @@ class TileStrategyDispatch:
             *(strategy.block_index for strategy in threaded),
         }:
             return None
-        axis = sum(strategy.thread_axes_used() for strategy in threaded)
-        dims = self.thread_block_dims()
-        if axis >= len(dims) or math.prod(dims) > MAX_THREADS_PER_BLOCK:
-            return None
-        reserved = self.reserved_reduction_axes()
-        if axis < reserved and dims[axis] > 1:
-            # Exactly another root's threads on the axis, which its lanes
-            # must not fold narrower.
-            threads = dims[axis]
-            if (
-                requested < threads
-                or threads & (threads - 1)
-                or (keeps_threads is not None and not keeps_threads(threads))
-            ):
-                return None
-        else:
-            threads = fit_reduction_threads(requested, math.prod(dims))
-        if threads > 1:
-            # The tiles sit above the reserved axes; one more reserved axis
-            # moves each up by one, and the one on the last axis off the launch.
-            tiles = list(dims[reserved:])
-            if tiles and tiles[-1] > 1:
-                return None
-            moved = [*dims[:reserved], 1, *tiles[:-1]][: len(dims)]
-            moved[axis] = max(moved[axis], threads)
-            limits = env.backend.thread_axis_extent_limits() or ()
-            if math.prod(moved) > MAX_THREADS_PER_BLOCK or any(
-                extent > limit for extent, limit in zip(moved, limits, strict=False)
-            ):
-                return None
-        return threads
+        return sum(strategy.thread_axes_used() for strategy in threaded)
 
     @functools.cached_property
     def _reduced_block_ids(self) -> frozenset[int]:
@@ -1341,7 +1409,8 @@ class TileStrategyDispatch:
     def reserved_reduction_axes(self) -> int:
         """Leading thread axes the kernel body reserves for reductions.
 
-        One axis per reduction that spreads across threads, at least one when
+        A common axis for independent root reductions that request it, else
+        one axis per reduction that spreads across threads, at least one when
         any reduction claims an axis, counted over the whole kernel (every root
         loop, ``hl.barrier()`` phase and branch).  Tiles start above them both
         in the body (``BlockSizeTileStrategy._compute_thread_axis_offset``) and
@@ -1351,6 +1420,10 @@ class TileStrategyDispatch:
         if not CompileEnvironment.current().backend.reduction_axis_first():
             return 0
         reductions = [s for s in self.strategies if isinstance(s, ReductionStrategy)]
+        if self._independent_root_reductions:
+            # Three roots reducing on thread_idx()[0] still start their
+            # tiles on thread_idx()[1], not the nonexistent thread_idx()[3].
+            return int(any(s.thread_axes_used() for s in reductions))
         return max(
             sum(
                 1

@@ -104,6 +104,40 @@ def stock_inductor_fusion() -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def mix_order_scatter() -> Iterator[
+    Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+]:
+    """The same split and indexed update for wrapper and exact GPU checks."""
+    from torch._inductor import config
+
+    def scatter(
+        x: torch.Tensor, ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        t = x.float()
+        y = (t + t.sum(-1, keepdim=True)).to(x.dtype)
+        return t.sum(0), torch.zeros_like(x).index_add_(0, ids, y)
+
+    # Pin the split in both the fusion check and codegen. Otherwise an
+    # extent with a tail of 64 at split 128 picks a divisible split of 64.
+    # The patched choice is not part of the FX graph cache key.
+    with (
+        mock.patch("helion.inductor.choices.mix_order_split", return_value=128),
+        mock.patch(
+            "helion.inductor.codegen.scheduling.mix_order_split", return_value=128
+        ),
+        config.patch(
+            {
+                "triton.mix_order_reduction": True,
+                # Helion cannot emit check_bounds for the indirect index.
+                "assert_indirect_indexing": False,
+                "fx_graph_cache": False,
+            }
+        ),
+    ):
+        yield scatter
+
+
 def inductor_names_z0() -> bool:
     """Whether the installed Inductor names its z axis z0_, as HelionKernel's
     axes do (TILE_NAMES); the torch nightlies before that rename call it z,
