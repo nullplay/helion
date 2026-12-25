@@ -14,6 +14,7 @@ import functools
 
 from torch._inductor import lowering as inductor_lowering
 
+from ..fx_passes.explicit_casts import lowering_of_explicit_cast
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
@@ -45,14 +46,20 @@ def register_lowerings() -> None:
     permute its input twice, which undoes a swap of two dims, the
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
     first, then the transposed pads; online softmax records its scores for
-    it; a division by an online softmax's sum multiplies by its
-    reciprocal. Float floor division takes out the remainder first and
-    truncating tensor division rounds the quotient before truncation."""
+    it; a downcast that the program asks for rounds; a division by an online
+    softmax's sum multiplies by its reciprocal. Float floor division takes out
+    the remainder first and truncating tensor division rounds the quotient
+    before truncation."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
-        (CONVERT, lowering_of_complex_conversion),
+        (
+            CONVERT,
+            lambda replaced: lowering_of_explicit_cast(
+                lowering_of_complex_conversion(replaced)
+            ),
+        ),
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
