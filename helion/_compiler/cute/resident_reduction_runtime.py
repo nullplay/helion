@@ -38,6 +38,28 @@ def _cute_resident_copy_async(
 
 
 @cute.jit
+def _cute_resident_copy_within(
+    source: cute.Tensor,
+    destination: cute.Tensor,
+    source_offset: cutlass.Int32,
+    destination_offset: cutlass.Int32,
+    width: cutlass.Constexpr[int],
+    extent: cutlass.Constexpr[int],
+) -> None:
+    """``_cute_resident_copy_async`` of the elements below ``extent``."""
+    if source_offset + width <= extent:
+        _cute_resident_copy_async(
+            source, destination, source_offset, destination_offset, width
+        )
+    else:
+        for lane in cutlass.range_constexpr(width):
+            if source_offset + cutlass.Int32(lane) < extent:
+                (destination.iterator + destination_offset + lane).store(
+                    (source.iterator + source_offset + cutlass.Int32(lane)).load()
+                )
+
+
+@cute.jit
 def _cute_resident_sums(
     values: cute.Tensor, threads: cutlass.Constexpr[int]
 ) -> cute.Tensor:
