@@ -1472,7 +1472,7 @@ class CutePersistentReductionEmitter(
                     feature_extent=size_hint,
                     threads=strategy._thread_count,
                     lane_extent=lane_extent,
-                    vector_width=min(width, lane_extent),
+                    vector_width=width,
                     index_name=strategy.index_var(block_index),
                 )
             # Tested against the lane extent AFTER the cap: a row the
