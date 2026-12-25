@@ -666,10 +666,11 @@ def postprocess_seed_configs(
         configs.append(Config.from_dict(cluster.config | {FINALIZER_KEY: 4}))
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
+        packs = CuteResidentReductionHeuristic.output_is_product(env, device_ir)
         for row_schedule, packed in (
             ("serial", False),
             ("serial_deferred", False),
-            ("serial_deferred", True),
+            *([("serial_deferred", True)] if packs else []),
         ):
             values = deepcopy(serial_output.config) | {
                 "cute_reduction_row_schedule": row_schedule
@@ -1534,6 +1535,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 ),
             )
         )
+    if serial_output is not None and CuteResidentReductionHeuristic.output_is_product(
+        env, device_ir
+    ):
         deferred = Config.from_dict(
             deepcopy(serial_output.config)
             | {"cute_reduction_row_schedule": "serial_deferred"}
