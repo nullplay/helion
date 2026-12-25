@@ -28,6 +28,7 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import LANE_PRESERVING_OPS
+from ..indexing_strategy import _padded_iota_dims
 from ..indexing_strategy import load_index_axes
 from ..variable_origin import BlockSizeOrigin
 from .state import cute_codegen_state
@@ -941,6 +942,55 @@ def _arange_index_source_once(node: Node, memo: dict[Node, Node | None]) -> Node
     return memo[node]
 
 
+def cute_arange_index_sources(
+    node: object,
+    sources: dict[Node, Node | None] | None = None,
+    *,
+    bound: bool = True,
+) -> tuple[Node, ...]:
+    """Ranges whose lane masks guard one (possibly broadcast) index.
+
+    In ``x[i.index[:, None] * 64 + hl.arange(48)]`` the index has shape
+    ``[tile, 48]``, not ``[tile, block_size_1]`` as with ``r[None, :]``.
+    Looking only for block symbols emits ``if mask_0 and pos < 448``
+    instead of ``if mask_0 and mask_1 and pos < 448``: lanes 48..63
+    read the rest of each row. A range may reach the index through a
+    gather, or two ranges may reach it along different dims. Use the
+    same lane walk as the pointer backend, retaining the actual iotas
+    for the bindings in ``padded_range_blocks``.
+    """
+    if not isinstance(node, Node):
+        return ()
+    if (source := cute_arange_index_source(node, sources)) is not None:
+        return (source,)
+    # Unless a range has taken the lanes of a *padded* reduction dim,
+    # only a literal non-power-of-two extent can lack its mask here:
+    # the access already takes the masks of all symbolic block dims.
+    val = node.meta.get("val")
+    if (
+        not bound
+        and isinstance(val, torch.Tensor)
+        and not any(
+            isinstance(s, int) and s > 1 and next_power_of_2(s) != s for s in val.shape
+        )
+    ):
+        return ()
+    # A merge with different padding has no single lane mask. Retain
+    # CuTe's handling of those (a synthetic axis can run exactly the
+    # range's length), not the pointer backend's _IndexWalkMemo refusal.
+    memo: dict[tuple[Node, bool], tuple[int | None, ...] | None] = {}
+    dims = _padded_iota_dims(node, through_loads=True, memo=memo)
+    if not dims:
+        return ()
+    return tuple(
+        value
+        for value, _ in memo
+        if value.target is torch.ops.prims.iota.default
+        and isinstance(length := value.args[0], int)
+        and length in dims
+    )
+
+
 # Memory ops whose ``args[1]`` subscript ``_cute_combined_mask`` bounds.
 _INDEXED_MEMORY_OPS = frozenset({memory_ops.load, memory_ops.store, *ATOMIC_OPS})
 
@@ -958,7 +1008,7 @@ def _padded_range_uses(node: Node, length: int) -> tuple[bool, bool, bool]:
     reduction over them.  The walk stops there: a reduced scalar needs no mask
     wherever it goes (a loop-carried accumulator, an inner loop's operand).
     ``untraced`` when a load, store or atomic indexes by one that
-    ``cute_arange_index_source`` does not trace back to the range, so its
+    ``cute_arange_index_sources`` does not trace back to the range, so its
     address mask would lack the range's length.
     """
     padded = next_power_of_2(length)
@@ -1002,7 +1052,7 @@ def _padded_range_uses(node: Node, length: int) -> tuple[bool, bool, bool]:
         and any(
             isinstance(item, Node)
             and (item is node or item in seen)
-            and cute_arange_index_source(item, sources) is not node
+            and node not in cute_arange_index_sources(item, sources)
             for item in index
         )
         for user in seen

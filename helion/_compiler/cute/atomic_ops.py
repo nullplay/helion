@@ -515,9 +515,12 @@ def _cute_atomic_predicates(
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
         _cute_uniform_lane_vars(state, indexed_block_ids),
     )
+    from .emitters.memory_access import _cute_padded_range_bound
     from .emitters.memory_access import numeric_index_bound
 
-    scalar_bounds = []
+    scalar_bounds = [
+        _cute_padded_range_bound(state, iota) for iota in _padded_atomic_ranges(state)
+    ]
     expressions = state.ast_args[1]
     assert isinstance(expressions, (list, tuple))
     # None inserts an output dim without consuming a source dim.
@@ -749,7 +752,9 @@ def _cute_vector_atomic_site(
     naturally aligned (``cute_reduction_vector_layout_aligned`` plus a
     zero-origin tile whose extent is a multiple of ``V``), and every other
     coordinate and every guard is uniform across the V lanes.  Returns whether
-    the site was deferred (the caller then emits nothing else).
+    the site was deferred (the caller then emits nothing else). A reduction
+    lane instead tags the scalar call and returns False: the caller still
+    emits the atomic, which only the final sweep can turn into a packet.
     """
     from ..compile_environment import CompileEnvironment
     from ..lane_loop_context import lane_context
@@ -789,6 +794,52 @@ def _cute_vector_atomic_site(
         state, _cute_atomic_indexed_blocks(state, index)
     ):
         return False
+    # A reduction over x[i, :] can write its result to out[ids[i], :].
+    # The contiguous lane axis is a slice or part of a flat address, not a
+    # grid tile. Leave the real atomic in the body for barrier and ownership
+    # analysis until the final reduction sweep has been formed. Only then
+    # can persistent_branch_vec check the packet's guard and aliasing.
+    from ..reduction_strategy import LoopedReductionStrategy
+    from ..reduction_strategy import PersistentReductionStrategy
+    from .memory_ops import _cute_lane_strategy
+    from .memory_ops import _persistent_vec_is_exact_aligned
+    from .memory_ops import cute_update_has_own_base
+    from .packet_access import REDUCTION_ATOMIC_PACKET
+
+    widths = (
+        _CUTE_VECTOR_ATOMIC_WIDTHS
+        if target.dtype is torch.float32
+        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
+    )
+    for bid, ctx in state.device_function.lane_contexts.items():
+        if ctx.vec_lane_var is None:
+            continue
+        strategy = _cute_lane_strategy(state, bid)
+        if not isinstance(
+            strategy, (LoopedReductionStrategy, PersistentReductionStrategy)
+        ):
+            continue
+        if not cute_update_has_own_base(target):
+            break
+        # An aligned destination may be wider than the indexed extent:
+        # out[i, :127] in a 128-wide tensor still has a three-lane tail.
+        if (
+            isinstance(strategy, LoopedReductionStrategy)
+            and strategy._mask_var is not None
+            and not strategy._cute_reduction_chunk_uniform_mask
+        ):
+            continue
+        width = strategy._cute_reduction_vec_width
+        if width in widths and _persistent_vec_is_exact_aligned(
+            state, strategy, index_exprs, target, width
+        ):
+            setattr(
+                atomic_expr,
+                REDUCTION_ATOMIC_PACKET,
+                (ctx.vec_lane_var, width, _CUTE_VECTOR_ATOMIC_HELPERS[target.dtype]),
+            )
+            return False
+
     lane_axes = [
         (pos, block_id)
         for pos, idx in enumerate(index)
@@ -804,11 +855,7 @@ def _cute_vector_atomic_site(
     if context is None:
         return False
     vec_width = context.vec_width
-    if vec_width not in (
-        _CUTE_VECTOR_ATOMIC_WIDTHS
-        if target.dtype is torch.float32
-        else _CUTE_VECTOR_HALF_ATOMIC_WIDTHS
-    ):
+    if vec_width not in widths:
         return False
     base_index_var = context.base_index_var
     lane_body = context.lane_body
@@ -1220,6 +1267,31 @@ def _cute_atomic_value_positions(state: CodegenState) -> tuple[int, ...]:
     return (2, 3) if state.fx_node.target is atomic_cas else (2,)
 
 
+def _padded_atomic_ranges(state: CodegenState) -> dict[torch.fx.Node, int]:
+    # ids[r] can carry the 48 lanes of r on an axis of size 64. Its
+    # first 48 threads issue the atomic, not the leader of that axis,
+    # nor all 64 (which would add 16 more updates at the zero id).
+    from .iota_utils import cute_arange_index_sources
+    from .state import cute_codegen_state
+
+    codegen = cute_codegen_state(state.codegen)
+    bound = codegen.padded_range_blocks
+    node = state.fx_node
+    if not bound or node is None:
+        return {}
+    cache = codegen.padded_atomic_ranges
+    if node not in cache:
+        items = node.args[1]
+        assert isinstance(items, (list, tuple))
+        cache[node] = {
+            source: bound[source]
+            for item in items
+            for source in cute_arange_index_sources(item)
+            if source in bound
+        }
+    return cache[node]
+
+
 def _cute_atomic_indexed_blocks(
     state: CodegenState,
     index: list[object],
@@ -1240,7 +1312,12 @@ def _cute_atomic_indexed_blocks(
 
     env = CompileEnvironment.current()
     indexed_block_ids: set[int] = set()
-    has_block_size_index = False
+    for block in _padded_atomic_ranges(state).values():
+        assert state.fx_node is not None
+        indexed_block_ids.add(
+            env.resolve_codegen_block_id(block, state.codegen, state.fx_node.graph)
+        )
+    has_block_size_index = bool(indexed_block_ids)
     for idx in index:
         if isinstance(idx, torch.Tensor):
             # Every non-broadcast tensor-index dimension contributes, even
@@ -1932,6 +2009,8 @@ def _active_reduction_axis_of_iota(
         return None
     env = CompileEnvironment.current()
     block_id = env.resolve_block_id(iota_val.shape[0])
+    if block_id is None:
+        block_id = _padded_atomic_ranges(state).get(iota_node)
     if block_id is None or not env.block_sizes[block_id].reduction:
         return None
     block_id = env.resolve_codegen_block_id(
@@ -2051,6 +2130,10 @@ def _codegen_tensor_index_common_cute(
     if isinstance(iota_val, torch.Tensor) and iota_val.ndim == 1:
         tensor_index = iota_val
     if tensor_index is None or tensor_index.ndim != 1:
+        return None
+    if iota_node in _padded_atomic_ranges(state):
+        # The index already holds one coordinate per thread, as a derived
+        # index does. A loop over the whole range would repeat each add.
         return None
     iota_start = iota_node.kwargs.get("start", 0)
     iota_step = iota_node.kwargs.get("step", 1)
