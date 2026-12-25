@@ -3818,13 +3818,15 @@ class Backend(abc.ABC):
         right: torch.Tensor,
         *,
         allow_unbound: bool = False,
+        views: bool = False,
     ) -> bool:
         """Whether two input tensors behind kernel arguments are proven not to
         alias by a runtime fact that is part of the bound kernel's cache key
         (``DeviceFunction.proven_disjoint_tensor_pairs``).  ``False`` by
         default: no backend-owned runtime storage fact. Discovery may explicitly
         request registered live facts before bound results exist; the backend
-        must opt into that proof as well."""
+        must opt into that proof as well. ``views`` also takes two arguments
+        that are views of one storage without a common element."""
         return False
 
     def scalar_arg_preamble(self, arg: Argument) -> list[ast.AST]:

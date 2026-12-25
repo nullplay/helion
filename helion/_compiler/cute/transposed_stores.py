@@ -46,6 +46,7 @@ indexes that dim, so ``transposed_stores`` does not see the pair.
 from __future__ import annotations
 
 import ast
+import itertools
 import math
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -529,6 +530,71 @@ def rank2_staged_load_stores(
                     )
                 )
                 break
+    return found
+
+
+def tiles_stored_both_ways(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> list[BatchedLayoutStore]:
+    """The pairs of stores of a packet graph over the same three or more tiles,
+    each store with a tile of its own on every dim, whose contiguous dims are
+    different tiles': a value written in two layouts,
+
+        out[tile_z, tile_y, tile_x] = v
+        out_t[tile_z, tile_x, tile_y] = v.permute(0, 2, 1)
+
+    A thread that holds a tile of both contiguous dims writes packets of both
+    (``sink_transposed_vector_stores``), however ``v`` is read: an index
+    expression in its load (``x[tile_z.index // 4, tile_x]``) is no tile and
+    keeps the pair from ``batched_layout_stores``.  Each pair comes once, as a
+    ``BatchedLayoutStore`` whose load fields name the second store: the one
+    with the longer contiguous dim, whose packets the threads line up along."""
+    from ..device_ir import MEMORY_OP_FACT_META
+
+    if env.config_spec.matmul_facts or len(device_ir.phases) > 1:
+        return []
+    found: list[BatchedLayoutStore] = []
+    for graph_id in _packet_graph_ids(device_ir):
+        stores = [
+            (dims, node)
+            for node in device_ir.graphs[graph_id].graph.nodes
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ())
+            if fact.kind == "store" and (dims := _batched_tile_dims(fact)) is not None
+        ]
+        for pair in itertools.combinations(stores, 2):
+            ((dim, blocks), _), ((other_dim, other_blocks), _) = pair
+            if (
+                set(blocks) != set(other_blocks)
+                or blocks[dim] == other_blocks[other_dim]
+            ):
+                continue
+
+            def extent(item: tuple[tuple[int, tuple[int, ...]], torch.fx.Node]) -> int:
+                (lane_dim, item_blocks), _ = item
+                sizes = env.config_spec.block_sizes
+                return sizes.block_id_lookup(item_blocks[lane_dim]).size_hint
+
+            short, long = sorted(pair, key=extent)
+            (dim, blocks), node = short
+            (other_dim, other_blocks), other_node = long
+            contiguous, other = blocks[dim], other_blocks[other_dim]
+            found.append(
+                BatchedLayoutStore(
+                    other,
+                    contiguous,
+                    tuple(b for b in blocks if b not in (other, contiguous)),
+                    cast("torch.fx.Node", node.args[0]).meta["val"],
+                    dim,
+                    node.args[3] is not None,
+                    _shifted(node),
+                    cast("torch.fx.Node", other_node.args[0]).meta["val"],
+                    other_dim,
+                    other_node.args[3] is not None,
+                    _shifted(other_node),
+                    blocks,
+                    other_blocks,
+                )
+            )
     return found
 
 

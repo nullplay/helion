@@ -931,17 +931,20 @@ class HelionScheduling(SIMDScheduling):
             return [self.with_pointwise_segments(looped, kernel_args, looped_kwargs)]
         # An rdim past UNROLLED_RDIM_MAX keeps its tail in one emission over the
         # whole rdim, which Helion can roll: a segment's dim is a literal
-        # (HelionKernel.rdim_code()), which it cannot.
+        # (HelionKernel.rdim_code()), which it cannot. The segments of a
+        # pointwise axis leave the rdim whole, at any length: cat([x,
+        # sigmoid(y)], 1) of two [4, 64, 3000] parts and its sum over the last
+        # dim tile [4, 64] and read both parts as views, where one tile of
+        # [4, 128] loads x and y behind masks for every element.
         segmented = (
             self.rdim_segments(group, earlier, kernel)
             if cuttable and not long_rdim
             else None
         )
-        if segmented is None and not long_rdim:
+        if segmented is None:
             return [self.with_pointwise_segments(kernel, kernel_args, kernel_kwargs)]
         kernel = HelionKernel(*kernel_args, **kernel_kwargs)
-        if segmented is not None:
-            kernel.segment_nodes, kernel.segments = segmented
+        kernel.segment_nodes, kernel.segments = segmented
         return [kernel]
 
     @staticmethod
