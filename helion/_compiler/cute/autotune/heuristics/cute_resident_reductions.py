@@ -21,9 +21,7 @@ from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
 from .cute_nest_storage import host_tensor_accesses
-from .cute_nest_storage import inputs
 from .cute_nest_storage import proven_apart
-from .cute_nest_storage import reduces
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -208,16 +206,14 @@ def _row_tensors(device_ir: DeviceIR, features: int) -> list[torch.Tensor] | Non
 
 
 def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
-    """The features in 16 bytes of the rows the kernel loads, one async copy
-    or vector load: 4 of a 32-bit row, 8 of a 16-bit one.  ``None`` for rows
-    of any other element size, and when the rows' element sizes differ or
-    are unknown."""
-    sizes = {
-        tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()
-    }
-    if len(sizes) != 1:
-        return None
-    (size,) = sizes
+    """The features in 16 bytes of the widest rows the kernel loads, one
+    async copy or vector load: 4 of a 32-bit row, 8 of a 16-bit one.
+    ``None`` for rows of any other element size, and when the rows are
+    unknown."""
+    size = max(
+        (tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()),
+        default=0,
+    )
     return 16 // size if size in (2, 4) else None
 
 
@@ -484,18 +480,13 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         """What the device IR shows of the stores and carries the resident
         lowering proves whatever the config (``resident_reductions._plan``):
 
-        * The row loop holds exactly one store.  The lowering rematerializes
-          one row output per row: a row loop that stores two tensors (an
-          fp32 and a bf16 gradient, a row's two sums) or none is declined.
-        * Every store of the kernel, the row's and those after its loop,
-          writes a slice of features: a row sum stored once per row has no
-          feature vector to rematerialize.
+        * Every store after the row loop writes a slice of features: a carry
+          is one value for each of them.
         * Every stored tensor is proven apart from every loaded one and
-          from the tensor of every other store (two partials stored into
-          the halves of one workspace are not), by the storage rule the
-          lowering applies (``cute_nest_storage.proven_apart``).
-        * No value the row loop carries is computed from a reduction along
-          the row: the schedule moves the reductions against the carries.
+          from the tensor of every other store, by the storage rule the
+          lowering applies (``cute_nest_storage.proven_apart``), or the two
+          stores follow the row loop and write different slices of one
+          tensor (two partials in the halves of one workspace).
 
         Where one of them fails every seed of the resident families ends in
         "resident reduction could not prove rectangular independent FP32
@@ -507,44 +498,39 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         accesses = host_tensor_accesses(device_ir)
         if accesses is None:
             return False
-        rows = [
-            info
+        row_graphs = {
+            info.graph_id
             for info in device_ir.graphs
             if isinstance(info, ForLoopGraphInfo) and plan.row_block in info.block_ids
-        ]
-        row_graphs = {info.graph_id for info in rows}
-        stored = [name for _graph, name, _node in accesses.stores]
-        if sum(
-            graph in row_graphs for graph, _name, _node in accesses.stores
-        ) != 1 or not all(
-            any(isinstance(entry, slice) for entry in cast("list", node.args[1]))
-            for _graph, _name, node in accesses.stores
+        }
+        if not all(
+            graph in row_graphs
+            or any(isinstance(entry, slice) for entry in cast("list", node.args[1]))
+            for graph, _name, node in accesses.stores
         ):
             return False
-        # No tensor is apart from itself: two stores of one fail here.
         apart = proven_apart(env, device_ir, accesses.tensors)
-        if apart is None or not all(
-            frozenset(pair) in apart
-            for pair in (
-                *itertools.product(accesses.loaded, stored),
-                *itertools.combinations(stored, 2),
-            )
-        ):
+        if apart is None:
             return False
-        feature = env.block_sizes[plan.reduction_block].symbol()
-        for info in rows:
-            nodes = list(info.graph.nodes)
-            reductions = {
-                node for node in nodes if reduces(node, feature, plan.features)
-            }
-            if any(
-                isinstance(value, torch.fx.Node) and inputs(value) & reductions
-                for node in nodes
-                if node.op == "output"
-                for value in cast("list[object]", node.args[0])
-            ):
-                return False
-        return True
+
+        def halves(left: tuple, right: tuple) -> bool:
+            """Whether two stores after the row loop take different elements
+            of a dim that both index with an integer."""
+            return not {left[0], right[0]} & row_graphs and any(
+                isinstance(one, int) and isinstance(other, int) and one != other
+                for one, other in zip(left[2].args[1], right[2].args[1], strict=True)
+            )
+
+        return all(
+            frozenset((loaded, stored)) in apart
+            for loaded in accesses.loaded
+            for _graph, stored, _node in accesses.stores
+        ) and all(
+            halves(left, right)
+            if left[1] == right[1]
+            else frozenset((left[1], right[1])) in apart
+            for left, right in itertools.combinations(accesses.stores, 2)
+        )
 
     @classmethod
     def _seeds_resident(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -657,11 +643,19 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 if entry not in lattice:
                     lattice.append(entry)
         scheduled = []
+        staged_rows = _staged_rows(env, device_ir, plan.features)
         for coarse, threads, vector, rows, schedule, fit in lattice:
             cta_rows = _cta_rows(env, plan, coarse) if fit else None
             # The rows past a CTA's would only take masked staging; a split
             # of no rows still takes a group of one.
             group = rows if cta_rows is None else max(1, min(rows, cta_rows))
+            if schedule == "pipelined" and staged_rows is not None:
+                # A stage holds the group that runs and the one fetched ahead
+                # of it: the lowering refuses a larger group's.
+                while group > 1 and 2 * group > staged_rows:
+                    group //= 2
+                if 2 * group > staged_rows:
+                    continue
             entry = (_coarse_tile(spec, plan, coarse), threads, vector, group, schedule)
             if entry not in scheduled:
                 scheduled.append(entry)
@@ -675,7 +669,6 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             # its entry's halved down to one, whose two slots the shared
             # memory holds (8192 fp32 features: one row), and none when not
             # even one row's do.
-            staged_rows = _staged_rows(env, device_ir, plan.features)
             for coarse, threads, vector, rows, schedule in tuple(scheduled):
                 if vector != 8:
                     continue
@@ -701,7 +694,6 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         reloaded: list[tuple[int, int, int, int, str]] = []
         values = _feature_values(device_ir, plan.features) if with_vector_rows else None
         if values is not None:
-            staged_rows = _staged_rows(env, device_ir, plan.features)
             packet = _packet_vector(device_ir, plan.features) or 4
             for coarse, threads, vector, rows, schedule in scheduled:
                 if not _spills(plan.features, threads, values):
