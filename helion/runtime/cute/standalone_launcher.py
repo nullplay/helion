@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import shlex
 import struct as _standalone_struct
+import threading as _standalone_threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -19,6 +20,7 @@ import cutlass
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
+from cutlass.cutlass_dsl.cutlass import CuTeDSL as _StandaloneCuTeDSL
 import cutlass.torch as cutlass_torch
 import torch
 
@@ -36,6 +38,7 @@ _STANDALONE_DIVISION_OPTIONS = (
     "nvvm-options=-prec-div=1",
 )
 _STANDALONE_NO_CONTRACTION_OPTION = "nvvm-options=-fma=0"
+_STANDALONE_NAME_LOCK = _standalone_threading.RLock()
 _STANDALONE_LAUNCHES: dict[str, tuple[Any, ...]] = {}
 _STANDALONE_COMPILED: dict[tuple[str, int], Any] = {}
 # A frozen copy of ``helion._compiler.cute.dtypes.CUTLASS_POINTER_DTYPE_NAME``
@@ -322,7 +325,38 @@ def _standalone_compile(
             division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
         )
     )
-    return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+    # ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1 embeds, assembles a kernel
+    # whose name holds "cutlass" in another way at -O3, and the DSL names each
+    # kernel kernel_cutlass_<function>_...  That way can lose the index of a
+    # thread where the PTX reads %tid or %ctaid several times, as libNVVM
+    # writes it:
+    #
+    #       mov.u32 %r44, %tid.x
+    #       mul.wide.u32 %rd15, %r44, 2
+    #       add.s64 %rd1, %rd10, %rd15        // the address in4 + 2 * %tid.x
+    #       ...
+    #       mov.u32 %r95, %tid.x              // read again, in the loop below
+    #
+    # Both reads get the register of the second, R3, and the one S2R that
+    # writes R3 stands below the first use. The kernel then reads and writes
+    # wrong elements, others in each launch, or faults:
+    #
+    #       /*0060*/ LDC R3, c[0x0][0x374]    // %nctaid.y
+    #       /*0190*/ IMAD.WIDE.U32 R30, R3, 0x2, R30
+    #       /*0200*/ S2R R3, SR_TID.X
+    #
+    # The same PTX under a name without "cutlass" is right. So the DSL's name
+    # mangler drops the word here, for every kernel of the launch. The DSL's
+    # own switch, set_name_prefix(..., remove_cutlass_symbol=True), is set on
+    # one kernel at a time and keeps a "cutlass" of the user's function name.
+    with _STANDALONE_NAME_LOCK:
+        dsl = cast("Any", _StandaloneCuTeDSL)
+        mangle_name = dsl.mangle_name
+        dsl.mangle_name = lambda *args: mangle_name(*args).replace("cutlass", "cutedsl")
+        try:
+            return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+        finally:
+            dsl.mangle_name = mangle_name
 
 
 def _default_cute_launcher(

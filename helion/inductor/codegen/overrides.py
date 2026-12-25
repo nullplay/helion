@@ -189,7 +189,12 @@ class HelionOverrides(OpOverrides):
     def masked(
         mask: CSEVariable, body: Callable[[], CSEVariable], other: bool | float
     ) -> CSEVariable:
-        return cast("HelionKernel", V.kernel).masked(mask, body, other)
+        kernel = cast("HelionKernel", V.kernel)
+        kernel.masked_calls.append(V.interpreter.current_node)
+        try:
+            return kernel.masked(mask, body, other)
+        finally:
+            kernel.masked_calls.pop()
 
     @staticmethod
     # pyrefly: ignore [bad-override]
