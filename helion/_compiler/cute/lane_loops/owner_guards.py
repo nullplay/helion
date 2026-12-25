@@ -436,18 +436,17 @@ def _update_scalar_definitions(
     """Track simple generated scalar assignments for predicate proofs."""
     renames = rename_groups or {}
     invalidated = {renames.get(name, name) for name in ReadWrites.from_ast(stmt).writes}
+    reads = {
+        name: {
+            renames.get(read, read) for read in ReadWrites.from_ast(expression).reads
+        }
+        for name, expression in (scalar_definitions.items() if invalidated else ())
+    }
     changed = True
     while changed:
         changed = False
-        for name, expression in list(scalar_definitions.items()):
-            if (
-                renames.get(name, name) in invalidated
-                or {
-                    renames.get(read, read)
-                    for read in ReadWrites.from_ast(expression).reads
-                }
-                & invalidated
-            ):
+        for name in list(scalar_definitions) if invalidated else ():
+            if renames.get(name, name) in invalidated or reads[name] & invalidated:
                 scalar_definitions.pop(name)
                 canonical = renames.get(name, name)
                 if canonical not in invalidated:

@@ -133,6 +133,7 @@ and only integers move, so the results are unchanged bit for bit.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 
@@ -155,7 +156,7 @@ from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _is_private_store_staging_append
+from .hoist_lane_invariant_reductions import _is_private_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
@@ -457,7 +458,7 @@ def _loop_admits_hoisting(
                     node, allow_load=True, allow_reduction=tables
                 )
                 or (tables and _policy_load(node) is not None)
-                or _is_private_store_staging_append(node)
+                or _is_private_append(node)
                 or path in _LOOP_CALLS
                 or _trace_list_append(node, lists) is not None
             ):
@@ -692,7 +693,7 @@ def _loop_invariant_names(
                 stores.append((where, values, node))
             else:
                 stores.extend((where, [arg], node) for arg in node.args)
-        elif isinstance(node, ast.Call) and _is_private_store_staging_append(node):
+        elif isinstance(node, ast.Call) and _is_private_append(node):
             stores.append((None, node.args, node))
         elif (
             isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))
@@ -1170,18 +1171,26 @@ def _copyable_definition(value: ast.expr, known: set[str], ctx: _Context) -> boo
 _MAX_TABLE_VALUES = 32
 
 
-def _names_read_outside(body: list[ast.stmt], loop: ast.For) -> set[str]:
-    """The names ``body`` reads outside ``loop``, a statement of it."""
+def _table_names(ctx: _Context, outer: ast.For) -> tuple[set[str], set[str]]:
+    """Spellings taken anywhere, and rename groups read outside ``outer``.
+
+    ``last_key = key`` after the rows (or on an enclosing loop's next trip)
+    needs the rows to keep binding ``key`` from a table. A moved statement
+    counts as outside even if the rows also contain it.
+    """
+    taken = {node.id for node in ast.walk(outer) if isinstance(node, ast.Name)}
     reads: set[str] = set()
-    pending: list[ast.AST] = list(body)
+    pending: list[ast.AST] = [*ctx.body, *ctx.moved]
     while pending:
         node = pending.pop()
-        if node is loop:
+        if node is outer:
             continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            reads.add(node.id)
+        if isinstance(node, ast.Name):
+            taken.add(node.id)
+            if isinstance(node.ctx, ast.Load):
+                reads.add(node.id)
         pending.extend(ast.iter_child_nodes(node))
-    return reads
+    return taken, ctx.canonical(reads)
 
 
 def _read_tables(
@@ -1219,23 +1228,23 @@ def _read_tables(
 def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     """``outer`` preceded by the tables of its inner lane loops' repeated
     loads (see the module docstring), or ``[outer]``."""
-    if loop_extent(outer, kinds=("constexpr",), minimum=2) is None:
+    if loop_extent(outer, kinds=("constexpr",), minimum=2) is None or not any(
+        isinstance(stmt, ast.For) for stmt in outer.body
+    ):
         return [outer]
     store_roots = _loop_admits_hoisting(outer, ctx, tables=True)
     if store_roots is None:
         return [outer]
     written = ctx.canonical(names_stored_or_deleted(outer) | _mutation_roots(outer))
-    taken = {
-        node.id
-        for node in ast.walk(ast.Module(body=[*ctx.body, *ctx.moved], type_ignores=[]))
-        if isinstance(node, ast.Name)
-    }
     known = set(ctx.integral_names())
-    # Names read anywhere but in ``outer`` (after it, or by an enclosing
-    # loop's next iteration): a chain name among them keeps its binding in
-    # the rows, from its table, or ``last_key = key`` after the loop would
-    # read a name the rows no longer bind.
-    read_outside = ctx.canonical(_names_read_outside([*ctx.body, *ctx.moved], outer))
+    table_names = None
+    # How many times ``outer`` binds each name.  Its rows change only once a
+    # table is made, after which no leading definition is looked for.
+    bindings = Counter(
+        resolve_alias(node.id, ctx.rename_groups)
+        for node in ast.walk(outer)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
     prefix: list[ast.stmt] = []
     prefix_names: set[str] = set()
     tables: list[ast.stmt] = []
@@ -1258,14 +1267,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
             reads = ctx.canonical(names_read(value))
             if (
                 target not in outer_reads
-                and sum(
-                    1
-                    for node in ast.walk(outer)
-                    if isinstance(node, ast.Name)
-                    and isinstance(node.ctx, ast.Store)
-                    and resolve_alias(node.id, ctx.rename_groups) == target
-                )
-                == 1
+                and bindings[target] == 1
                 and all(read not in written or read in prefix_names for read in reads)
                 and _copyable_definition(value, known, ctx)
             ):
@@ -1320,6 +1322,13 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
                         for node in ast.walk(value)
                     )
             read_before |= ctx.canonical(names_read(inner_stmt))
+        if not loads:
+            continue
+        # Only a chain with a load needs kernel-wide names. Scanning for
+        # each sibling vector loop made kernels with many roots quadratic.
+        if table_names is None:
+            table_names = _table_names(ctx, outer)
+        taken, read_outside = table_names
         chain_indices = {index for index, _ in chain}
         # The names of the chain the rows still read. An address temporary
         # that only table loads read (``key`` of ``doc = load(seeds + key)``)
@@ -1345,11 +1354,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
         }
         # Every table entry stays live across the whole outer loop: at most
         # _MAX_TABLE_VALUES of them.
-        if (
-            not loads
-            or not kept
-            or table_values + lane_extent * len(kept) > _MAX_TABLE_VALUES
-        ):
+        if not kept or table_values + lane_extent * len(kept) > _MAX_TABLE_VALUES:
             continue
         # Every spelling of a chain name's rename group that the chain reads
         # (``key_1 = base + lane`` read as ``key``) reads the table loop's

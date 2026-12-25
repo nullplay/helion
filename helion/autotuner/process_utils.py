@@ -1470,10 +1470,11 @@ class WorkerGroup:
     here, one by one (``finish``) or all that are left (``close``).
 
     The group has a worker from before its start until it was let go of,
-    whatever interrupts its caller (Ctrl-C) in between: a caller that
-    closes its group leaves no worker running and no supervisor unreaped,
-    and keeps no worker for that itself. One thread at a time calls a
-    group's methods.
+    whatever interrupts its caller (Ctrl-C) in between. Closing the group
+    requests termination and waits a bounded time for the workers and then
+    their supervisors. A supervisor can exit after that wait. A caller that
+    needs to wait longer can call ``release_retired_supervisors(timeout)``
+    and check its result. One thread at a time calls a group's methods.
     """
 
     def __init__(self) -> None:

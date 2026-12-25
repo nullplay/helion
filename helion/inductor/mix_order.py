@@ -1,0 +1,424 @@
+"""Pointwise values shared by the two sides of a mix-order reduction."""
+
+from __future__ import annotations
+
+import copy
+
+import sympy
+import torch
+from torch._inductor import config
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import Pointwise
+from torch._inductor.ir import Reduction
+from torch._inductor.scheduler import BaseSchedulerNode
+from torch._inductor.scheduler import FusedMixOrderReductions
+from torch._inductor.scheduler import FusedSchedulerNode
+from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.utils import sympy_product
+from torch._inductor.virtualized import V
+
+from .choices import HelionChoices
+from .choices import supports_mix_order_tail
+from .support import GROUPED_MIX_ORDER
+from .support import MIX_ORDER_REDUCTION
+
+
+def grouped_pair(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> int:
+    """The number of independent groups, or 0 for an ordinary candidate.
+
+    For g[y,x,r] and a[x,y,r], a sum of g[y,x,r]*a[x,y,r] over x
+    can share its reads with an inner sum over r and its epilogue.
+    The former must still produce y*r results, not r. Require the inner
+    tile first, so a candidate never pulls an unfinished sum over x into
+    that tile. This extends the older planner only: a PyTorch with the
+    mix-order backend feature owns its own plan and fold protocol.
+    """
+    if (
+        not GROUPED_MIX_ORDER
+        or not config.triton.mix_order_reduction
+        or V.graph.cpp_wrapper
+        or not isinstance(node1, SchedulerNode)
+        or type(node2) is not FusedSchedulerNode
+        or not node2.is_reduction()
+        or not _tile_op(node1)
+        or not node1.is_reduction()
+        or split_sum(node1)
+        or node2.get_operation_names() & node1.ancestors
+        or node1.get_operation_names() & node2.ancestors
+    ):
+        return 0
+    sizes, rsizes = node1.get_ranges()
+    if (
+        len(sizes) != 2
+        or len(rsizes) != 1
+        or not all(isinstance(s, sympy.Integer) for s in (*sizes, *rsizes))
+    ):
+        return 0
+    h, r = map(int, sizes)
+    (m,) = map(int, rsizes)
+    # Keep MixOrderReduction.can_fuse's size checks. In particular
+    #   rdim = hl.zeros([tile_y, 1048577]).size(1)
+    #   part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+    # cannot roll the rdim and exceeds Triton's tensor limit even at
+    # tile_y=1. Also require whole splits (mix_order_split): a short
+    # final split cannot use the same linear map for all groups.
+    if h <= 1 or m % 16 or h * m < 4096 or h * m * r < 5 * 2**20 or r > 16 * 1024:
+        return 0
+    # The wrapper views a contiguous [groups, r] fold as the original
+    # result. A permuted store, e.g. out[r, y], needs a different view.
+    if len(node1.read_writes.writes) != 1:
+        return 0
+    (store,) = node1.read_writes.writes
+    if not isinstance(store, MemoryDep) or tuple(store.size) != (h, r):
+        return 0
+    y, k = store.var_names
+    if store.index != sympy.Add(sympy.Mul(r, y), k):
+        return 0
+    if MixOrderReduction.get_numel_rnumel(node2) != (m * h, r):
+        return 0
+    inner = node2.get_nodes()
+    if not all(
+        isinstance(sn, SchedulerNode)
+        and _tile_op(sn)
+        and not sn._body.subblocks
+        and not sn._body.indirect_vars
+        and (
+            sn is node1
+            or tuple(d for dims in sn.get_ranges() for d in dims) == (m, h, r)
+        )
+        for sn in [node1, *inner]
+    ):
+        return 0
+    # A scalar in a different candidate group has no innermost loop.
+    # Check the ranges before is_contiguous_load asks for stride_vars[-1].
+    if not MixOrderReduction.is_contiguous_node(node2):
+        return 0
+    if not HelionChoices.takes_mix_order_pair(node2, node1):
+        return 0
+    if not _fits_load_limit(
+        {dep.name for node in (node1, node2) for dep in node.read_writes.reads}
+    ):
+        return 0
+    # Compare the actual read indices, not just buffer names and counts.
+    # E.g. the grouped term reads x at r*y + k + r*groups*i in [y,k,i]
+    # order; the inner sum must read it there in [i,y,k] order as well.
+    seen = set()
+    for sn in inner:
+        for dep in sn.read_writes.reads:
+            if isinstance(dep, MemoryDep) and tuple(dep.size) == (m, h, r):
+                seen.add((dep.name, dep.index))
+    for dep in node1.read_writes.reads:
+        if not isinstance(dep, MemoryDep) or tuple(dep.size) != (h, r, m):
+            continue
+        y, k, i = dep.var_names
+        idx = dep.index.xreplace({y: k, k: i, i: y})
+        if (dep.name, idx) in seen and len(idx.free_symbols) == 3:
+            return int(h)
+    return 0
+
+
+def plain_pair(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    """A pair HelionMix can build, including its own grouped plan but not
+    the native grouped plan on PyTorch versions that offer one."""
+    if MIX_ORDER_REDUCTION is None:
+        return HelionChoices.mix_order_reductions(node1, node2)
+    # On builds with the feature, the planner itself calls the backend's
+    # can_fuse_mix_order() after all its other checks. It chooses one group
+    # for opposite reduction orders, never the separate grouped schedule.
+    return (
+        node1.is_reduction()
+        and node2.is_reduction()
+        and MixOrderReduction.has_mix_reduction_orders(node1, node2)
+        and MixOrderReduction.can_fuse(node1, node2)
+    )
+
+
+def split_sum(node: BaseSchedulerNode) -> bool:
+    return (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and node.is_reduction()
+        and node.node._split_size is not None
+        and node.node.get_reduction_type() == "sum"
+    )
+
+
+def _tile_op(sn: BaseSchedulerNode) -> bool:
+    return (
+        isinstance(sn, SchedulerNode)
+        and isinstance(sn.node, ComputedBuffer)
+        and isinstance(sn.node.data, (Pointwise, Reduction))
+        and sn.node.get_dtype() in (torch.bfloat16, torch.float16, torch.float32)
+        and (not sn.is_reduction() or sn.node.get_reduction_type() == "sum")
+        and not sn.has_aliasing_or_mutation()
+        and not sn.has_strict_reduction()
+    )
+
+
+def _tile_loops(sn: SchedulerNode, x: sympy.Expr, r: sympy.Expr) -> bool:
+    sizes, rsizes = sn.get_ranges()
+    body = sn._body
+    if body.subblocks:
+        return False
+    if body.indirect_vars:
+        # A loaded offset may select a whole rdim, as in
+        #     tmp0 = in0[tile_y, tile_x]
+        #     tmp1 = in1[tmp0, :]
+        # The same address expression r + rdim * tmp0 with a tmp0 read
+        # at [tile_y, tile_x, :] selects a *different* input at each r.
+        # The resident loop can't stage that as one contiguous load.
+        if len(body.indirect_vars) != 1 or tuple(sizes) != (x, r) or rsizes:
+            return False
+        ix, ir = body.iter_vars
+        (offset,) = body.indirect_vars
+        if any(
+            isinstance(expr, sympy.Expr)
+            and offset in expr.free_symbols
+            and expr != sympy.Add(ir, sympy.Mul(r, offset))
+            for expr in body.get_read_exprs()
+        ):
+            return False
+        for node in body.root_block.graph.nodes:
+            if node.target == f"set_{offset}":
+                load = node.args[0]
+                if not isinstance(load, torch.fx.Node) or load.target != "load":
+                    return False
+                index = load.args[2]
+                return (
+                    isinstance(index, torch.fx.Node)
+                    and index.target == "get_index"
+                    and isinstance(name := index.args[0], str)
+                    and body.indexing_exprs[name] == ix
+                )
+        return False
+    if rsizes:
+        return (*sizes, *rsizes) == (x, r)
+    # A view of [x, 8, 80] with contiguous last dimensions still emits
+    # in0[tile_y, tile_x, :] for r = 640. The x result has index d0
+    # throughout, and normalize() below checks uses of the flattened r.
+    return tuple(sizes) == (sympy_product((x, r)),) or (
+        len(sizes) > 1 and sizes[0] == x and sympy_product(sizes[1:]) == r
+    )
+
+
+def _fits_load_limit(loads: set[str]) -> bool:
+    limit = config.triton.mix_order_reduction_max_reads
+    return limit <= 0 or len(loads) <= limit
+
+
+def can_share_tile(pw: SchedulerNode, inner: SchedulerNode) -> bool:
+    # Do not rank the producer first when its tile would then refuse the
+    # split. For channels-last [n, r, h, w] the sum over r can still share
+    # the load in the original pair, but the producer has loops [n, h, w, r],
+    # not the [x, r] or [x * r] loops checked by can_take_terms().
+    x, r = MixOrderReduction.get_numel_rnumel(inner)
+    if not all(_tile_op(sn) and _tile_loops(sn, x, r) for sn in (pw, inner)):
+        return False
+    writes = pw.get_buffer_names() | inner.get_buffer_names()
+    return _fits_load_limit(
+        {
+            dep.name
+            for sn in (pw, inner)
+            for dep in sn.read_writes.reads
+            if dep.name not in writes
+        }
+    )
+
+
+def _term(sn: SchedulerNode) -> SchedulerNode:
+    # Check the loops that SIMDScheduling._codegen_mix_order_reduction
+    # will emit. The split's own read, e.g. y[128 * z + i, r], is not
+    # the read y[x, r] of that kernel. Leave the split untouched: this
+    # candidate can still lose to another fusion or fail the cycle check.
+    term = copy.copy(sn)
+    term.node = copy.copy(sn.node)
+    term.cancel_reduction_split()
+    term.extract_pw_from_reduction()
+    term.swap_pw_red_dimension()
+    return term
+
+
+def can_take_terms(first: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
+    """Can a sum over x use a value produced in the [x, r] loop?
+
+    For t = x.sigmoid(), y = (t + t.sum(-1, True)).bfloat16(), the
+    sums of t and y over x only need their *terms* in this loop:
+        tmp1 = torch.sigmoid(tmp0)
+        tmp2 = torch.sum(tmp1, -1)
+        tmp3 = tmp2.reshape([tile_y, tile_x, 1])
+        tmp4 = tmp1 + tmp3
+        tmp5 = tmp4.to(torch.bfloat16)
+        tmp6 = tmp5.to(torch.float32)
+        out0[tile_y, tile_x, :] = tmp6.to(torch.bfloat16)
+        part0 = part0 + torch.sum(tmp1, 1)
+        part1 = part1 + torch.sum(tmp6, 1)
+    The sums over x finish in the wrapper. Neither can supply a value
+    to another operation here. In particular, no pointwise producer
+    goes on the side whose pointwise nodes run *after* the folds.
+    """
+    inner = first.node1 if isinstance(first, HelionMix) else first
+    if isinstance(first, HelionMix) and first.fold_groups > 1:
+        x, r = MixOrderReduction.get_numel_rnumel(inner)
+        if (
+            not split_sum(other)
+            or not _tile_op(other)
+            or MixOrderReduction.get_numel_rnumel(other) != (r, x)
+            or len(first.node2.get_nodes()) != 1
+            or not inner.get_operation_names() & other.ancestors
+        ):
+            return False
+        # Fold a dependent sum over all x only when the existing split
+        # has exactly one fold user and the tile supplies every term.
+        # For y.flip(-1).sum(0), a matching buffer name alone would
+        # silently replace y[x, R-1-r] by the value cached at y[x, r].
+        assert isinstance(other, SchedulerNode)
+        (output,) = other.get_outputs()
+        if len(output.users) != 1 or not isinstance(
+            output.users[0].node, SchedulerNode
+        ):
+            return False
+        if (
+            first.get_buffer_names() | other.get_buffer_names()
+        ) & V.graph.no_fuse_buffer_names:
+            return False
+        term = _term(other)
+        writes = {
+            w.normalize()
+            for sn in inner.get_nodes()
+            for w in sn.read_writes.writes
+            if isinstance(w, MemoryDep)
+        }
+        return _tile_loops(term, x, r) and all(
+            isinstance(dep, MemoryDep) and dep.normalize() in writes
+            for dep in term.read_writes.reads
+        )
+    if not (
+        type(inner) is FusedSchedulerNode
+        and inner.is_reduction()
+        and other.is_reduction()
+        and not isinstance(other, FusedMixOrderReductions)
+        and (device := first.get_device()) is not None
+        and device == other.get_device()
+        and device.type == "cuda"
+        and inner.get_operation_names() & other.ancestors
+        and not first.ancestors & other.get_operation_names()
+    ):
+        return False
+    x, r = MixOrderReduction.get_numel_rnumel(inner)
+    if not isinstance(x, sympy.Integer) or not isinstance(r, sympy.Integer):
+        return False
+    terms = list(other.get_nodes())
+    if isinstance(first, HelionMix):
+        terms.extend(first.node2.get_nodes())
+    # The wrapper renames every first split to the output of its fold,
+    # or none of them. A split of a different original domain, even one
+    # with the same number of partials, cannot use this [x, r] tile.
+    if not all(
+        split_sum(sn) and MixOrderReduction.get_numel_rnumel(sn) == (r, x)
+        for sn in terms
+    ):
+        return False
+    nodes = [*inner.get_nodes(), *terms]
+    writes = first.get_buffer_names() | other.get_buffer_names()
+    if (
+        writes & V.graph.no_fuse_buffer_names
+        or not all(map(_tile_op, nodes))
+        or first.scheduler._any_atomic_add(nodes)
+        or not MixOrderReduction.is_contiguous_node(inner)
+        or not supports_mix_order_tail(inner, first, other)
+        or not HelionChoices.can_fuse(first.scheduler, first, other, int(x * r))
+    ):
+        return False
+    # A shared producer can already be in inner. The reductions themselves
+    # must still form a legal sibling pair without that producer.
+    if not isinstance(first, HelionMix) and not any(
+        sn.is_reduction() and plain_pair(sn, other) for sn in inner.get_nodes()
+    ):
+        return False
+
+    # The CSE store cache is keyed by name alone. Check every use, not
+    # just the one that gave the pair a positive score: y.flip(1).sum(0)
+    # needs y[x, rdim - 1 - r], not the cached y[x, r]. normalize() merges
+    # adjacent loops but does not permute them. Record a sum over r only
+    # after its computation; never record a sum over x.
+    available: dict[str, MemoryDep] = {}
+    loads: set[str] = set()
+    for i, sn in enumerate(nodes):
+        assert isinstance(sn, SchedulerNode)
+        is_term = i >= len(nodes) - len(terms)
+        body = _term(sn) if is_term else sn
+        if not _tile_loops(body, x, r):
+            return False
+        for dep in body.read_writes.reads:
+            if not isinstance(dep, MemoryDep):
+                return False
+            if dep.name not in writes:
+                loads.add(dep.name)
+            elif dep.normalize() != available.get(dep.name):
+                return False
+        if not is_term:
+            for dep in sn.read_writes.writes:
+                if not isinstance(dep, MemoryDep) or dep.is_indirect():
+                    return False
+                available[dep.name] = dep.normalize()
+    # Only the external reads above generate loads in the split loop.
+    return _fits_load_limit(loads)
+
+
+class HelionMix(FusedMixOrderReductions):
+    """An Inductor pair that can also carry sums of tile-local results."""
+
+    @classmethod
+    def create(cls, inner: BaseSchedulerNode, terms: BaseSchedulerNode) -> HelionMix:
+        # With MixOrderReduction.plan (pytorch/pytorch#208218) the caller
+        # orders the sides and supplies the group count. plain_pair accepts
+        # only opposite orders, for which the plan always has one group.
+        if hasattr(MixOrderReduction, "plan"):
+            if not MixOrderReduction.is_contiguous_node(inner):
+                inner, terms = terms, inner
+            # pyrefly: ignore [unexpected-keyword]
+            return cls(inner, terms, row_groups=1)
+        # pyrefly: ignore [missing-argument]
+        return cls(inner, terms)
+
+    fold_groups: int = 1
+
+    def uses_tile_values(self) -> bool:
+        return bool(self.node1.get_operation_names() & self.node2.ancestors)
+
+    def sub_node_can_fuse(
+        self,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        other_nodes: tuple[BaseSchedulerNode, ...],
+    ) -> bool:
+        if self.uses_tile_values():
+            # The existing one-way edges were checked by can_take_terms.
+            # A further extension on the contiguous side must neither
+            # supply nor consume any sum over x, e.g. it can't read
+            # ws[0] as though the wrapper had already reduced it.
+            if (
+                node1 is not self.node1
+                or other_nodes != (self.node2,)
+                or node2.ancestors & self.node2.get_operation_names()
+                or node2.get_operation_names() & self.node2.ancestors
+                or not all(map(_tile_op, node2.get_nodes()))
+            ):
+                return False
+            other_nodes = ()
+        return super().sub_node_can_fuse(node1, node2, other_nodes)
+
+    def can_fuse_with(self, other: BaseSchedulerNode) -> bool:
+        return can_take_terms(self, other) or (
+            self.fold_groups == 1 and super().can_fuse_with(other)
+        )
+
+    def fuse_with(self, other: BaseSchedulerNode) -> FusedMixOrderReductions:
+        if can_take_terms(self, other):
+            pair = self.create(self.node1, FusedSchedulerNode.fuse(self.node2, other))
+            pair.fold_groups = self.fold_groups
+            return pair
+        pair = super().fuse_with(other)
+        return self.create(pair.node1, pair.node2)
