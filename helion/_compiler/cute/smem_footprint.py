@@ -160,7 +160,7 @@ _OPAQUE_SMEM_CALLS = frozenset(
 
 # The device helper that fills the stage of a pipelined resident reduction
 # (``resident_reductions``): its second argument is a stage tensor.
-_RESIDENT_STAGE_COPY = "_cute_resident_copy_async"
+_RESIDENT_STAGE_COPIES = ("_cute_resident_copy_async", "_cute_resident_copy_within")
 
 # The integer casts generated code wraps sizes and loop bounds in.
 _INTEGER_CASTS = frozenset({("cutlass", "Int32"), ("cutlass", "Int64")})
@@ -725,11 +725,11 @@ _DEFINITION_DEPTH = 8
 
 def _stage_copy_targets(node: ast.AST) -> Iterator[str]:
     """The names that the stage copies of the plain statement ``node``
-    fill (``_cute_resident_copy_async``'s destination)."""
+    fill (``_RESIDENT_STAGE_COPIES``' destination)."""
     for call in ast.walk(node):
         if (
             isinstance(call, ast.Call)
-            and callee_name(call.func) == _RESIDENT_STAGE_COPY
+            and callee_name(call.func) in _RESIDENT_STAGE_COPIES
             and len(call.args) > 1
             and isinstance(call.args[1], ast.Name)
         ):

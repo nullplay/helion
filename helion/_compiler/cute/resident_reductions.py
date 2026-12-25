@@ -1,9 +1,46 @@
-"""Resident feature carries for rectangular serial-loop reductions."""
+"""Resident feature carries for rectangular serial-loop reductions.
+
+A kernel that reduces its rows over their features and accumulates partials of
+each feature over the rows (the backward of LayerNorm or RMSNorm) comes as a
+lane loop over a thread's features around the serial loop over the rows, each
+row's sums as lane reductions::
+
+    for lane in range(16):
+        column = ...
+        carry = 0
+        for row in range(rows):
+            g, xh = grad[row, column], x_hat[row, column]
+            carry = carry + g * xh
+            dot = _helion_lane_reduce(g * xh, "sum", ...)
+            out[row, column] = g - xh * dot
+        partial[column] = carry
+
+This pass puts the row loop outside.  Register fragments hold the carries and
+what the sweeps of a row over its features hand on to each other, and each
+sum separates two sweeps (``_Sweep``)::
+
+    for row_group in range(0, rows, 1):
+        for lane in range(16):
+            g, xh = grad[row, column], x_hat[row, column]
+            state[lane] = state[lane] + g * xh
+            value[lane], value_1[lane] = g, xh
+            partial_sum = partial_sum + g * xh
+        sums = _cute_resident_sums(partial_sum, threads)
+        for lane in range(16):
+            out[row, column] = value[lane] - value_1[lane] * sums[0]
+
+Sixteen-byte packets carry a thread's loads and stores (``_feature_loop``).
+The pipelined schedule copies the features of the row groups ahead into shared
+memory while a group runs (``_stage_group``), and loads the rows' own values
+ahead into registers (``_RowValues``).  ``_plan`` proves the rewrite, whose
+conditions each name what would be wrong without them.
+"""
 
 from __future__ import annotations
 
 import ast
 import dataclasses
+import itertools
 import math
 from typing import TYPE_CHECKING
 from typing import cast
@@ -37,6 +74,8 @@ from .persistent_branch_vec import _plain_scalar_load_pointer
 from .persistent_branch_vec import _plain_scalar_store_pointer
 from .persistent_branch_vec import _pointer_integer_affine_form
 from .persistent_branch_vec import _scalar_pointer_calls_are_known
+from .resident_windows import FeatureWindow
+from .resident_windows import feature_window
 from .scalar_recipe import build_recipe
 from .tile_bounds import clipped_tile_width
 from .tile_bounds import minimum_terms
@@ -104,6 +143,26 @@ def proven_resident_tensor_strides(fn: DeviceFunction) -> dict[tuple[str, int], 
             value = _resolved_integer(stride, constants)
             if value is not None:
                 result[argument.name, dimension] = value
+    return result
+
+
+def proven_resident_tensor_extents(fn: DeviceFunction) -> dict[str, int]:
+    """The elements from a tensor's first to its last, where its sizes and
+    strides are known: an offset below them is in bounds."""
+    constants = _guarded_metadata_constants(fn)
+    result = {}
+    for argument in fn.arguments:
+        if not isinstance(argument, TensorArg):
+            continue
+        tensor = argument.fake_value
+        dims = [
+            (_resolved_integer(size, constants), _resolved_integer(stride, constants))
+            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        ]
+        if all(size is not None and stride is not None for size, stride in dims):
+            result[argument.name] = 1 + sum(
+                (cast("int", size) - 1) * cast("int", stride) for size, stride in dims
+            )
     return result
 
 
@@ -188,6 +247,7 @@ class ResidentPassContext:
         default_factory=dict
     )
     tensor_alignments: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    tensor_extents: Mapping[str, int] = dataclasses.field(default_factory=dict)
     constexpr_values: Mapping[str, int] = dataclasses.field(default_factory=dict)
     tensor_size_names: frozenset[str] = frozenset()
 
@@ -232,6 +292,7 @@ class ResidentPassContext:
             self,
             tensor_strides=proven_resident_tensor_strides(fn),
             tensor_alignments=proven_resident_tensor_alignments(fn),
+            tensor_extents=proven_resident_tensor_extents(fn),
         )
 
 
@@ -243,7 +304,9 @@ class ResidentReductionOptions:
     schedule prices shared memory, and the budget is a patched test seam), and
     so is ``reload_blocks``: the reduction blocks whose
     ``cute_reduction_reloads`` entry is ``"gmem"``, a per-block knob that the
-    config spec resolves.
+    config spec resolves. ``stage_once_blocks`` are those whose entry is
+    ``"gmem"`` or ``"auto"``: a pipelined schedule keeps the features that
+    every row reads (LayerNorm's weight) in its stage, not in registers.
     """
 
     group_rows: int = 1
@@ -254,6 +317,7 @@ class ResidentReductionOptions:
     local_tree: bool = False
     shared_memory_budget: int = 0
     reload_blocks: frozenset[int] = frozenset()
+    stage_once_blocks: frozenset[int] = frozenset()
 
     @classmethod
     def from_config(cls, config: Config) -> ResidentReductionOptions:
@@ -335,6 +399,10 @@ def _dtype(
         return None
     if isinstance(expression, ast.Call):
         name = call_path_str(expression.func)
+        if name in {
+            f"operator.{test}" for test in ("lt", "le", "gt", "ge", "eq", "ne")
+        }:
+            return "cutlass.Boolean"
         if (
             name
             in {
@@ -559,6 +627,75 @@ class _VectorAccess:
     dtype: str
     write: bool
     feature_stride: int
+    # A staged load of the same features for every row: the stage holds one
+    # copy, which no row's replaces.
+    once: bool = False
+    # A staged load at another function of the feature than itself: the
+    # window of the tensor that the stage holds, and the tensor's elements.
+    window: FeatureWindow | None = None
+    extent: int = 0
+
+    def staged_elements(self, features: int) -> int:
+        """The elements the stage holds of a row."""
+        return features if self.window is None else self.window.count
+
+
+def _window_access(
+    load: ast.Call,
+    definitions: dict[str, ast.expr],
+    layout: ResidentReductionLayout,
+    row_name: str,
+    context: ResidentPassContext,
+) -> _VectorAccess | None:
+    """The staged access of a load whose features are not contiguous in its
+    tensor, of a window that they fill at least half (``feature_window``)."""
+    pointer = _plain_scalar_load_pointer(load)
+    expanded = _freeze_definition(pointer, definitions) if pointer is not None else None
+    parts = _pointer_parts(expanded) if expanded is not None else None
+    if parts is None:
+        return None
+    tensor, offset = parts
+    dtype = context.tensor_dtypes.get(tensor)
+    called = {
+        node.func.id
+        for node in ast.walk(offset)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    if (
+        dtype not in ("cutlass.Float32", "cutlass.Float16", "cutlass.BFloat16")
+        or tensor not in context.tensor_extents
+        or context.tensor_alignments.get(tensor, 1) < 16
+        or not _scalar_pointer_calls_are_known(offset)
+        or _reads(offset)
+        - (
+            context.uniform_names
+            | set(context.tensor_dtypes)
+            | called
+            | {"cutlass", "cute", layout.index_name, row_name}
+        )
+        or any(
+            isinstance(node, ast.Call)
+            and call_path_str(node.func)
+            in {"cute.arch.thread_idx", "cute.arch.lane_idx", "cute.arch.warp_idx"}
+            for node in ast.walk(offset)
+        )
+    ):
+        return None
+    window = feature_window(
+        offset, layout.index_name, layout.feature_extent, context.tensor_strides
+    )
+    if window is None:
+        return None
+    return _VectorAccess(
+        tensor,
+        offset,
+        dtype,
+        False,
+        1,
+        once=row_name not in _reads(ast.parse(window.base, mode="eval")),
+        window=window,
+        extent=context.tensor_extents[tensor],
+    )
 
 
 def _vector_accesses(
@@ -630,20 +767,29 @@ def _vector_accesses(
 
 
 @dataclasses.dataclass
-class _Passes:
-    """A row's statements as its two passes run them (``_plan``): each pass's
-    statements of a feature and of the row, the values of the first pass
-    that the second reads (of a feature, of the row) and the statements of
-    the row that a later row of the group runs again."""
+class _Sweep:
+    """One pass over a row's features: what runs between two of its sums.
 
-    producer: list[ast.stmt]
-    consumer: list[ast.stmt]
-    invariant_producer: list[ast.stmt]
-    invariant_consumer: list[ast.stmt]
-    stash: set[str]
-    row_stash: set[str]
+    A sum along the row is complete once every feature has contributed, so a
+    statement that reads it runs in a later pass over the features than the
+    one that adds its terms (``_row_sweeps``).  LayerNorm's backward reads
+    its first sum in the terms of its second one, which its store reads:
+    three sweeps."""
+
+    # The statements of a feature, and those of the row, which run once
+    # before the features. A row's own store (a row's sum) is one thread's.
+    features: list[ast.stmt]
+    row: list[ast.stmt]
+    row_stores: list[ast.stmt]
+    # The sums whose terms the sweep adds, complete after it.
+    markers: list[_LaneReduceMarker]
+    # Statements of the row in earlier sweeps, which this one runs again: a
+    # row group runs a sweep for all of its rows before the next sweep.
     replay_row: list[ast.stmt]
-    terminal_product: str | None
+    # The values that a later sweep reads, of a feature and of the row, which
+    # registers hold until then.
+    stash: list[str]
+    row_stash: list[str]
 
 
 @dataclasses.dataclass
@@ -651,26 +797,319 @@ class _Plan:
     layout: ResidentReductionLayout
     lane_name: str
     row_loop: ast.For
+    # The block's own loads, which every row reads.
+    uniform: list[ast.stmt]
     prefix: list[ast.stmt]
     suffix: list[ast.stmt]
     row_setup: list[ast.stmt]
-    producer: list[ast.stmt]
-    consumer: list[ast.stmt]
-    invariant_producer: list[ast.stmt]
-    invariant_consumer: list[ast.stmt]
+    sweeps: list[_Sweep]
     state_names: list[str]
     carry_names: list[str]
-    stash_names: list[str]
-    row_stash_names: list[str]
+    dtypes: Mapping[str, str]
     replay_prefix: list[ast.stmt]
-    markers: list[_LaneReduceMarker]
     vector_accesses: dict[str, _VectorAccess]
     group_rows: int
-    replay_row: list[ast.stmt]
+    # What a pipelined schedule loads ahead of its row: features into shared
+    # memory, and the row's own values into registers (``_RowValues``).
     staged_loads: dict[str, _VectorAccess]
+    row_loads: dict[str, _VectorAccess]
     partial_rows: bool
     pipeline_depth: int
     terminal_product: str | None
+
+    def stashed(self, attribute: str) -> list[str]:
+        """The names of every sweep's ``stash`` or ``row_stash``, sorted."""
+        return sorted(
+            {name for sweep in self.sweeps for name in getattr(sweep, attribute)}
+        )
+
+
+# The registers of an SM's file and the most one thread addresses, and those
+# a thread of a resident row uses beside its features' values (indices,
+# pointers, the row's scalars), as the rendered kernels show them.
+_REGISTER_FILE = 65536
+_THREAD_REGISTERS = 255
+_THREAD_REGISTER_OVERHEAD = 20
+
+
+def fits_thread_registers(values: int, threads: int) -> bool:
+    """Whether one of ``threads`` threads has the registers to hold ``values``
+    values of its features: its share of the SM's register file, at most the
+    255 a thread addresses.  The rest goes to the thread's local memory, and
+    the row's sweeps run several times slower (rms_norm_bwd, 32768 fp32
+    features over 256 threads in coarse tiles of 32 rows: 2267 us against 365
+    us reloading them)."""
+    return values + _THREAD_REGISTER_OVERHEAD <= min(
+        _THREAD_REGISTERS, _REGISTER_FILE // threads
+    )
+
+
+# The dtypes a register fragment holds a feature's value in.
+_FRAGMENT_DTYPES = frozenset({"cutlass.Float32", "cutlass.Float16", "cutlass.BFloat16"})
+
+
+def _row_sweeps(
+    row_body: list[ast.stmt], carries: set[str]
+) -> list[list[ast.stmt]] | None:
+    """The row's statements by the sweep over its features that runs them, in
+    their order: a statement runs in the first sweep in which every value it
+    reads is known, one after the terms of the last sum among them.
+
+    A copy (``old = carry``) runs in the sweep that first reads it: earlier
+    it would hold a register of each feature until then.  ``None`` when a
+    sweep other than the one that updates a carry reads it: a row group runs
+    a sweep for all of its rows before the next one, so another sweep would
+    read the carry of another row.
+    """
+    known: dict[str, int] = {}
+    levels: list[int] = []
+    for statement in row_body:
+        marker = _is_lane_reduce_marker_assign(statement)
+        reads = {marker.input_name} if marker is not None else _reads(statement)
+        level = max((known.get(name, 0) for name in reads), default=0)
+        levels.append(level)
+        if marker is not None:
+            known[marker.result_var] = level + 1
+        elif (name := _assignment(statement)) is not None:
+            known[name] = level
+
+    def readers(name: str, first: int) -> list[int]:
+        return [
+            levels[index]
+            for index, statement in enumerate(row_body[first:], first)
+            if name
+            in (
+                {marker.input_name}
+                if (marker := _is_lane_reduce_marker_assign(statement)) is not None
+                else _reads(statement)
+            )
+        ]
+
+    for index in reversed(range(len(row_body))):
+        statement = row_body[index]
+        name = _assignment(statement)
+        if (
+            isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Name)
+            and name is not None
+            and name not in carries
+            and (used := readers(name, index + 1))
+        ):
+            levels[index] = max(levels[index], min(used))
+    for index, statement in enumerate(row_body):
+        name = _assignment(statement)
+        if (
+            name is not None
+            and name in carries
+            and set(readers(name, 0)) - {levels[index]}
+        ):
+            return None
+    sweeps: list[list[ast.stmt]] = [[] for _ in range(max(levels, default=0) + 1)]
+    for level, statement in zip(levels, row_body, strict=True):
+        sweeps[level].append(statement)
+    return sweeps
+
+
+class _FoldMask(ast.NodeTransformer):
+    """The statements where the names of a mask hold ``value``."""
+
+    def __init__(self, names: set[str], value: bool) -> None:
+        self.names = names
+        self.value = value
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        if node.id in self.names and isinstance(node.ctx, ast.Load):
+            return ast.Constant(value=self.value)
+        return node
+
+    @staticmethod
+    def _literal(node: ast.expr) -> bool | None:
+        value = node.value if isinstance(node, ast.Constant) else None
+        return value if isinstance(value, bool) else None
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.expr:
+        self.generic_visit(node)
+        absorbing = isinstance(node.op, ast.Or)
+        values = [value for value in node.values if self._literal(value) is None]
+        if any(self._literal(value) is absorbing for value in node.values):
+            return ast.Constant(value=absorbing)
+        if not values:
+            return ast.Constant(value=not absorbing)
+        node.values = values
+        return node if len(values) > 1 else values[0]
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.expr:
+        self.generic_visit(node)
+        test = self._literal(node.test)
+        return node if test is None else node.body if test else node.orelse
+
+    def visit_If(self, node: ast.If) -> ast.stmt | list[ast.stmt]:
+        self.generic_visit(node)
+        test = self._literal(node.test)
+        return node if test is None else node.body if test else node.orelse
+
+
+def _whole_vector_lanes(
+    loop: ast.For, layout: ResidentReductionLayout
+) -> tuple[ast.For, ResidentReductionLayout]:
+    """The lane loop with the lanes that hold the row in whole vectors, and
+    none past it.
+
+    The vectors of all threads cover the row in steps of ``threads * width``
+    features, the last step in part when they do not divide it: 3072 features
+    over 256 threads of 8 are one step and the first 128 threads of a second
+    one.  The schedule guards that step (``_feature_loop``).
+
+    A row that no whole lanes of the threads cover comes with masked lanes up
+    to a power of two: 9912 features over 256 threads in 64 lanes under
+    ``mask = column < 9912``.  A lane past the row adds zero to each sum and
+    stores nothing, so the schedule runs none, and the mask holds for the
+    others.  A loop whose masked lanes do more than that keeps them, and
+    ``_plan`` declines it."""
+    lanes = (
+        -(-layout.feature_extent // (layout.threads * layout.vector_width))
+        * layout.vector_width
+    )
+    masks = {
+        name
+        for statement in loop.body
+        if isinstance(statement, ast.Assign)
+        and (name := _assignment(statement)) is not None
+        and ast.unparse(statement.value)
+        == f"{layout.index_name} < {layout.feature_extent}"
+    }
+    exact = layout.threads * layout.lane_extent == layout.feature_extent
+    if exact and lanes == layout.lane_extent or not (exact or masks):
+        return loop, layout
+    outside, inside = (_clone(loop), _clone(loop))
+    for clone, value in ((outside, False), (inside, True)):
+        _FoldMask(masks, value).visit(clone)
+    assert isinstance(outside, ast.For) and isinstance(inside, ast.For)
+    if not exact:
+        statements = [
+            statement
+            for part in outside.body
+            for statement in (part.body if isinstance(part, ast.For) else [part])
+        ]
+        varying = _tainted(statements, {layout.index_name})
+        zeros = {
+            _assignment(statement)
+            for statement in statements
+            if isinstance(statement, ast.Assign)
+            and ast.unparse(statement.value) == "cutlass.Float32(0)"
+        }
+        if any(
+            (marker := _is_lane_reduce_marker_assign(statement)) is not None
+            and marker.input_name not in zeros
+            # A store of the row itself is one thread's (``_plan``).
+            or _single_store(statement) is not None
+            and _reads(statement) & varying
+            for statement in statements
+        ):
+            return loop, layout
+    inside.body = [
+        statement for statement in inside.body if _assignment(statement) not in masks
+    ]
+    inside.iter = ast.parse(f"range({lanes})", mode="eval").body
+    return inside, dataclasses.replace(layout, lane_extent=lanes)
+
+
+def _row_invariant_loads(
+    prefix: list[ast.stmt],
+    row_body: list[ast.stmt],
+    row_name: str,
+    feature_names: set[str],
+) -> tuple[list[ast.stmt], list[ast.stmt], list[ast.stmt]]:
+    """The loads of the row loop whose address does not depend on the row,
+    with what only they feed: those of the block (a scalar), those of a
+    feature (``weight[:]``), and the rest of the row's statements.
+
+    The rows of a block read the same elements, and the loop stores to no
+    tensor that it loads, so one load serves them all.  In the row loop,
+    each row waits for its copy (LayerNorm's backward over 4096 features:
+    200 us with the weight loaded once, 220 us with it loaded per row)."""
+    varying = _tainted(prefix, set(feature_names)) | feature_names
+    row_names = {row_name} | {
+        name for statement in row_body if (name := _assignment(statement)) is not None
+    }
+    uniform: list[ast.stmt] = []
+    features: list[ast.stmt] = []
+    rest: list[ast.stmt] = []
+    hoisted: set[str] = set()
+    for statement in row_body:
+        name = _assignment(statement)
+        reads = _reads(statement)
+        if (
+            name is None
+            or _is_lane_reduce_marker_assign(statement) is not None
+            or not (_memory_load_calls(statement) or reads & hoisted)
+            or reads & (row_names - hoisted)
+        ):
+            rest.append(statement)
+            continue
+        hoisted.add(name)
+        if reads & varying:
+            varying.add(name)
+            features.append(statement)
+        else:
+            uniform.append(statement)
+    return uniform, features, rest
+
+
+def _rows_apart(
+    offset: ast.expr,
+    feature_form: tuple[int, dict[str, int], int] | None,
+    row_name: str,
+    row_count: int,
+    layout: ResidentReductionLayout,
+    context: ResidentPassContext,
+) -> bool:
+    """Whether the rows of a store share no element: a span of features, or
+    one element, at a stride of whole spans."""
+    row_form = _pointer_integer_affine_form(
+        offset, row_name, context.tensor_strides, set(), ""
+    )
+    if feature_form is None or feature_form[0] not in (0, 1) or row_form is None:
+        return False
+    span = layout.feature_extent if feature_form[0] else 1
+    if row_form[0] < span or row_form[0] % span:
+        return False
+    # Offsets are Int32. Distinct rows remain distinct modulo 2**32
+    # only up to the exact period of the row stride.
+    if row_count > (1 << 32) // math.gcd(row_form[0], 1 << 32):
+        return False
+    # Their feature spans stay apart as well when the span divides
+    # 2**32: the wrapped difference of two rows is then a multiple
+    # of it.  A span that is no power of two has no such multiples
+    # (96 features at a stride of 2**32 + 32: rows 0 and 1 share 64
+    # elements), so no difference of two rows may come within a span
+    # of 2**32.
+    return not span & (span - 1) or (row_count - 1) * row_form[0] + span <= 1 << 32
+
+
+def _stores_apart(
+    left: tuple[str, ast.expr | None],
+    right: tuple[str, ast.expr | None],
+    layout: ResidentReductionLayout,
+    context: ResidentPassContext,
+) -> bool:
+    """Whether two stores write no element in common: to tensors proven
+    apart, or, after the row loop, whole spans of features a constant apart
+    in one tensor (``partials[0, tile, :]`` and ``partials[1, tile, :]``)."""
+    if left[0] != right[0]:
+        return frozenset((left[0], right[0])) in context.disjoint_pairs
+    if left[1] is None or right[1] is None:
+        return False
+    forms = [
+        _pointer_integer_affine_form(
+            offset, layout.index_name, context.tensor_strides, set(), ""
+        )
+        for offset in (left[1], right[1])
+    ]
+    if forms[0] is None or forms[1] is None or forms[0][:2] != forms[1][:2]:
+        return False
+    distance = (forms[0][2] - forms[1][2]) % (1 << 32)
+    return layout.feature_extent <= distance <= (1 << 32) - layout.feature_extent
 
 
 def _plan(
@@ -679,6 +1118,8 @@ def _plan(
     context: ResidentPassContext,
     enclosing_definitions: Mapping[str, ast.expr],
     options: ResidentReductionOptions,
+    *,
+    hoist: bool,
 ) -> _Plan | None:
     if (
         not isinstance(loop.target, ast.Name)
@@ -687,13 +1128,23 @@ def _plan(
         # The schedule re-emits the feature lanes ascending, inside the row
         # loop: a reverse scan's descending lane loop would lose its order.
         or _ascending_lane_loop_form(loop) is None
-        or layout.feature_extent != layout.threads * layout.lane_extent
+        or not (
+            0
+            <= layout.threads * layout.lane_extent - layout.feature_extent
+            < layout.threads * layout.vector_width
+        )
         or layout.feature_extent <= 0
         # The row's sum over the CTA combines whole warps, or one
         # power-of-two subgroup of a warp (``_cute_resident_sums``).
-        or not resident_row_layout(layout.threads, layout.feature_extent)
+        or not resident_row_layout(layout.threads, layout.threads * layout.lane_extent)
         # The local tree pairs complete subtrees of each thread's lanes.
-        or (options.local_tree and layout.lane_extent & (layout.lane_extent - 1))
+        or (
+            options.local_tree
+            and (
+                layout.lane_extent & (layout.lane_extent - 1)
+                or layout.feature_extent != layout.threads * layout.lane_extent
+            )
+        )
         or layout.vector_width not in (1, 2, 4, 8)
         or layout.lane_extent % layout.vector_width
         or options.group_rows not in (1, 2, 3, 4)
@@ -733,6 +1184,23 @@ def _plan(
     row_body = row_loop.body
     if not all(_known_region(part) for part in (prefix, row_body, suffix)):
         return None
+    uniform: list[ast.stmt] = []
+    stage_once = (
+        hoist and options.pipelined and layout.block_id in options.stage_once_blocks
+    )
+    held: list[ast.stmt] = []
+    if hoist:
+        uniform, features, row_body = _row_invariant_loads(
+            prefix, row_body, row_name, {lane_name, layout.index_name}
+        )
+        if stage_once or layout.block_id in options.reload_blocks:
+            # The stage holds them (``_VectorAccess.once``), or each row
+            # reads them again rather than hold them in registers.
+            row_body = [
+                statement for statement in row_loop.body if statement not in uniform
+            ]
+        else:
+            prefix, held = [*prefix, *features], features
     if any(_single_store(statement) is not None for statement in prefix):
         return None
     prefix_names = {name for stmt in prefix if (name := _assignment(stmt)) is not None}
@@ -794,10 +1262,6 @@ def _plan(
     ):
         return None
     marker_names = {marker.result_var for marker in markers}
-    dependent = _tainted(row_body, marker_names)
-    # Never reorder an online reduction or a reduction feeding the row carry.
-    if dependent & carries or any(marker.input_name in dependent for marker in markers):
-        return None
     # The rewrite sums a marker's input when the row's other statements have
     # run for the feature, so the name has to hold then what the marker read.
     # A row assigns a name once, and only a carry is read ahead of its
@@ -819,7 +1283,7 @@ def _plan(
     # variable therefore remains Int32 when rematerializing row coordinates.
     types: dict[str, str] = {row_name: "cutlass.Int32"}
     prefix_types: dict[str, str] = {}
-    for statement in [*prefix, *row_body]:
+    for statement in [*uniform, *prefix, *row_body]:
         name = _assignment(statement)
         if name is None:
             continue
@@ -865,21 +1329,19 @@ def _plan(
         for statement in row_setup
     ):
         return None
-    all_statements = [*prefix, *row_body, *suffix]
+    all_statements = [*uniform, *prefix, *row_body, *suffix]
     writes = [
         store
         for statement in all_statements
         if (store := _single_store(statement)) is not None
     ]
-    row_stores = [
-        store
+    row_stores = {
+        id(store)
         for statement in row_body
         if (store := _single_store(statement)) is not None
-    ]
-    if len(row_stores) != 1 or not suffix:
-        return None
+    }
     definitions = _definitions(
-        [*prefix, *row_body, *suffix],
+        all_statements,
         {layout.index_name, row_name, *state, *marker_names},
         enclosing_definitions,
     )
@@ -896,14 +1358,20 @@ def _plan(
         return None
     row_count, exact_row_count = row_domain
     read_roots: set[str] = set()
-    write_roots: list[str] = []
+    # Each store's tensor, and its offset where no other store of the tensor
+    # may share an element with it (``_stores_apart``).
+    write_roots: list[tuple[str, ast.expr | None]] = []
+    owned_stores: set[int] = set()
     for statement in all_statements:
         for load in _memory_load_calls(statement):
             pointer = _plain_scalar_load_pointer(load)
             if pointer is None:
                 return None
-            expanded = _freeze_definition(pointer, definitions)
-            parts = _pointer_parts(expanded) if expanded is not None else None
+            # The offset may hold a loaded index (``table[ids[row], :]``).
+            parts = _pointer_parts(pointer)
+            if parts is None:
+                expanded = _freeze_definition(pointer, definitions)
+                parts = _pointer_parts(expanded) if expanded is not None else None
             if parts is None or parts[0] not in context.tensor_dtypes:
                 return None
             read_roots.add(parts[0])
@@ -918,9 +1386,15 @@ def _plan(
             return None
         if _reads(parts[1]) & (state | marker_names | {lane_name}):
             return None
-        if _reads(parts[1]) - (
+        called = {
+            node.func.id
+            for node in ast.walk(parts[1])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        if not _scalar_pointer_calls_are_known(parts[1]) or _reads(parts[1]) - (
             context.uniform_names
             | set(context.tensor_dtypes)
+            | called
             | {"cutlass", "cute", layout.index_name, row_name}
         ):
             return None
@@ -934,181 +1408,218 @@ def _plan(
         feature_form = _pointer_integer_affine_form(
             parts[1], layout.index_name, context.tensor_strides, set(), ""
         )
-        if feature_form is None or feature_form[0] != 1:
-            return None
-        if store is row_stores[0]:
-            row_form = _pointer_integer_affine_form(
-                parts[1], row_name, context.tensor_strides, set(), ""
-            )
-            if (
-                row_form is None
-                or row_form[0] < layout.feature_extent
-                or row_form[0] % layout.feature_extent
+        if id(store) in row_stores:
+            # A store of the row itself (``total[row] = row_sum``) writes one
+            # element, which one thread stores.
+            if layout.index_name not in _reads(parts[1]):
+                owned_stores.add(id(store))
+            # A later row's store of an element that an earlier row stored
+            # stays: every thread passes the sums' barrier between the two.
+            # A group stores its rows without one, so they have to be apart.
+            if options.group_rows > 1 and not _rows_apart(
+                parts[1], feature_form, row_name, row_count, layout, context
             ):
                 return None
-            # Offsets are Int32. Distinct rows remain distinct modulo 2**32
-            # only up to the exact period of the row stride.
-            period = (1 << 32) // math.gcd(row_form[0], 1 << 32)
-            if row_count > period:
-                return None
-            # Their feature spans stay apart as well when the span divides
-            # 2**32: the wrapped difference of two rows is then a multiple
-            # of it.  A span that is no power of two has no such multiples
-            # (96 features at a stride of 2**32 + 32: rows 0 and 1 share 64
-            # elements), so no difference of two rows may come within a span
-            # of 2**32.
-            if (
-                layout.feature_extent & (layout.feature_extent - 1)
-                and (row_count - 1) * row_form[0] + layout.feature_extent > 1 << 32
-            ):
-                return None
-        elif row_name in _reads(parts[1]):
+            write_roots.append((parts[0], None))
+        elif row_name in _reads(parts[1]) or layout.index_name not in _reads(parts[1]):
             return None
-        write_roots.append(parts[0])
-    if len(write_roots) != len(set(write_roots)) or any(
+        else:
+            write_roots.append((parts[0], parts[1]))
+    if any(
         left == right or frozenset((left, right)) not in context.disjoint_pairs
-        for index, left in enumerate(write_roots)
-        for right in [*read_roots, *write_roots[index + 1 :]]
+        for left, _offset in write_roots
+        for right in read_roots
+    ) or not all(
+        _stores_apart(left, right, layout, context)
+        for left, right in itertools.combinations(write_roots, 2)
     ):
         return None
-    producer: list[ast.stmt] = []
-    consumer: list[ast.stmt] = []
-    taint = set(marker_names)
-    for statement in row_body:
-        name = _assignment(statement)
-        if name in marker_names:
-            continue
-        if _single_store(statement) is not None or _reads(statement) & taint:
-            consumer.append(statement)
-            if name is not None:
-                taint.add(name)
-        else:
-            producer.append(statement)
-    # An epilogue reading a carry directly could observe its old or updated
-    # value depending on the source position. SSA aliases retain that version
-    # explicitly; direct ambiguous carrier reads use the existing lowering.
-    if _live_in(consumer) & carries:
+    statements = _row_sweeps(row_body, carries)
+    if statements is None:
         return None
-    varying = _tainted(
-        [*replay, *producer, *consumer], {lane_name, layout.index_name, *state}
-    )
+    varying = _tainted([*replay, *row_body], {lane_name, layout.index_name, *state})
     # Each feature keeps its own carry, which the feature loop loads and
     # stores around the row's statements.  An update that reads nothing of
     # its feature (``carry = cutlass.Float32(row)``) would run once for the
     # row, ahead of that loop, which then stores the carry's old value back.
     if not carries <= varying:
         return None
-    producer_names = {
-        name for stmt in producer if (name := _assignment(stmt)) is not None
-    }
-    first_pass = producer
-
-    def passes(second_pass: list[ast.stmt]) -> _Passes | None:
-        """The row's two passes when the second runs ``second_pass``, or
-        ``None`` when a proof of the values it reads fails."""
-        live = _live_in(second_pass) & producer_names
-        stash = live & varying
-        row_stash = {
-            name for name in live - varying if types.get(name) == "cutlass.Float32"
-        }
-        if any(types.get(name) != "cutlass.Float32" for name in stash):
+    for statement in row_body:
+        store = _single_store(statement)
+        # The one thread that stores a row's own element has to have its
+        # value: a value of the thread's features is not the other threads'.
+        if (
+            store is not None
+            and id(store) in owned_stores
+            and _reads(statement) & varying
+        ):
             return None
-        invariant_producer = [
-            statement
-            for statement in first_pass
-            if _assignment(statement) not in varying
-        ]
-        invariant_consumer = [
-            statement
-            for statement in second_pass
-            if _assignment(statement) is not None
-            and _assignment(statement) not in varying
-        ]
-        producer = [
-            statement for statement in first_pass if statement not in invariant_producer
-        ]
-        consumer = [
-            statement
-            for statement in second_pass
-            if statement not in invariant_consumer
-        ]
-        replay_row = _slice(
-            [stmt for stmt in invariant_producer if _assignment(stmt) not in row_stash],
-            _live_in([*invariant_consumer, *consumer]),
-        )
-        if options.group_rows > 1 and any(
-            _memory_load_calls(stmt)
-            or (
-                types.get(_assignment(stmt) or "")
-                not in {
-                    "int",
-                    "bool",
-                    "cutlass.Int32",
-                    "cutlass.Int64",
-                    "cutlass.Boolean",
-                }
-                # CUDA decomposition can replace division by a constant with a
-                # reciprocal literal. Re-emitting that same literal is exact and
-                # preserves the original consumer arithmetic, including its type.
-                and not (isinstance(stmt, ast.Assign) and _floating_literal(stmt.value))
+
+    def is_feature(statement: ast.stmt) -> bool:
+        store = _single_store(statement)
+        if store is not None:
+            return id(store) not in owned_stores
+        return _assignment(statement) in varying
+
+    def sweeps(reload: bool) -> list[_Sweep] | None:
+        """The row's sweeps, a value that a later one reads held in registers
+        or, with ``reload``, computed again by each sweep that reads it.
+        ``None`` when a proof of the values they read fails."""
+        bodies: list[list[ast.stmt]] = []
+        for index, own in enumerate(statements):
+            earlier = [
+                statement
+                for part in statements[:index]
+                for statement in part
+                if _assignment(statement) in varying
+            ]
+            held = _live_in(own) & {_assignment(statement) for statement in earlier}
+            if not reload:
+                # No register fragment holds a value of another dtype (a
+                # mask, an index): its sweep computes it again from the
+                # values that one does.
+                earlier = [
+                    statement
+                    for statement in earlier
+                    if types.get(_assignment(statement) or "") not in _FRAGMENT_DTYPES
+                ]
+                held &= {_assignment(statement) for statement in earlier}
+            again = _slice(earlier, cast("set[str]", held))
+            # A carry holds the next row's value by then, and a load of the
+            # row runs again only where the config asks for it.
+            if _live_in(again) & carries or (
+                not reload and any(_memory_load_calls(statement) for statement in again)
+            ):
+                return None
+            bodies.append([*again, *own])
+        result: list[_Sweep] = []
+        for index, body in enumerate(bodies):
+            features = [
+                statement
+                for statement in body
+                if _is_lane_reduce_marker_assign(statement) is None
+                and is_feature(statement)
+            ]
+            own_row = [
+                statement
+                for statement in body
+                if _assignment(statement) is not None
+                and _assignment(statement) not in varying
+                and _is_lane_reduce_marker_assign(statement) is None
+            ]
+            defined = {_assignment(statement) for statement in statements[index]}
+            live = {
+                name
+                for later in bodies[index + 1 :]
+                for name in _live_in(later) & defined - marker_names
+            }
+            stash = live & varying - carries
+            if any(types.get(name) not in _FRAGMENT_DTYPES for name in stash):
+                return None
+            result.append(
+                _Sweep(
+                    features=features,
+                    row=own_row,
+                    row_stores=[
+                        statement
+                        for statement in body
+                        if _single_store(statement) is not None
+                        and not is_feature(statement)
+                    ],
+                    markers=[
+                        marker
+                        for statement in body
+                        if (marker := _is_lane_reduce_marker_assign(statement))
+                        is not None
+                    ],
+                    replay_row=[],
+                    stash=sorted(stash),
+                    row_stash=sorted(
+                        name
+                        for name in live - varying
+                        if types.get(name) == "cutlass.Float32"
+                    ),
+                )
             )
-            for stmt in replay_row
-        ):
-            return None
-        terminal_product = (
-            _terminal_output_product(consumer, types, context.tensor_dtypes)
-            if options.pack_output
-            else None
-        )
-        if options.pack_output and (
-            layout.vector_width not in (2, 4, 8) or terminal_product is None
-        ):
-            return None
-        return _Passes(
-            producer,
-            consumer,
-            invariant_producer,
-            invariant_consumer,
-            stash,
-            row_stash,
-            replay_row,
-            terminal_product,
-        )
+        for index, sweep in enumerate(result):
+            before = [
+                statement
+                for earlier_sweep in result[:index]
+                for statement in earlier_sweep.row
+                if _assignment(statement) not in earlier_sweep.row_stash
+            ]
+            sweep.replay_row = _slice(
+                before, _live_in([*sweep.row, *sweep.features, *sweep.row_stores])
+            )
+            if options.group_rows > 1 and any(
+                _memory_load_calls(statement)
+                or (
+                    types.get(_assignment(statement) or "")
+                    not in {
+                        "int",
+                        "bool",
+                        "cutlass.Int32",
+                        "cutlass.Int64",
+                        "cutlass.Boolean",
+                    }
+                    # CUDA decomposition can replace division by a constant with a
+                    # reciprocal literal. Re-emitting that same literal is exact and
+                    # preserves the original consumer arithmetic, including its type.
+                    and not (
+                        isinstance(statement, ast.Assign)
+                        and _floating_literal(statement.value)
+                    )
+                )
+                for statement in sweep.replay_row
+            ):
+                return None
+        return result
 
-    # The second pass as the loop has it: it holds the values it reads of
-    # the first pass in registers.
-    split = passes(consumer)
-    # ``cute_reduction_reloads`` "gmem": the second pass holds none of the
-    # first pass's values in registers.  It runs the statements that computed
+    # The later sweeps as the loop has them: they hold the values they read
+    # of the earlier ones in registers.
+    row_sweeps = sweeps(False)
+    # ``cute_reduction_reloads`` "gmem": a later sweep holds none of the
+    # earlier ones' values in registers.  It runs the statements that computed
     # them again, on the row's loads: from the stage under a pipelined
     # schedule, from global memory (the row is still in L2) otherwise.  Three
     # rows keep their registers.  Deferred retirement has no barrier after
-    # the second pass: the next group's copies would land in the slot it
+    # the last sweep: the next group's copies would land in the slot it
     # still reads.  A value computed from a carry cannot be computed again,
     # because the carry holds the next row's value by then.  And the
-    # statements that run again bring what they read into the second pass:
-    # where that fails a proof the holding pass passes (a row group replays
-    # a value of the row that is no integer), the holding pass stays, so
+    # statements that run again bring what they read into the later sweep:
+    # where that fails a proof the holding sweeps pass (a row group replays
+    # a value of the row that is no integer), the holding sweeps stay, so
     # every config that compiled before compiles now.
-    held = _live_in(consumer) & producer_names & varying
     if (
         layout.block_id in options.reload_blocks
-        and held
         and options.row_schedule != "serial_deferred"
     ):
-        recompute = _slice(
-            [stmt for stmt in first_pass if _assignment(stmt) in varying], held
-        )
-        if not _live_in(recompute) & carries:
-            split = passes([*recompute, *consumer]) or split
-    if split is None:
+        row_sweeps = sweeps(True) or row_sweeps
+    if row_sweeps is None:
         return None
-    producer, consumer = split.producer, split.consumer
-    invariant_producer = split.invariant_producer
-    invariant_consumer = split.invariant_consumer
-    stash, row_stash = split.stash, split.row_stash
-    replay_row, terminal_product = split.replay_row, split.terminal_product
+    if held and not fits_thread_registers(
+        layout.lane_extent
+        * (
+            len(state)
+            + (options.group_rows if options.row_schedule == "batched" else 1)
+            * len({name for sweep in row_sweeps for name in sweep.stash})
+        ),
+        layout.threads,
+    ):
+        # Registers hold no row's feature loads beside the rest: each row
+        # loads them again.
+        return None
+    terminal_product = (
+        _terminal_output_product(row_sweeps[-1].features, types, context.tensor_dtypes)
+        if options.pack_output
+        else None
+    )
+    if options.pack_output and (
+        layout.vector_width not in (2, 4, 8) or terminal_product is None
+    ):
+        return None
     staged_loads = {}
+    row_loads = {}
     if options.pipelined:
         candidates = _vector_accesses(
             row_body,
@@ -1128,27 +1639,27 @@ def _plan(
             if (
                 not access.write
                 and row_form is not None
-                and row_form[0] != 0
-                and context.tensor_alignments.get(access.tensor, 1)
-                >= (16 if access.feature_stride else 4)
+                and (row_form[0] != 0 or (stage_once and access.feature_stride))
+                and (
+                    not access.feature_stride
+                    or context.tensor_alignments.get(access.tensor, 1) >= 16
+                )
             ):
-                staged_loads[key] = access
-        if not any(access.feature_stride for access in staged_loads.values()):
-            return None
-        # A row is staged in copies of one width (``_stage_width``): a row
-        # that is no whole number of them would copy past its end, into the
-        # next row's slot.
-        if any(
-            access.feature_stride
-            and layout.feature_extent
-            % _stage_width(layout.feature_extent, access.dtype)
-            for access in staged_loads.values()
-        ):
+                access.once = row_form[0] == 0
+                (staged_loads if access.feature_stride else row_loads)[key] = access
+        for statement in row_body:
+            for load in _memory_load_calls(statement):
+                key = ast.dump(load)
+                if key in staged_loads or key in row_loads:
+                    continue
+                access = _window_access(load, definitions, layout, row_name, context)
+                if access is not None and (stage_once or not access.once):
+                    staged_loads[key] = access
+        if all(access.once for access in staged_loads.values()):
             return None
         shared_bytes = sum(
-            options.pipeline_depth
-            * options.group_rows
-            * (layout.feature_extent if access.feature_stride else 1)
+            (1 if access.once else options.pipeline_depth * options.group_rows)
+            * _stage_pitch(access.staged_elements(layout.feature_extent))
             * (4 if access.dtype == "cutlass.Float32" else 2)
             for access in staged_loads.values()
         )
@@ -1163,19 +1674,15 @@ def _plan(
         layout,
         lane_name,
         row_loop,
+        uniform,
         prefix,
         suffix,
         row_setup,
-        producer,
-        consumer,
-        invariant_producer,
-        invariant_consumer,
+        row_sweeps,
         sorted(state),
         sorted(carries),
-        sorted(stash),
-        sorted(row_stash),
+        types,
         replay,
-        markers,
         _vector_accesses(
             all_statements,
             definitions,
@@ -1187,17 +1694,18 @@ def _plan(
             context.uniform_names,
         ),
         options.group_rows,
-        replay_row,
         staged_loads,
+        row_loads,
         not exact_row_count or row_count % options.group_rows != 0,
         options.pipeline_depth,
         terminal_product,
     )
 
 
-def _loop(lane: str, extent: int, body: list[ast.stmt]) -> ast.For:
+def _loop(lane: str, extent: int, body: list[ast.stmt], *, first: int = 0) -> ast.For:
+    bounds = f"{first}, {first + extent}" if first else f"{extent}"
     statement = statement_from_string(
-        f"for {lane} in cutlass.range_constexpr({extent}):\n    pass"
+        f"for {lane} in cutlass.range_constexpr({bounds}):\n    pass"
     )
     assert isinstance(statement, ast.For)
     statement.body = body
@@ -1334,16 +1842,72 @@ def _feature_loop(
     new_var: Callable[[str], str],
     *,
     pack_output: bool = False,
+) -> list[ast.stmt]:
+    """Run ``body`` for the features of a thread, the vectors that every
+    thread has, and then the last one, which the first threads have."""
+    layout = plan.layout
+    chunks = layout.lane_extent // layout.vector_width
+    whole = layout.feature_extent // (layout.threads * layout.vector_width)
+    return [
+        _feature_chunks(
+            plan,
+            [*map(_clone, body)] if first else body,
+            new_var,
+            first,
+            count,
+            pack_output=pack_output,
+        )
+        for first, count in ((0, whole), (whole, chunks - whole))
+        if count
+    ]
+
+
+def _feature_chunks(
+    plan: _Plan,
+    body: list[ast.stmt],
+    new_var: Callable[[str], str],
+    first: int,
+    count: int,
+    *,
+    pack_output: bool,
 ) -> ast.For:
-    width = plan.layout.vector_width
+    layout = plan.layout
+    width = layout.vector_width
+    partial = (first + count) * layout.threads * width > layout.feature_extent
+
+    def guarded(index: str, statements: list[ast.stmt]) -> list[ast.stmt]:
+        if not partial:
+            return statements
+        guard = statement_from_string(
+            f"if {index} < {layout.feature_extent}:\n    pass"
+        )
+        assert isinstance(guard, ast.If)
+        guard.body = statements
+        return [guard]
+
     if width == 1:
-        return _loop(plan.lane_name, plan.layout.lane_extent, body)
+        return _loop(
+            plan.lane_name,
+            count,
+            guarded(feature_index_expression(layout, plan.lane_name), body),
+            first=first,
+        )
     chunk, component, base = (
         new_var(name) for name in ("resident_chunk", "resident_lane", "resident_base")
     )
+    lane = statement_from_string(f"{plan.lane_name} = {chunk} * {width} + {component}")
+    start = statement_from_string(
+        f"{base} = {feature_index_expression(layout, f'({chunk} * {width})')}"
+    )
+    if partial and layout.feature_extent % width:
+        # The row ends inside a vector.
+        body = guarded(f"{base} + {component}", body)
+        return _loop(
+            chunk, count, [start, _loop(component, width, [lane, *body])], first=first
+        )
     before: list[ast.stmt] = []
     after: list[ast.stmt] = []
-    rewritten: list[ast.stmt] = []
+    rewritten: list[ast.stmt] = [lane]
     for statement in body:
         call = (
             statement.value
@@ -1358,7 +1922,7 @@ def _feature_loop(
         fragment = new_var("resident_copy")
         expression = _freeze_definition(
             access.offset,
-            {plan.layout.index_name: ast.Name(id=base, ctx=ast.Load())},
+            {layout.index_name: ast.Name(id=base, ctx=ast.Load())},
         )
         assert expression is not None
         offset = ast.unparse(expression)
@@ -1390,37 +1954,39 @@ def _feature_loop(
             assert isinstance(assignment, ast.Assign)
             assignment.value = ast.parse(f"{fragment}[{component}]", mode="eval").body
             rewritten.append(assignment)
-    rewritten.insert(
-        0, statement_from_string(f"{plan.lane_name} = {chunk} * {width} + {component}")
-    )
-    base_expression = feature_index_expression(plan.layout, f"({chunk} * {width})")
-    return _loop(
-        chunk,
-        plan.layout.lane_extent // width,
-        [
-            statement_from_string(f"{base} = {base_expression}"),
-            *before,
-            *(
-                _packed_terminal_body(
-                    rewritten,
-                    component,
-                    width,
-                    plan.terminal_product,
-                    new_var,
-                    plan.layout.index_name,
-                )
-                if pack_output
-                else [_loop(component, width, rewritten)]
-            ),
-            *after,
-        ],
-    )
+    vectors = [
+        *before,
+        *(
+            _packed_terminal_body(
+                rewritten,
+                component,
+                width,
+                plan.terminal_product,
+                new_var,
+                layout.index_name,
+            )
+            if pack_output
+            else [_loop(component, width, rewritten)]
+        ),
+        *after,
+    ]
+    return _loop(chunk, count, [start, *guarded(base, vectors)], first=first)
 
 
 def _stage_width(span: int, dtype: str) -> int:
-    """The elements one staged copy moves: 16 bytes of them, or the whole of
-    a shorter row."""
-    return min(span, 4 if dtype == "cutlass.Float32" else 8)
+    """The elements one staged copy moves: 16 bytes of them, the whole of a
+    shorter row, or fewer when no whole number of those fills the row (74
+    FP32 features in copies of 8 bytes)."""
+    width = min(span, 4 if dtype == "cutlass.Float32" else 8)
+    while span % width:
+        width //= 2
+    return width
+
+
+def _stage_pitch(span: int) -> int:
+    """The elements between two rows of the stage: each starts on the 16
+    bytes of its widest copies and vector loads."""
+    return -(-span // 8) * 8 if span > 8 else span
 
 
 def _stage_group(
@@ -1430,102 +1996,217 @@ def _stage_group(
     slot: str,
     end: str,
     new_var: Callable[[str], str],
+    *,
+    once: bool = False,
 ) -> list[ast.stmt]:
-    assert isinstance(plan.row_loop.target, ast.Name)
-    row_name = plan.row_loop.target.id
+    """Copy a row group into its slot; with ``once``, the features that every
+    row reads into theirs."""
     tid = "cutlass.Int32(cute.arch.thread_idx()[0])"
     result: list[ast.stmt] = []
     for key, access in plan.staged_loads.items():
+        if access.once != once:
+            continue
         relative = new_var("resident_stage_row")
-        span = plan.layout.feature_extent if access.feature_stride else 1
+        span = access.staged_elements(plan.layout.feature_extent)
         width = _stage_width(span, access.dtype)
-        column = new_var("resident_stage_column") if access.feature_stride else "0"
-        offset = _freeze_definition(
-            access.offset,
-            {
-                row_name: ast.parse(
-                    f"cutlass.Int32(({first_row}) + cutlass.Int64({relative}))",
-                    mode="eval",
-                ).body,
-                plan.layout.index_name: ast.parse(column, mode="eval").body,
-            },
+        column = new_var("resident_stage_column")
+        offset = _row_offset(
+            plan, access, f"({first_row}) + cutlass.Int64({relative})", column
         )
-        assert offset is not None
+        # A window's last copy may reach past the last element of the tensor.
+        helper, bound = (
+            ("_cute_resident_copy_async", "")
+            if access.window is None
+            else ("_cute_resident_copy_within", f", {access.extent}")
+        )
         copy = statement_from_string(
-            f"_cute_resident_copy_async({access.tensor}, {shared[key]}, "
-            f"{ast.unparse(offset)}, cutlass.Int32((({slot}) * {plan.group_rows} + "
-            f"{relative}) * {span}) + {column}, {width})"
+            f"{helper}({access.tensor}, {shared[key]}, "
+            f"{offset}, cutlass.Int32((({slot}) * {plan.group_rows} + "
+            f"{relative}) * {_stage_pitch(span)}) + {column}, {width}{bound})"
         )
-        if access.feature_stride:
-            chunk = new_var("resident_stage_chunk")
-            conditional = statement_from_string(f"if {column} < {span}:\n    pass")
-            assert isinstance(conditional, ast.If)
-            conditional.body = [copy]
-            row_body: list[ast.stmt] = [
-                _loop(
-                    chunk,
-                    (span + plan.layout.threads * width - 1)
-                    // (plan.layout.threads * width),
-                    [
-                        statement_from_string(
-                            f"{column} = ({tid} + cutlass.Int32({chunk}) * "
-                            f"{plan.layout.threads}) * {width}"
-                        ),
-                        conditional,
-                    ],
-                )
-            ]
-        else:
-            conditional = statement_from_string(f"if {tid} == 0:\n    pass")
-            assert isinstance(conditional, ast.If)
-            conditional.body = [copy]
-            row_body = [conditional]
-        if plan.partial_rows:
+        chunk = new_var("resident_stage_chunk")
+        conditional = statement_from_string(f"if {column} < {span}:\n    pass")
+        assert isinstance(conditional, ast.If)
+        conditional.body = [copy]
+        row_body: list[ast.stmt] = [
+            _loop(
+                chunk,
+                (span + plan.layout.threads * width - 1)
+                // (plan.layout.threads * width),
+                [
+                    statement_from_string(
+                        f"{column} = ({tid} + cutlass.Int32({chunk}) * "
+                        f"{plan.layout.threads}) * {width}"
+                    ),
+                    conditional,
+                ],
+            )
+        ]
+        if plan.partial_rows and not once:
             active = statement_from_string(
                 f"if ({first_row}) + cutlass.Int64({relative}) < ({end}):\n    pass"
             )
             assert isinstance(active, ast.If)
             active.body = row_body
             row_body = [active]
-        result.append(_loop(relative, plan.group_rows, row_body))
+        result.append(_loop(relative, 1 if once else plan.group_rows, row_body))
     return result
+
+
+def _row_offset(plan: _Plan, access: _VectorAccess, row: str, column: str) -> str:
+    """The offset of ``access`` at an Int64 ``row`` and a feature, or an
+    element of its window."""
+    assert isinstance(plan.row_loop.target, ast.Name)
+    window = access.window
+    offset = _freeze_definition(
+        access.offset
+        if window is None
+        else ast.parse(
+            f"cutlass.Int32({window.base}) + {window.first} + {plan.layout.index_name}",
+            mode="eval",
+        ).body,
+        {
+            plan.row_loop.target.id: ast.parse(
+                f"cutlass.Int32({row})", mode="eval"
+            ).body,
+            plan.layout.index_name: ast.parse(column, mode="eval").body,
+        },
+    )
+    assert offset is not None
+    return ast.unparse(offset)
+
+
+class _RowValues:
+    """The rows' own values of a pipelined schedule (a row's scale), loaded
+    into registers while the rows before theirs run, as the stage's copies
+    are.
+
+    An async copy to shared memory by one thread took longer than the row
+    itself does (LayerNorm's backward, 16384 rows of 4096 features on a
+    B200: 210 us against 174 us from registers), and a load in the row makes
+    every thread wait for it there (178 us)."""
+
+    def __init__(self, plan: _Plan, new_var: Callable[[str], str]) -> None:
+        self.plan = plan
+        self.rows = plan.group_rows
+        self.ahead = (plan.pipeline_depth - 1) * plan.group_rows
+        self.held = {key: new_var("resident_row_ahead") for key in plan.row_loads}
+        self.incoming = {key: new_var("resident_row_next") for key in plan.row_loads}
+        self.index = new_var("resident_row_slot") if plan.row_loads else ""
+
+    def declarations(self) -> list[ast.stmt]:
+        return [
+            statement_from_string(
+                f"{fragment} = cute.make_rmem_tensor({size}, {self.plan.row_loads[key].dtype})"
+            )
+            for fragments, size in ((self.held, self.ahead), (self.incoming, self.rows))
+            for key, fragment in fragments.items()
+        ]
+
+    def load(
+        self, fragments: Mapping[str, str], count: int, first_row: str, end: str
+    ) -> list[ast.stmt]:
+        """Load the values of ``count`` rows from ``first_row``, of those
+        that the loop has."""
+        if not fragments:
+            return []
+        row = f"({first_row}) + cutlass.Int64({self.index})"
+        guard = statement_from_string(f"if {row} < ({end}):\n    pass")
+        assert isinstance(guard, ast.If)
+        guard.body = [
+            statement_from_string(
+                f"{fragment}[{self.index}] = ({access.tensor}.iterator + "
+                f"{_row_offset(self.plan, access, row, '0')}).load()"
+            )
+            for key, fragment in fragments.items()
+            for access in [self.plan.row_loads[key]]
+        ]
+        return [_loop(self.index, count, [guard])]
+
+    def advance(self) -> list[ast.stmt]:
+        """The next row group's values take the place of this one's."""
+        return [
+            _loop(self.index, count, body)
+            for count, body in (
+                (
+                    self.ahead - self.rows,
+                    [
+                        statement_from_string(
+                            f"{held}[{self.index}] = {held}[{self.index} + {self.rows}]"
+                        )
+                        for held in self.held.values()
+                    ],
+                ),
+                (
+                    self.rows,
+                    [
+                        statement_from_string(
+                            f"{held}[{self.ahead - self.rows} + {self.index}] = "
+                            f"{self.incoming[key]}[{self.index}]"
+                        )
+                        for key, held in self.held.items()
+                    ],
+                ),
+            )
+            if count and body
+        ]
 
 
 def _shared_loads(
     plan: _Plan,
     statements: list[ast.stmt],
     shared: Mapping[str, str],
+    held: Mapping[str, str],
     slot: str,
     relative: str,
 ) -> list[ast.stmt]:
+    """``statements`` with the loads that the schedule ran ahead of the row
+    read from where it left them (``_stage_group``, ``_RowValues``)."""
     result = []
     for statement in statements:
         statement = _clone(statement)
-        key = (
-            ast.dump(statement.value)
-            if isinstance(statement, ast.Assign)
-            and isinstance(statement.value, ast.Call)
-            else ""
-        )
-        access = plan.staged_loads.get(key)
-        if access is not None:
-            assert isinstance(statement, ast.Assign)
-            span = plan.layout.feature_extent if access.feature_stride else 1
-            column = plan.layout.index_name if access.feature_stride else "0"
-            offset = ast.parse(
-                f"cutlass.Int32(({slot} * {plan.group_rows} + {relative}) * {span})"
-                f" + cutlass.Int32({column})",
-                mode="eval",
-            ).body
-            statement.value = ast.parse(
-                f"({shared[key]}.iterator + {ast.unparse(offset)}).load()", mode="eval"
-            ).body
-            if access.feature_stride:
-                plan.vector_accesses[ast.dump(statement.value)] = _VectorAccess(
-                    shared[key], offset, access.dtype, False, 1
+        for load in _memory_load_calls(statement):
+            key = ast.dump(load)
+            access = plan.staged_loads.get(key)
+            if key in held:
+                _replace(statement, load, f"{held[key]}[{relative}]")
+            elif access is not None:
+                pitch = _stage_pitch(access.staged_elements(plan.layout.feature_extent))
+                column = (
+                    plan.layout.index_name
+                    if access.window is None
+                    else access.window.position
                 )
+                offset = ast.parse(
+                    f"cutlass.Int32({column})"
+                    if access.once
+                    else f"cutlass.Int32(({slot} * {plan.group_rows} + {relative}) * {pitch})"
+                    f" + cutlass.Int32({column})",
+                    mode="eval",
+                ).body
+                staged = _replace(
+                    statement,
+                    load,
+                    f"({shared[key]}.iterator + {ast.unparse(offset)}).load()",
+                )
+                if access.window is None:
+                    plan.vector_accesses[ast.dump(staged)] = _VectorAccess(
+                        shared[key], offset, access.dtype, False, 1
+                    )
         result.append(statement)
     return result
+
+
+def _replace(statement: ast.stmt, call: ast.Call, expression: str) -> ast.expr:
+    """Put ``expression`` in the place of ``call`` in ``statement``."""
+    value = ast.parse(expression, mode="eval").body
+
+    class Replacement(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            return value if node is call else self.generic_visit(node)
+
+    Replacement().visit(statement)
+    return value
 
 
 def _local_tree_update(
@@ -1571,7 +2252,6 @@ def _emit(
     deferred = options.row_schedule == "serial_deferred"
     stored_rows = 1 if serial else rows
     depth = plan.pipeline_depth
-    marker_count = len(plan.markers)
     group, relative = new_var("resident_row_group"), new_var("resident_row")
     assert isinstance(plan.row_loop.target, ast.Name)
     row_name = plan.row_loop.target.id
@@ -1580,36 +2260,63 @@ def _emit(
     shared = {key: new_var("resident_shared") for key in plan.staged_loads}
     slot = new_var("resident_slot")
     state = {name: new_var("resident_state") for name in plan.state_names}
-    stash = {name: new_var("resident_value") for name in plan.stash_names}
-    row_stash = {name: new_var("resident_row_value") for name in plan.row_stash_names}
-    partials, sums = new_var("resident_partials"), new_var("resident_sums")
+    stash = {name: new_var("resident_value") for name in plan.stashed("stash")}
+    row_stash = {
+        name: new_var("resident_row_value") for name in plan.stashed("row_stash")
+    }
+    # The per-thread folds and the CTA's sums of each sweep that adds terms.
+    folds = {
+        index: (new_var("resident_partials"), new_var("resident_sums"))
+        for index, sweep in enumerate(plan.sweeps)
+        if sweep.markers
+    }
     declarations = [
-        statement_from_string(
-            f"{fragment} = cute.make_rmem_tensor({size}, cutlass.Float32)"
-        )
-        for fragment, size in [
-            *((name, extent) for name in state.values()),
-            *((name, stored_rows * extent) for name in stash.values()),
-            *((name, stored_rows) for name in row_stash.values()),
-            (partials, stored_rows * marker_count),
+        statement_from_string(f"{fragment} = cute.make_rmem_tensor({size}, {dtype})")
+        for fragment, size, dtype in [
+            *((name, extent, "cutlass.Float32") for name in state.values()),
+            *(
+                (fragment, stored_rows * extent, plan.dtypes[name])
+                for name, fragment in stash.items()
+            ),
+            *((name, stored_rows, "cutlass.Float32") for name in row_stash.values()),
+            *(
+                (
+                    partials,
+                    stored_rows * len(plan.sweeps[index].markers),
+                    "cutlass.Float32",
+                )
+                for index, (partials, _sums) in folds.items()
+            ),
         ]
     ]
-    scratch = new_var("resident_reduce_shared") if serial else None
-    if scratch is not None:
-        declarations.append(
-            statement_from_string(
-                f"{scratch} = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout({rows * marker_count * max(1, plan.layout.threads // 32)}))"
-            )
+    # Two sums that depend on each other retire each other's scratch: the
+    # threads that publish the terms of one have read the other.  A single
+    # sum's readers need a barrier of their own before the next group
+    # publishes into it (``_cute_resident_sums``).
+    chained = not serial and len(folds) > 1
+    scratch = (
+        {index: new_var("resident_reduce_shared") for index in folds}
+        if serial or chained
+        else {}
+    )
+    declarations.extend(
+        statement_from_string(
+            f"{name} = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_layout({rows * len(plan.sweeps[index].markers) * max(1, plan.layout.threads // 32)}))"
         )
+        for index, name in scratch.items()
+    )
     for key, access in plan.staged_loads.items():
-        span = plan.layout.feature_extent if access.feature_stride else 1
-        size = depth * rows * span
+        size = _stage_pitch(access.staged_elements(plan.layout.feature_extent)) * (
+            1 if access.once else depth * rows
+        )
         declarations.append(
             statement_from_string(
                 f"{shared[key]} = cute.make_tensor(cute.arch.alloc_smem("
                 f"{access.dtype}, {size}, alignment=16), cute.make_layout({size}))"
             )
         )
+    row_values = _RowValues(plan, new_var)
+    declarations.extend(row_values.declarations())
     init = [*map(_clone, plan.prefix)]
     init.extend(
         statement_from_string(f"{fragment}[{lane}] = {name}")
@@ -1618,101 +2325,129 @@ def _emit(
     row_assignment = statement_from_string(
         f"{row_name} = cutlass.Int32({group} + cutlass.Int64({relative}))"
     )
-    producer_row: list[ast.stmt] = [
-        _clone(row_assignment),
-        *_shared_loads(plan, plan.invariant_producer, shared, slot, relative),
-    ]
-    producer_row.extend(
-        statement_from_string(f"{fragment}[{row_storage_index}] = {name}")
-        for name, fragment in row_stash.items()
-    )
-    accumulators = {
-        marker.result_var: new_var("resident_sum") for marker in plan.markers
-    }
-    tree_fragments = (
-        {marker.result_var: new_var("resident_tree") for marker in plan.markers}
-        if options.local_tree and extent > 1
-        else {}
-    )
-    declarations.extend(
-        statement_from_string(
-            f"{fragment} = cute.make_rmem_tensor({extent.bit_length() - 1}, cutlass.Float32)"
+    row_sweeps: list[list[ast.stmt]] = []
+    for position, sweep in enumerate(plan.sweeps):
+        # Between the sweeps of a group, registers hold what the later ones
+        # read: the values of a feature, those of the row, and the sums.
+        row: list[ast.stmt] = [_clone(row_assignment)]
+        row_live = _live_in(
+            [*sweep.replay_row, *sweep.row, *sweep.features, *sweep.row_stores]
         )
-        for fragment in tree_fragments.values()
-    )
-    producer_row.extend(
-        statement_from_string(f"{name} = cutlass.Float32(0)")
-        for name in accumulators.values()
-    )
-    producer = [
-        statement_from_string(f"{name} = {fragment}[{lane}]")
-        for name, fragment in state.items()
-    ]
-    producer.extend(map(_clone, plan.replay_prefix))
-    producer.extend(_shared_loads(plan, plan.producer, shared, slot, relative))
-    producer.extend(
-        statement_from_string(f"{state[name]}[{lane}] = {name}")
-        for name in plan.carry_names
-    )
-    producer.extend(
-        statement_from_string(f"{fragment}[{row_index}] = {name}")
-        for name, fragment in stash.items()
-    )
-    for marker in plan.markers:
-        accumulator = accumulators[marker.result_var]
-        if options.local_tree:
-            value = new_var("resident_tree_value")
-            producer.append(statement_from_string(f"{value} = {marker.input_name}"))
-            producer.extend(
-                _local_tree_update(
-                    lane,
-                    extent,
-                    value,
-                    tree_fragments.get(marker.result_var, ""),
-                    accumulator,
-                )
-            )
-        else:
-            producer.append(
+        row.extend(
+            statement_from_string(f"{name} = {fragment}[{row_storage_index}]")
+            for name, fragment in row_stash.items()
+            if name in row_live
+        )
+        row.extend(map(_clone, sweep.replay_row))
+        for index, (_partials, sums) in folds.items():
+            if index >= position:
+                continue
+            markers = plan.sweeps[index].markers
+            row.extend(
                 statement_from_string(
-                    f"{accumulator} = {accumulator} + {marker.input_name}"
+                    f"{marker.result_var} = cutlass.Float32({sums}[{offset if serial else f'{relative} * {len(markers)} + {offset}'}])"
+                )
+                for offset, marker in enumerate(markers)
+                if marker.result_var in row_live
+            )
+        row.extend(
+            _shared_loads(plan, sweep.row, shared, row_values.held, slot, relative)
+        )
+        row.extend(
+            statement_from_string(f"{row_stash[name]}[{row_storage_index}] = {name}")
+            for name in sweep.row_stash
+        )
+        if sweep.row_stores:
+            owner = statement_from_string(
+                "if cutlass.Int32(cute.arch.thread_idx()[0]) == 0:\n    pass"
+            )
+            assert isinstance(owner, ast.If)
+            owner.body = [_clone(statement) for statement in sweep.row_stores]
+            row.append(owner)
+        accumulators = {
+            marker.result_var: new_var("resident_sum") for marker in sweep.markers
+        }
+        tree_fragments = (
+            {marker.result_var: new_var("resident_tree") for marker in sweep.markers}
+            if options.local_tree and extent > 1
+            else {}
+        )
+        declarations.extend(
+            statement_from_string(
+                f"{fragment} = cute.make_rmem_tensor({extent.bit_length() - 1}, cutlass.Float32)"
+            )
+            for fragment in tree_fragments.values()
+        )
+        row.extend(
+            statement_from_string(f"{name} = cutlass.Float32(0)")
+            for name in accumulators.values()
+        )
+        updated = {_assignment(statement) for statement in sweep.features}
+        live = _live_in([*plan.replay_prefix, *sweep.features]) | (
+            {marker.input_name for marker in sweep.markers} - updated
+        )
+        features = [
+            statement_from_string(f"{name} = {fragment}[{lane}]")
+            for name, fragment in state.items()
+            if name in live
+        ]
+        features.extend(map(_clone, plan.replay_prefix))
+        features.extend(
+            statement_from_string(f"{name} = {fragment}[{row_index}]")
+            for name, fragment in stash.items()
+            if name in live
+        )
+        features.extend(
+            _shared_loads(plan, sweep.features, shared, row_values.held, slot, relative)
+        )
+        features.extend(
+            statement_from_string(f"{state[name]}[{lane}] = {name}")
+            for name in plan.carry_names
+            if name in updated
+        )
+        features.extend(
+            statement_from_string(f"{stash[name]}[{row_index}] = {name}")
+            for name in sweep.stash
+        )
+        for marker in sweep.markers:
+            accumulator = accumulators[marker.result_var]
+            if options.local_tree:
+                value = new_var("resident_tree_value")
+                features.append(statement_from_string(f"{value} = {marker.input_name}"))
+                features.extend(
+                    _local_tree_update(
+                        lane,
+                        extent,
+                        value,
+                        tree_fragments.get(marker.result_var, ""),
+                        accumulator,
+                    )
+                )
+            else:
+                features.append(
+                    statement_from_string(
+                        f"{accumulator} = {accumulator} + {marker.input_name}"
+                    )
+                )
+        if sweep.features or sweep.markers:
+            row.extend(
+                _feature_loop(
+                    plan,
+                    features,
+                    new_var,
+                    pack_output=options.pack_output
+                    and position == len(plan.sweeps) - 1,
                 )
             )
-    producer_row.append(_feature_loop(plan, producer, new_var))
-    producer_row.extend(
-        statement_from_string(
-            f"{partials}[{index if serial else f'{relative} * {marker_count} + {index}'}] = {accumulators[marker.result_var]}"
-        )
-        for index, marker in enumerate(plan.markers)
-    )
-    consumer_row: list[ast.stmt] = [_clone(row_assignment)]
-    consumer_row.extend(
-        statement_from_string(f"{name} = {fragment}[{row_storage_index}]")
-        for name, fragment in row_stash.items()
-    )
-    consumer_row.extend(map(_clone, plan.replay_row))
-    consumer_row.extend(
-        statement_from_string(
-            f"{marker.result_var} = cutlass.Float32({sums}[{index if serial else f'{relative} * {marker_count} + {index}'}])"
-        )
-        for index, marker in enumerate(plan.markers)
-    )
-    consumer_row.extend(map(_clone, plan.invariant_consumer))
-    consumer = [
-        statement_from_string(f"{name} = {fragment}[{lane}]")
-        for name, fragment in state.items()
-        if name not in plan.carry_names
-    ]
-    consumer.extend(map(_clone, plan.replay_prefix))
-    consumer.extend(
-        statement_from_string(f"{name} = {fragment}[{row_index}]")
-        for name, fragment in stash.items()
-    )
-    # A second pass that reloads the row (``reload_blocks``) reads the stage.
-    consumer.extend(_shared_loads(plan, plan.consumer, shared, slot, relative))
-    consumer_row.append(
-        _feature_loop(plan, consumer, new_var, pack_output=options.pack_output)
-    )
+        if sweep.markers:
+            partials = folds[position][0]
+            row.extend(
+                statement_from_string(
+                    f"{partials}[{offset if serial else f'{relative} * {len(sweep.markers)} + {offset}'}] = {accumulators[marker.result_var]}"
+                )
+                for offset, marker in enumerate(sweep.markers)
+            )
+        row_sweeps.append(row)
     row_loop = _clone(plan.row_loop)
     assert isinstance(row_loop, ast.For) and isinstance(row_loop.iter, ast.Call)
     row_loop.target = ast.Name(id=group, ctx=ast.Store())
@@ -1729,51 +2464,63 @@ def _emit(
     ]
     row_loop.iter.args = [*bounds, ast.Constant(value=rows)]
     begin, end = (ast.unparse(bound) for bound in bounds)
-    partial_init = []
-    if plan.partial_rows and not serial:
-        for_row_guard = f"if {group} + cutlass.Int64({relative}) < ({end}):\n    pass"
-        active_producer = statement_from_string(for_row_guard)
-        active_consumer = statement_from_string(for_row_guard)
-        assert isinstance(active_producer, ast.If) and isinstance(
-            active_consumer, ast.If
+
+    def active(body: list[ast.stmt]) -> list[ast.stmt]:
+        """``body`` for the rows of a group that the loop has."""
+        if not plan.partial_rows:
+            return body
+        guard = statement_from_string(
+            f"if {group} + cutlass.Int64({relative}) < ({end}):\n    pass"
         )
-        active_producer.body = producer_row
-        active_consumer.body = consumer_row
-        producer_row = [active_producer]
-        consumer_row = [active_consumer]
-        index = new_var("resident_partial_index")
-        partial_init = [
-            _loop(
-                index,
-                rows * marker_count,
-                [statement_from_string(f"{partials}[{index}] = cutlass.Float32(0)")],
-            )
-        ]
-    row_loop.body = [
-        *partial_init,
-        _loop(relative, rows, producer_row),
-        statement_from_string(
-            f"{sums} = _cute_resident_sums({partials}, {plan.layout.threads})"
-        ),
-        _loop(relative, rows, consumer_row),
-    ]
+        assert isinstance(guard, ast.If)
+        guard.body = body
+        return [guard]
+
+    row_loop.body = []
     if serial:
-        serial_body: list[ast.stmt] = [
-            *producer_row,
-            statement_from_string(
-                f"{sums} = _cute_resident_sums_disjoint({partials}, {plan.layout.threads}, {scratch}, {relative})"
-            ),
-            *([] if deferred else [statement_from_string("cute.arch.sync_threads()")]),
-            *consumer_row,
-        ]
+        serial_body: list[ast.stmt] = []
+        for position, row in enumerate(row_sweeps):
+            serial_body.extend(row)
+            if position in folds:
+                partials, sums = folds[position]
+                serial_body.append(
+                    statement_from_string(
+                        f"{sums} = _cute_resident_sums_disjoint({partials}, {plan.layout.threads}, {scratch[position]}, {relative})"
+                    )
+                )
+                if not deferred:
+                    serial_body.append(
+                        statement_from_string("cute.arch.sync_threads()")
+                    )
+        row_loop.body.append(_loop(relative, rows, active(serial_body)))
+    else:
         if plan.partial_rows:
-            active_row = statement_from_string(
-                f"if {group} + cutlass.Int64({relative}) < ({end}):\n    pass"
-            )
-            assert isinstance(active_row, ast.If)
-            active_row.body = serial_body
-            serial_body = [active_row]
-        row_loop.body = [_loop(relative, rows, serial_body)]
+            # A row past the end adds nothing to its sums, which the CTA's
+            # threads still combine with the other rows'.
+            for position, (partials, _sums) in folds.items():
+                index = new_var("resident_partial_index")
+                row_loop.body.append(
+                    _loop(
+                        index,
+                        rows * len(plan.sweeps[position].markers),
+                        [
+                            statement_from_string(
+                                f"{partials}[{index}] = cutlass.Float32(0)"
+                            )
+                        ],
+                    )
+                )
+        for position, row in enumerate(row_sweeps):
+            row_loop.body.append(_loop(relative, rows, active(row)))
+            if position in folds:
+                partials, sums = folds[position]
+                row_loop.body.append(
+                    statement_from_string(
+                        f"{sums} = _cute_resident_sums_disjoint({partials}, {plan.layout.threads}, {scratch[position]}, 0)"
+                        if chained
+                        else f"{sums} = _cute_resident_sums({partials}, {plan.layout.threads})"
+                    )
+                )
     prologue: list[ast.stmt] = []
     if shared:
         # Keep the depth-two AST and variable allocation order unchanged.
@@ -1793,6 +2540,13 @@ def _emit(
             statement_from_string("cute.arch.cp_async_commit_group()"),
         ]
         prologue = [statement_from_string(f"{slot} = cutlass.Int32(0)"), initial_stage]
+        if once := _stage_group(plan, shared, "0", "0", end, new_var, once=True):
+            # In the first group of copies, which the first row waits for.
+            stage_once = statement_from_string(f"if ({begin}) < ({end}):\n    pass")
+            assert isinstance(stage_once, ast.If)
+            stage_once.body = once
+            prologue.insert(1, stage_once)
+        prologue[1:1] = row_values.load(row_values.held, row_values.ahead, begin, end)
         if initial is not None:
             prologue[-1] = _loop(
                 initial,
@@ -1823,30 +2577,48 @@ def _emit(
             statement_from_string(f"cute.arch.cp_async_wait_group({depth - 1})"),
         ]
         next_stage.orelse = [statement_from_string("cute.arch.cp_async_wait_group(0)")]
+        # The next group's copies may land in a slot once every thread has
+        # read it: after the barrier of the last sum when only the sweeps
+        # before it read the stage.
+        retired = deferred or (
+            chained
+            and not any(
+                access is not None and not access.once
+                for sweep in plan.sweeps[max(folds) + 1 :]
+                for statement in (*sweep.row, *sweep.features)
+                for load in _memory_load_calls(statement)
+                for access in [plan.staged_loads.get(ast.dump(load))]
+            )
+        )
         row_loop.body = [
+            *row_values.load(row_values.incoming, rows, f"{group} + {lookahead}", end),
             next_stage,
             statement_from_string("cute.arch.sync_threads()"),
             *row_loop.body,
-            *([] if deferred else [statement_from_string("cute.arch.sync_threads()")]),
+            *([] if retired else [statement_from_string("cute.arch.sync_threads()")]),
             statement_from_string(
                 f"{slot} = cutlass.Int32(1) - {slot}"
                 if depth == 2
                 else f"{slot} = ({slot} + cutlass.Int32(1)) % cutlass.Int32({depth})"
             ),
+            *row_values.advance(),
         ]
+    live = _live_in([*plan.replay_prefix, *plan.suffix])
     suffix = [
         statement_from_string(f"{name} = {fragment}[{lane}]")
         for name, fragment in state.items()
+        if name in live
     ]
     suffix.extend(map(_clone, plan.replay_prefix))
     suffix.extend(map(_clone, plan.suffix))
     return [
         *declarations,
-        _feature_loop(plan, init, new_var),
+        *map(_clone, plan.uniform),
+        *_feature_loop(plan, init, new_var),
         *map(_clone, plan.row_setup),
         *prologue,
         row_loop,
-        _feature_loop(plan, suffix, new_var),
+        *_feature_loop(plan, suffix, new_var),
     ]
 
 
@@ -1895,7 +2667,10 @@ def materialize_resident_reductions(
         if definitions is None:
             result.append(statement)
             continue
-        plan = _plan(cloned, layout, context, definitions, options)
+        cloned, layout = _whole_vector_lanes(cloned, layout)
+        plan = _plan(
+            cloned, layout, context, definitions, options, hoist=True
+        ) or _plan(cloned, layout, context, definitions, options, hoist=False)
         escapes = {
             rename_groups.get(name, name)
             for later in body[index + 1 :]

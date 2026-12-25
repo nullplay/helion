@@ -6080,20 +6080,26 @@ class CuteReductionReloadSpec(_BlockIdItem):
     reduction.
 
     The resident reduction schedules (``cute_reduction_schedule``
-    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
-    fragment whatever the mode, but for ``"gmem"``: the row's second pass
-    then computes the first pass's values of each feature again, on the
-    row's loads, which come from the stage under ``"pipelined"`` and from
-    global memory otherwise.  Three rows keep their registers under
-    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
-    second pass reads a value computed from a carry, and a row whose
-    reloading pass fails a proof that the holding pass passes (a row group
-    runs a row's own statements again for each of its rows, which it proves
-    for statements that load nothing and compute an integer or a boolean or
-    assign a floating-point literal: a group that would run an FP16 value of
-    the row again keeps its registers).  A row that the holding pass refuses
-    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
-    reloading one computes a boolean of the feature again.
+    ``"resident"`` and ``"pipelined"``) sweep a row's features once more than
+    they have sums that depend on each other, and hold the values that a later
+    sweep reads in register fragments whatever the mode, but for ``"gmem"``:
+    each sweep then computes the values of the earlier ones that it reads
+    again, on the row's loads, which come from the stage under
+    ``"pipelined"`` and from global memory otherwise.  Three rows keep their
+    registers under ``"gmem"`` as well: a row of the deferred serial row
+    schedule, a row whose later sweep reads a value computed from a carry,
+    and a row whose reloading sweeps fail a proof that the holding ones pass
+    (a row group runs a row's own statements again for each of its rows,
+    which it proves for statements that load nothing and compute an integer
+    or a boolean or assign a floating-point literal: a group that would run
+    an FP16 value of the row again keeps its registers).
+
+    The mode also places what every row reads alike (LayerNorm's weight).
+    ``"register"`` loads it once per block into a register fragment, where a
+    thread has registers for it, and each row again otherwise.
+    ``"pipelined"`` stages it once, for all rows of the block, under
+    ``"auto"`` and ``"gmem"``.  ``"resident"``, which stages nothing, takes
+    ``"auto"`` for ``"register"`` and loads it for each row under ``"gmem"``.
     """
 
     def __init__(self, *, block_id: int) -> None:
