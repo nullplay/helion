@@ -65,6 +65,9 @@ from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
+from .accuracy_replay import rounding_alternatives
+from .accuracy_replay import rounding_fraction
+from .atomic_add import atomic_baseline
 from .benchmark_job import AccuracyCheckJob
 from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
@@ -140,6 +143,9 @@ from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
 from .render_pool import CudaDeviceFacts
 from .render_pool import RenderAhead
 from .render_pool import shape_env_state
+from .rounding_errors import RoundingErrors
+from .rounding_errors import accepts_rounding
+from .rounding_errors import rounding_errors
 from .tensor_serialization import save_tensor_tree
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import sync_object
@@ -1237,6 +1243,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # Class-level default: tests construct partially-initialized providers, so
     # the picklability flag must resolve even before setup()/__init__ set it.
     _args_unpicklable: bool = False
+    _rounding_fraction: float = 0.0
+    _rounding_pairs: RoundingErrors | None = None
     _faulted: _FaultedKernels | None = None
     _subprocess_wrapper_unloadable: bool = False
     # While ``_kernel_baseline`` computes the baseline: the errors of its
@@ -2049,7 +2057,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         else:
             baseline_output, new_args = self._kernel_baseline()
 
+        from ..runtime.kernel import BoundKernel
+
         mutated_arg_idxs = self._baseline_mutations(new_args)
+        kernel = self.kernel
+        slots = (
+            kernel.kernel._atomic_add_args if isinstance(kernel, BoundKernel) else ()
+        )
+        if slots:
+            # Even a baseline in which every add rounds away (bf16
+            # 256 + 1 + 1) writes its destination. Isolate each trial.
+            mutated_arg_idxs = sorted(set(mutated_arg_idxs).union(slots))
         baseline_post_args = _clone_args(
             new_args,
             self.kernel.env.process_group_name,
@@ -2068,6 +2086,30 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._warn_about_nan_baseline(
                 baseline_output, mutated_arg_idxs, baseline_post_args
             )
+        if (
+            isinstance(kernel, BoundKernel)
+            and (slots or kernel.kernel._rounding_casts)
+            and self.settings.autotune_accuracy_check
+            and self.settings.autotune_baseline_fn is None
+            and self.settings.autotune_baseline_accuracy_check_fn is None
+            and self.settings.autotune_baseline_atol is None
+            and self.settings.autotune_baseline_rtol is None
+        ):
+            if slots:
+                new_args = ()
+                with _searching_candidates():
+                    baseline_post_args = atomic_baseline(
+                        kernel,
+                        self.args,
+                        baseline_post_args,
+                        self._precompile_context(jobs=1, report_failures=False)
+                        if self._precompile_pool_enabled()
+                        else None,
+                    )
+            elif baseline_output is None and kernel.env.process_group_name is None:
+                self._rounding_fraction = rounding_fraction(
+                    kernel.kernel._rounding_casts
+                )
         return baseline_output, mutated_arg_idxs, baseline_post_args
 
     def _baseline_mutations(self, new_args: Sequence[object]) -> list[int]:
@@ -3265,6 +3307,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._precompile_baseline_path = None
         self._precompile_baseline_post_args_path = None
         self._last_baseline_config = None
+        self._rounding_pairs = None
         self._primary_baseline_shape_key = None
         self._shape_matched_baselines.clear()
         self._shape_matched_baseline_paths.clear()
@@ -4016,6 +4059,39 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._shape_matched_baseline_paths[key] = paths
         return paths
 
+    def _matches_rounding_replay(
+        self, config: Config, outliers: RoundingErrors | None
+    ) -> bool:
+        if (
+            not outliers
+            or not self._rounding_fraction
+            or self._last_baseline_config is None
+        ):
+            return False
+        if self._rounding_pairs is None:
+            from ..runtime.kernel import BoundKernel
+
+            assert isinstance(self.kernel, BoundKernel)
+            with _searching_candidates():
+                self._rounding_pairs = rounding_alternatives(
+                    self.kernel,
+                    self.args,
+                    self.mutated_arg_indices,
+                    self._last_baseline_config,
+                    self._precompile_context(jobs=1, report_failures=False)
+                    if self._precompile_pool_enabled()
+                    else None,
+                    self._effective_atol,
+                    self._effective_rtol,
+                )
+            if not self._rounding_pairs:
+                # No later failure can match. Skip the outlier scan too.
+                self._rounding_fraction = 0.0
+        if not accepts_rounding(outliers, self._rounding_pairs):
+            return False
+        self.log.debug(lambda: f"Accepted {config!r} by rounding replay")
+        return True
+
     def _validate_against_baseline(
         self, config: Config, output: object, args: Sequence[object]
     ) -> bool:
@@ -4059,6 +4135,24 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             fp8_accuracy=self._fp8_accuracy,
                         )
         except AssertionError as e:
+            if (
+                self._rounding_fraction
+                and output is baseline_output is None
+                and baseline_post_args is not None
+            ):
+                try:
+                    outliers = rounding_errors(
+                        args,
+                        baseline_post_args,
+                        self.mutated_arg_indices,
+                        self._effective_atol,
+                        self._effective_rtol,
+                        self._rounding_fraction,
+                    )
+                except torch.OutOfMemoryError:
+                    outliers = None
+                if self._matches_rounding_replay(config, outliers):
+                    return True
             if not self.settings.autotune_ignore_errors:
                 self.log.warning(
                     f"Skipping config with accuracy mismatch: {config!r}\n{e!s}\nUse HELION_AUTOTUNE_ACCURACY_CHECK=0 to disable this check.\n"
@@ -5746,7 +5840,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 return self._skip_subprocess_candidate(config, e, "accuracy check")
 
             if accuracy_result is not None:
-                if not accuracy_result.ok:
+                if not accuracy_result.ok and not self._matches_rounding_replay(
+                    config, accuracy_result.outliers
+                ):
                     if not self.settings.autotune_ignore_errors:
                         self.log.warning(
                             f"Skipping config with accuracy mismatch: {config!r}\n"
@@ -5905,6 +6001,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             baseline_post_args_path=baseline_post_args_path,
             check_input_accuracy=os.getenv("CHECK_INPUT_ACCURACY", "1") == "1",
             primary_baseline_path=self._precompile_baseline_path,
+            rounding_fraction=self._rounding_fraction,
         )
         try:
             return cast(

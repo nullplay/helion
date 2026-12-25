@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from .reduction_strategy import BlockReductionStrategy
     from .reduction_strategy import ReductionEmitter
     from .reduction_strategy import ReductionStrategy
+    from .runtime_tensor_guards import TensorStorageProof
     from .tile_dispatch import TileStrategyDispatch
     from .tile_strategy import DeviceGridState
     from .tile_strategy import DeviceLoopState
@@ -3813,11 +3814,9 @@ class Backend(abc.ABC):
 
     def tensors_proven_disjoint(
         self,
-        env: CompileEnvironment,
+        proof: TensorStorageProof,
         left: torch.Tensor,
         right: torch.Tensor,
-        *,
-        allow_unbound: bool = False,
     ) -> bool:
         """Whether two input tensors behind kernel arguments are proven not to
         alias by a runtime fact that is part of the bound kernel's cache key

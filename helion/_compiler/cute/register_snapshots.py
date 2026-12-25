@@ -22,10 +22,12 @@ from ...language import memory_ops
 from ..device_ir import RootGraphInfo
 from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import ReductionLowering
+from ..runtime_tensor_guards import TensorStorageProof
 from .fragment_storage import configured_fragment_expr
 from .local_atomic import atomic_target_origins
 from .local_atomic import local_buffer_conditional_inputs
 from .register_loads import host_load_is_readonly
+from .register_loads import host_load_is_readonly_with_proof
 
 if TYPE_CHECKING:
     from torch._inductor.ir import Reduction
@@ -492,6 +494,10 @@ def snapshot_chains(
     by_id = {graph.graph_id: graph for graph in graphs}
     targets = atomic_target_origins(graphs)
 
+    # One immutable region can have many rank-one loads. Validate the
+    # dispatch matrix once for all their comparisons with the same writes.
+    proof = TensorStorageProof(env, allow_unbound)
+
     def dimension(size: int | torch.SymInt | sympy.Expr) -> sympy.Basic:
         # Reduction ranges are sympy expressions, tensor shapes ints/SymInts.
         expr = size._sympy_() if isinstance(size, torch.SymInt) else sympy.sympify(size)
@@ -508,7 +514,7 @@ def snapshot_chains(
             or fake.ndim != 1
             or not isinstance(load.args[0], Node)
             or load.args[0].target is not _tracing_ops._host_tensor
-            or not host_load_is_readonly(load, env, graphs, allow_unbound=allow_unbound)
+            or not host_load_is_readonly_with_proof(load, graphs, proof)
         ):
             return frozenset()
 
