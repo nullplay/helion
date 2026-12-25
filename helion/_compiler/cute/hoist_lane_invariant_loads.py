@@ -133,6 +133,7 @@ and only integers move, so the results are unchanged bit for bit.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 
@@ -155,7 +156,7 @@ from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _is_private_store_staging_append
+from .hoist_lane_invariant_reductions import _is_private_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
@@ -457,7 +458,7 @@ def _loop_admits_hoisting(
                     node, allow_load=True, allow_reduction=tables
                 )
                 or (tables and _policy_load(node) is not None)
-                or _is_private_store_staging_append(node)
+                or _is_private_append(node)
                 or path in _LOOP_CALLS
                 or _trace_list_append(node, lists) is not None
             ):
@@ -692,7 +693,7 @@ def _loop_invariant_names(
                 stores.append((where, values, node))
             else:
                 stores.extend((where, [arg], node) for arg in node.args)
-        elif isinstance(node, ast.Call) and _is_private_store_staging_append(node):
+        elif isinstance(node, ast.Call) and _is_private_append(node):
             stores.append((None, node.args, node))
         elif (
             isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))
@@ -1236,6 +1237,13 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     # the rows, from its table, or ``last_key = key`` after the loop would
     # read a name the rows no longer bind.
     read_outside = ctx.canonical(_names_read_outside([*ctx.body, *ctx.moved], outer))
+    # How many times ``outer`` binds each name.  Its rows change only once a
+    # table is made, after which no leading definition is looked for.
+    bindings = Counter(
+        resolve_alias(node.id, ctx.rename_groups)
+        for node in ast.walk(outer)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
     prefix: list[ast.stmt] = []
     prefix_names: set[str] = set()
     tables: list[ast.stmt] = []
@@ -1258,14 +1266,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
             reads = ctx.canonical(names_read(value))
             if (
                 target not in outer_reads
-                and sum(
-                    1
-                    for node in ast.walk(outer)
-                    if isinstance(node, ast.Name)
-                    and isinstance(node.ctx, ast.Store)
-                    and resolve_alias(node.id, ctx.rename_groups) == target
-                )
-                == 1
+                and bindings[target] == 1
                 and all(read not in written or read in prefix_names for read in reads)
                 and _copyable_definition(value, known, ctx)
             ):
