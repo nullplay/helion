@@ -660,6 +660,24 @@ class LanePacketEmitter:
         return body_stmt
 
 
+def tile_packet_extent(state: CodegenState, block_id: int) -> sympy.Expr | None:
+    """The extent both packet admission and the load guard must use.
+
+    Two roots sharing a registered block size can have different extents:
+    ``hl.tile(256)`` and ``hl.tile(132)`` leave the block's size unknown.
+    The second grid still proves four-lane packets and needs its own guard,
+    ``cute.arch.load(ptr if lane_base < 132 else anchor, ...)``, not 256.
+    """
+    block = CompileEnvironment.current().block_sizes[block_id]
+    if isinstance(block.size, (int, torch.SymInt)):
+        return block.numel
+    owner = state.codegen.active_device_loops[block_id][-1]
+    axis = owner.block_id_to_info[block_id].root_axis
+    return (
+        axis.numel if axis is not None and isinstance(axis.numel, sympy.Expr) else None
+    )
+
+
 @dataclasses.dataclass
 class TilePacketGuard:
     """The guard of a tile lane's packet.
@@ -708,7 +726,8 @@ class TilePacketGuard:
                 [env_local.block_sizes[bid].numel for bid in strategy.block_ids],
             )
         else:
-            numel = env_local.block_sizes[block_id].numel
+            numel = tile_packet_extent(state, block_id)
+            assert numel is not None  # Proven by _cute_vector_load_ctx.
         numel_expr = state.sympy_expr(numel)
         block_pos = strategy.block_ids.index(block_id)
         bs_obj = strategy.block_size
