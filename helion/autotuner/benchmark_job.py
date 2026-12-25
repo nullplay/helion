@@ -15,6 +15,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_unflatten
 
+from .accuracy import AtomicBounds
 from .accuracy import assert_close
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
@@ -49,6 +50,8 @@ from .logger import capture_output
 from .logger import runtime_error_message
 from .precompile_future import _load_compiled_fn
 from .precompile_future import _unload_compiled_fn
+from .rounding_errors import RoundingErrors
+from .rounding_errors import rounding_errors
 from .tensor_serialization import save_tensor_tree
 
 if TYPE_CHECKING:
@@ -598,8 +601,24 @@ def _restore_view(ref: torch.Tensor, device: torch.device) -> torch.Tensor:
     )
 
 
+def _baseline_tensor(ref: torch.Tensor | AtomicBounds) -> torch.Tensor:
+    return ref.baseline if isinstance(ref, AtomicBounds) else ref
+
+
+def _restore_reference(
+    ref: torch.Tensor | AtomicBounds, device: torch.device
+) -> torch.Tensor | AtomicBounds:
+    baseline = _restore_view(_baseline_tensor(ref), device)
+    if isinstance(ref, AtomicBounds):
+        # Keep total and error on the host. AtomicBounds reads them in chunks.
+        return dataclasses.replace(ref, baseline=baseline)
+    return baseline
+
+
 @functools.cache
-def _staged_post_args(path: str, device: torch.device) -> Sequence[torch.Tensor] | None:
+def _staged_post_args(
+    path: str, device: torch.device
+) -> Sequence[torch.Tensor | AtomicBounds] | None:
     """Cache the decision too: only the first candidate tries the full load."""
     try:
         _load_trusted_baseline_output(path)
@@ -617,7 +636,15 @@ def _staged_post_args(path: str, device: torch.device) -> Sequence[torch.Tensor]
         return storage
 
     args = torch.load(path, map_location=on_host, mmap=True, weights_only=False)
-    if not _plain_tensor_args(args, torch.device("cpu")):
+    if type(args) not in (tuple, list):
+        raise torch.OutOfMemoryError(message)
+    tensors = []
+    for ref in args:
+        if type(ref) is AtomicBounds:
+            tensors.extend((ref.baseline, ref.total, ref.error))
+        else:
+            tensors.append(ref)
+    if not _plain_tensor_args(tensors, torch.device("cpu")):
         raise torch.OutOfMemoryError(message)
     return args
 
@@ -684,6 +711,7 @@ def _cuda_device_of(args: object) -> torch.device | None:
 class AccuracyCheckResult:
     ok: bool
     message: str = ""
+    outliers: RoundingErrors | None = None
 
 
 @dataclasses.dataclass
@@ -707,6 +735,7 @@ class AccuracyCheckJob:
     baseline_post_args_path: str | None = None
     check_input_accuracy: bool = True
     primary_baseline_path: str | None = None
+    rounding_fraction: float = 0.0
 
     def __call__(self) -> AccuracyCheckResult:
         # Keep compile/launch diagnostics out of the autotune progress stream.
@@ -758,7 +787,36 @@ class AccuracyCheckJob:
             ):
                 self._check_post_args(args, self.baseline_post_args_path, device)
         except AssertionError as e:
-            return AccuracyCheckResult(ok=False, message=str(e))
+            outliers = None
+            if (
+                self.rounding_fraction
+                and output is baseline_output is None
+                and self.baseline_post_args_path is not None
+            ):
+                # Use the very run that failed, never a fresh launch of a
+                # candidate that might intermittently leave an output unwritten.
+                try:
+                    path = self.baseline_post_args_path
+                    # Host staging means the full snapshot did not fit.
+                    # Never retry that allocation to rescue a failure.
+                    if (
+                        device is not None
+                        and _staged_post_args(path, device) is not None
+                    ):
+                        return AccuracyCheckResult(ok=False, message=str(e))
+                    expected = _load_trusted_baseline_output(path)
+                    if isinstance(expected, (tuple, list)):
+                        outliers = rounding_errors(
+                            args,
+                            expected,
+                            self.mutated_arg_indices,
+                            self.atol,
+                            self.rtol,
+                            self.rounding_fraction,
+                        )
+                except torch.OutOfMemoryError:
+                    pass
+            return AccuracyCheckResult(ok=False, message=str(e), outliers=outliers)
         return AccuracyCheckResult(ok=True)
 
     def _check(self, actual: object, expected: object) -> None:
@@ -786,7 +844,7 @@ class AccuracyCheckJob:
                 and len(host) == len(args)
                 and all(
                     a.shape == b.shape and a.dtype == b.dtype
-                    for a, b in zip(args, host, strict=True)
+                    for a, b in zip(args, map(_baseline_tensor, host), strict=True)
                 )
             ):
                 # Check every argument, even an input the baseline never wrote.
@@ -794,7 +852,7 @@ class AccuracyCheckJob:
                 # see exactly the same values, strides and chunk boundaries.
                 try:
                     for actual, ref in zip(args, host, strict=True):
-                        self._check(actual, _restore_view(ref, device))
+                        self._check(actual, _restore_reference(ref, device))
                 except AssertionError as error:
                     # torch.testing can keep the failed pair alive through
                     # a traceback cycle, costing the next candidate a view.

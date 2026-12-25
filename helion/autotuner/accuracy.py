@@ -514,6 +514,62 @@ def assert_close(
     )
 
 
+@dataclasses.dataclass
+class AtomicBounds:
+    baseline: torch.Tensor
+    total: torch.Tensor
+    error: torch.Tensor
+    noise: float
+
+    def _accepts_reordering(self, actual: torch.Tensor, chunk_size: int) -> bool:
+        if (
+            actual.shape != self.baseline.shape
+            or actual.dtype != self.baseline.dtype
+            or actual.device != self.baseline.device
+        ):
+            return False
+        # An interval alone grows too wide for high fan-in. Also require
+        # RMS(candidate - sum) <= 1.5 * RMS(baseline - sum) on precisely
+        # the same destinations. The common divisor and square roots cancel.
+        energy = actual.new_zeros((), dtype=torch.float64)
+        outside = energy.bool()
+        chunks = (_flat_chunks(t, chunk_size) for t in (actual, self.total, self.error))
+        for value, total, error in zip(*chunks, strict=True):
+            # The worker may stage the replay on the host after a load OOM.
+            error = error.to(actual.device)
+            colliding = error > 0
+            delta = (value - total.to(actual.device)).abs()
+            outside |= (colliding & (delta > error)).any()
+            energy += torch.where(colliding, delta.square(), 0).sum()
+        # Statistical, even for tiny outputs. For bf16 updates
+        # [256,1,-256] and [128,-128,1], baseline [0,1], sum [1,1],
+        # an incorrect [0,0] fits both intervals at a ratio of sqrt(2).
+        return bool(~outside & (energy <= 1.5**2 * self.noise))
+
+    def assert_close(
+        self,
+        actual: torch.Tensor,
+        atol: float,
+        rtol: float,
+        atol_scale: AtolScale | None,
+        chunk_size: int = 2**22,
+    ) -> None:
+        if not self._accepts_reordering(actual, chunk_size):
+            _chunked_assert_close(
+                actual, self.baseline, atol, rtol, chunk_size, atol_scale
+            )
+            return
+        # Keep the scale of the full baseline even when only one element
+        # in a chunk needs the ordinary check. Never mask a whole embedding.
+        atol = _scaled_atol(self.baseline, atol, chunk_size, atol_scale)
+        chunks = (
+            _flat_chunks(t, chunk_size) for t in (actual, self.baseline, self.error)
+        )
+        for value, expected, error in zip(*chunks, strict=True):
+            value = torch.where(error.to(actual.device) > 0, expected, value)
+            _assert_close_equal_nan(value, expected, atol=atol, rtol=rtol)
+
+
 def _assert_close_records(
     actual: object,
     expected: object,
@@ -539,6 +595,11 @@ def _assert_close_records(
         )
 
     for actual_leaf, expected_leaf in zip(actual_flat, expected_flat, strict=True):
+        if isinstance(expected_leaf, AtomicBounds):
+            if not isinstance(actual_leaf, torch.Tensor):
+                raise AssertionError("Expected an atomic add destination tensor")
+            expected_leaf.assert_close(actual_leaf, atol, rtol, atol_scale)
+            continue
         actual_operands = _callback_tensor_values(actual_leaf)
         expected_operands = _callback_tensor_values(expected_leaf)
         if actual_operands is not None or expected_operands is not None:

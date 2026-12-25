@@ -582,6 +582,32 @@ _DIVISION_COMPILE_OPTIONS = (
 # (``standalone_launcher._standalone_compile``).
 NO_FP_CONTRACTION_COMPILE_OPTION = "nvvm-options=-fma=0"
 
+# At -O3 and its default register usage level 5, ptxas 13.4.59 (in
+# nvidia-cutlass-dsl 4.8.1) can lose a thread's index where the PTX reads
+# %tid or %ctaid several times, as libNVVM writes it. For
+#
+#       mov.u32 %r44, %tid.x
+#       mul.wide.u32 %rd15, %r44, 2
+#       add.s64 %rd1, %rd10, %rd15           // the address in4 + 2 * %tid.x
+#       ...
+#       mov.u32 %r95, %tid.x                 // read again, in the loop below
+#
+# it keeps both reads in the register of the second, R3, and leaves the one
+# S2R that writes R3 below the first use:
+#
+#       /*0060*/ LDC R3, c[0x0][0x374]       // %nctaid.y
+#       /*00e0*/ S2R R2, SR_TID.X            // never read
+#       /*0190*/ IMAD.WIDE.U32 R30, R3, 0x2, R30
+#       /*0200*/ S2R R3, SR_TID.X
+#
+# Such a kernel reads and writes the wrong elements, others in each launch
+# where R3 was never written, or faults. At the levels 0 to 3 the S2R that
+# writes R3 stands above the use. 15 configs of 15 kernels that searches
+# found wrong are right at each of these levels and wrong at each of 4 to 10.
+# ptxas 13.0.88 assembles all of them right.
+PTXAS_REGISTER_USAGE_NAMES = ("register-usage-level", "regUsageLevel")
+PTXAS_REGISTER_USAGE_COMPILE_OPTION = "--ptxas-options=--register-usage-level=3"
+
 
 def merge_default_compile_options(compile_options: str | None) -> str:
     """*compile_options* with the launcher's defaults spliced in.
@@ -589,6 +615,9 @@ def merge_default_compile_options(compile_options: str | None) -> str:
     ``--enable-tvm-ffi``: the generic launcher always benefits from the FFI
     bridge (it skips CUTLASS-DSL's per-arg cast/pointer work).  The division
     option, unless the kernel chose one (``IEEE_DIVISION_COMPILE_OPTION``).
+    ptxas's register usage level, unless the kernel's ptxas options name one
+    (``PTXAS_REGISTER_USAGE_COMPILE_OPTION``); the compile joins it and the
+    kernel's ptxas options into one value.
     Other flags such as ``--generate-line-info`` may already be present
     (e.g. when the autotuner picks ``tcgen05_cubin_lineinfo=True``), so we
     splice rather than replace.
@@ -598,6 +627,8 @@ def merge_default_compile_options(compile_options: str | None) -> str:
         tokens.append(TVM_FFI_COMPILE_OPTION)
     if not any(token in _DIVISION_COMPILE_OPTIONS for token in tokens):
         tokens.append(FULL_RANGE_DIVISION_COMPILE_OPTION)
+    if not any(name in (compile_options or "") for name in PTXAS_REGISTER_USAGE_NAMES):
+        tokens.append(PTXAS_REGISTER_USAGE_COMPILE_OPTION)
     return " ".join(tokens)
 
 

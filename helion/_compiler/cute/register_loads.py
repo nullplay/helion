@@ -12,6 +12,7 @@ from ...language import _tracing_ops
 from ...language import atomic_ops
 from ...language import memory_ops
 from ..indexing_strategy import SubscriptIndexing
+from ..runtime_tensor_guards import TensorStorageProof
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -110,6 +111,15 @@ def host_load_is_readonly(
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
     """
+    return host_load_is_readonly_with_proof(
+        node, graphs, TensorStorageProof(env, allow_unbound)
+    )
+
+
+def host_load_is_readonly_with_proof(
+    node: Node, graphs: Sequence[GraphInfo], proof: TensorStorageProof
+) -> bool:
+    """Check one load with the storage facts for a read-only walk of the region."""
     from .local_atomic import _reachable_graphs
 
     source_node = node.args[0]
@@ -124,10 +134,7 @@ def host_load_is_readonly(
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
-        target is not None
-        and not host_storages_may_alias(
-            env, source, target, allow_unbound=allow_unbound
-        )
+        target is not None and not _may_alias(proof, source, target)
         for _effect, target in _host_memory_effects(graphs, loads=False)
     )
 
@@ -188,13 +195,15 @@ def host_storages_may_alias(
     invalidated input facts cannot be reused
     (``tensors_have_proven_disjoint_storage``).
     """
-    from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
+    return _may_alias(TensorStorageProof(env, allow_unbound), left, right)
 
+
+def _may_alias(
+    proof: TensorStorageProof, left: torch.Tensor, right: torch.Tensor
+) -> bool:
     if left.untyped_storage() == right.untyped_storage():
         return True
-    return not tensors_have_proven_disjoint_storage(
-        env, left, right, allow_unbound=allow_unbound
-    )
+    return not proof.all_origins_disjoint(left, right, proof.inputs_disjoint)
 
 
 def host_storage_is_exclusive(
