@@ -9,6 +9,7 @@ import inspect
 import itertools
 import json
 import logging
+import operator
 import os
 from pathlib import Path
 import platform
@@ -23,6 +24,7 @@ from torch._inductor.runtime.cache_dir_utils import cache_dir
 from .._compat import extract_device
 from .._compat import get_device_name
 from ..runtime.config import Config
+from ..runtime.config_cache import ConfigCache
 from ..runtime.cute.structural_config import decode_structural_policy
 from ..runtime.structural_policy import bound_structural_policy
 from ..runtime.structural_policy import require_same_structural_policy
@@ -35,8 +37,11 @@ from .base_cache import _requires_uncached_tuning
 from .base_cache import _UncachedAutotuneCache
 from .base_search import PopulationBasedSearch
 from .benchmark_provider import LocalBenchmarkProvider
+from .benchmark_provider import _searching_candidates
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import final_selection_l2_flush_mode
+from .config_generation import _SEED_ERRORS
+from .pattern_search import PatternSearch
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -44,6 +49,7 @@ if TYPE_CHECKING:
 
     from ..runtime.structural_policy import StructuralPolicy
     from .base_search import BaseSearch
+    from .config_generation import FlatConfig
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -178,14 +184,27 @@ def _search_policy_hash(
     L2 flushes with the sweep (``autotune_l2_flush_sweep``): such a search
     ranks hinted candidates without the L2 lines their earlier calls pinned,
     so its winners get keys of their own, which neither a search without the
-    sweep reads nor it reads theirs. Every key of a search without it stays
-    what it was, and so do the stable identifiers of explicit AOT artifacts.
+    sweep reads nor it reads theirs. The sweep leaves the identifiers of
+    explicit AOT artifacts unchanged.
     """
     digest = _search_and_timing_policy_hash(
         autotuner,
         cute_flash_search_enabled=cute_flash_search_enabled,
         explicit_aot=explicit_aot,
     )
+    # A default winner may have passed the fp16/bf16 roundoff check.
+    settings = autotuner.settings
+    tol = (settings.autotune_baseline_atol, settings.autotune_baseline_rtol)
+    # Flash already fingerprints custom policies or declines automatic reuse.
+    custom = not cute_flash_search_enabled and (
+        settings.autotune_baseline_fn is not None
+        or settings.autotune_baseline_accuracy_check_fn
+        is not keyable_accuracy_check(settings)
+    )
+    if settings.autotune_accuracy_check and (custom or tol != (None, None)):
+        digest = _hash_search_policy(
+            f"helion.tolerances.v1:{tol!r}:{custom}\0".encode() + digest.encode()
+        )
     if explicit_aot or not autotuner.settings.autotune_l2_flush_sweep:
         return digest
     return _hash_search_policy(b"helion.l2_flush_sweep.v1\0" + digest.encode())
@@ -364,6 +383,10 @@ class SavedBestConfig:
     config_spec_hash: str
     flat_config: tuple[object, ...] | None
     cute_structural_policy: StructuralPolicy | None = None
+    key_type: str = ""
+    key_fields: Mapping[str, str] = dataclasses.field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def to_mutable_flat_config(self) -> list[object]:
         """Return the stored flat_config as a mutable list."""
@@ -380,6 +403,8 @@ def parse_cache_entry(raw: str) -> SavedBestConfig:
     try:
         data = json.loads(raw)
         fields = data["key"]["fields"]
+        if not isinstance(fields, dict):
+            raise ValueError("malformed cache key fields")
         raw_flat = data.get("flat_config")
         if isinstance(raw_flat, str):
             flat_config: tuple[object, ...] | None = tuple(json.loads(raw_flat))
@@ -388,6 +413,8 @@ def parse_cache_entry(raw: str) -> SavedBestConfig:
         else:
             flat_config = None
         return SavedBestConfig(
+            key_type=data["key"].get("type", ""),
+            key_fields=fields,
             hardware=fields.get("hardware", ""),
             specialization_key=fields.get("specialization_key", ""),
             config=Config.from_json(data["config"]),
@@ -413,15 +440,30 @@ def iter_cache_entries(
     if not cache_path.exists():
         return
 
-    files = list(cache_path.glob("*.best_config"))
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    # Cache cleanup can remove an unrelated winner between glob and stat.
+    # A missed seed must not fail the search of this kernel.
+    files: list[tuple[float, Path]] = []
+    for path in cache_path.glob("*.best_config"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    files.sort(key=operator.itemgetter(0), reverse=True)
 
-    for p in itertools.islice(files, max_scan):
+    for _, p in itertools.islice(files, max_scan):
         # parse_cache_entry consolidates KeyError/TypeError/JSONDecodeError into ValueError.
         try:
             yield parse_cache_entry(p.read_text())
         except (OSError, ValueError) as e:
             log.warning("Skipping corrupt cache file %s: %s", p.name, e)
+
+
+def _key_fields(key: LooseAutotuneCacheKey) -> dict[str, str]:
+    return {
+        k: _field_text(v)
+        for k, v in vars(key).items()
+        if k != "search_policy_hash" or v
+    }
 
 
 class LocalAutotuneCache(AutotuneCacheBase):
@@ -577,6 +619,83 @@ class LocalAutotuneCache(AutotuneCacheBase):
             policy, bound_structural_policy(self.kernel), context="Cached config"
         )
 
+    def _previous_winners(
+        self, search: PatternSearch
+    ) -> list[tuple[FlatConfig, Config]]:
+        """Other policies' or specs' winners for this binding, never their timings."""
+        # At most one extra candidate per parent the search will keep.
+        limit = min(search.copies, search.settings.autotune_best_available_max_configs)
+        scan = search.settings.autotune_best_available_max_cache_scan
+        if limit <= 0 or scan <= 0:
+            return []
+        fields = _key_fields(self.key)
+        policy = bound_structural_policy(self.kernel)
+        winners: ConfigCache[tuple[FlatConfig, set[str]]] = ConfigCache()
+        for entry in iter_cache_entries(get_helion_cache_dir(), max_scan=scan):
+            # In A -> B and A' -> B the prelude changes B's search policy.
+            # Unlike a FROM_BEST_AVAILABLE neighbor, require the same source
+            # and every specialization, backend and runtime field. New seeds
+            # or knobs may change the spec too: never decode the old slots.
+            other = entry.key_fields.get("search_policy_hash")
+            if (
+                not isinstance(other, str)
+                or not other
+                or entry.key_fields == fields
+                or entry.key_type != type(self.key).__name__
+                or entry.cute_structural_policy != policy
+                or not isinstance(entry.config_spec_hash, str)
+                or not entry.config_spec_hash
+                or entry.key_fields
+                != dict(
+                    fields,
+                    search_policy_hash=other,
+                    config_spec_hash=entry.config_spec_hash,
+                )
+            ):
+                continue
+            try:
+                if not self._can_reuse(entry.config) or self._refused(entry.config):
+                    continue
+                if entry.config_spec_hash == self.key.config_spec_hash:
+                    search.config_spec.normalized_config(entry.config)
+                pair = search.config_gen.transfer_seed(
+                    entry.config, log_func=search.log, label="previous winner"
+                )
+                if pair is None:
+                    continue
+                flat, config = pair
+                if not search._backend_config_is_viable(config):
+                    continue
+                winners.setdefault(config, (flat, set()))[1].add(other)
+            except _SEED_ERRORS:
+                continue
+        # The cache records wins, not times. Prefer configs which won under
+        # the most distinct policies, with the newest win breaking ties.
+        ranked = sorted(winners, key=lambda c: len(winners[c][1]), reverse=True)
+        return [(winners[config][0], config) for config in ranked[:limit]]
+
+    def _run_search(self, *, skip_cache: bool) -> Config:
+        search = self.autotuner
+        if (
+            skip_cache
+            or not isinstance(search, PatternSearch)
+            or search.initial_population <= 0
+            or search.kernel.env.process_group_name is not None
+        ):
+            return super()._run_search(skip_cache=skip_cache)
+        # These are search candidates, not configs the user supplied.
+        with _searching_candidates():
+            search._previous_winners = self._previous_winners(search)
+        if search._previous_winners:
+            search._defending_winners = ConfigCache(
+                (config, None) for _, config in search._previous_winners
+            )
+        try:
+            return super()._run_search(skip_cache=skip_cache)
+        finally:
+            search._previous_winners = ()
+            search._defending_winners = None
+
     def put(self, config: Config) -> None:
         path = self._get_local_cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -585,11 +704,7 @@ class LocalAutotuneCache(AutotuneCacheBase):
         # Store key as dict for safer reconstruction (avoids eval)
         key_dict = {
             "type": type(self.key).__name__,
-            "fields": {
-                k: _field_text(v)
-                for k, v in vars(self.key).items()
-                if k != "search_policy_hash" or v
-            },
+            "fields": _key_fields(self.key),
         }
 
         data: dict[str, object] = {
