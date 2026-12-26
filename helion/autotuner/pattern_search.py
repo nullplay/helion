@@ -12,6 +12,7 @@ from .base_search import PopulationMember
 from .base_search import performance
 from .compiler_coverage import coverage_policy
 from .effort_profile import PATTERN_SEARCH_DEFAULTS
+from .search_space_logger import canonical_config_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -173,6 +174,9 @@ def random_fallback_population_target(
 class PatternSearch(PopulationBasedSearch):
     """Search that explores single-parameter perturbations around the current best."""
 
+    # Transferred by the cache on a policy or spec miss, for this trial only.
+    _previous_winners: Sequence[tuple[FlatConfig, Config]] = ()
+
     def __init__(
         self,
         kernel: _AutotunableKernel,
@@ -299,7 +303,20 @@ class PatternSearch(PopulationBasedSearch):
                 )
         # Both additions follow every old return, including padding/truncation.
         # Nothing may trim or reorder the nominal/coverage prefix afterward.
-        return self._append_requested_compiler_seeds(population)
+        population = self._append_requested_compiler_seeds(population)
+        if self._previous_winners:
+            population = self._append_previous_winners(population)
+        return population
+
+    def _population_configs(self, population: list[FlatConfig]) -> ConfigSet:
+        seen = ConfigSet()
+        for flat in population:
+            try:
+                _, config = self.config_gen.canonicalize_flat(flat)
+            except (exc.InvalidConfig, ValueError, TypeError, KeyError, AssertionError):
+                continue
+            seen.add(config)
+        return seen
 
     def _append_requested_compiler_seeds(
         self, population: list[FlatConfig]
@@ -315,13 +332,7 @@ class PatternSearch(PopulationBasedSearch):
         # invalid-seed handling. It performs no sampling or cache lookup.
         pairs = self.config_gen.seed_flat_config_pairs(log_func=self.log)
         self.pin_finalist_configs([config for _, config in pairs], compiler_seed=True)
-        seen: MutableSet[Config] = ConfigSet()
-        for flat in population:
-            try:
-                _, config = self.config_gen.canonicalize_flat(flat)
-            except (exc.InvalidConfig, ValueError, TypeError, KeyError, AssertionError):
-                continue
-            seen.add(config)
+        seen = self._population_configs(population)
         result = list(population)
         for flat, config in pairs:
             if config not in seen:
@@ -332,6 +343,43 @@ class PatternSearch(PopulationBasedSearch):
             f"normalized seeds after {len(population)} nominal/coverage rows"
         )
         return result
+
+    def _append_previous_winners(
+        self, population: list[FlatConfig]
+    ) -> list[FlatConfig]:
+        # A full search starts FROM_RANDOM. In A' -> B it could miss the
+        # winner of A -> B, which we want measured in the new sequence.
+        seen = self._population_configs(population)
+        result = list(population)
+        for flat, config in self._previous_winners:
+            # As for a caller's best-available seed, a noisy first reading
+            # must not cut a measured winner from the final shortlist.
+            self.pin_finalist_config(config)
+            append = config not in seen
+            self.log(
+                f"Seed source=previous_winner config_id={canonical_config_id(config)} "
+                f"appended={append}"
+            )
+            if append:
+                result.append(flat)
+        self.log(
+            f"Previous winners: pinned {len(self._previous_winners)} distinct "
+            f"configs from other policies or specs, appended {len(result) - len(population)}"
+        )
+        return result
+
+    def _simplified_selected_config(self, best: Config) -> Config:
+        selected = super()._simplified_selected_config(best)
+        if self._previous_winners:
+            # Relate the winner to the same config ids as the trial log,
+            # even if the backend strips inert options before caching it.
+            donors = ConfigSet(config for _, config in self._previous_winners)
+            self.log(
+                f"Selection previous_winner={best in donors or selected in donors} "
+                f"config_id={canonical_config_id(selected)} "
+                f"measured_id={canonical_config_id(best)}"
+            )
+        return selected
 
     def _generate_initial_population_base(
         self, *, generation: ConfigGeneration | None = None

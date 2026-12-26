@@ -6,20 +6,26 @@ from copy import deepcopy
 import dataclasses
 import itertools
 import logging
+import math
 from typing import TYPE_CHECKING
 from typing import cast
 
 import sympy
 import torch
 
+from ..... import exc
 from ....._compat import num_compute_units
+from .....language import _tracing_ops
+from .....language.memory_ops import load as language_load
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ... import target_facts
 from ...loop_nesting import tile_loop_paths
+from ...resident_reductions import fits_thread_registers
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
+from .cute_nest_storage import block_dims
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
 from .cute_nest_storage import proven_apart
@@ -27,8 +33,10 @@ from .cute_nest_storage import reduces
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Any
 
     from .....autotuner.config_spec import ConfigSpec
+    from .....runtime.kernel import BoundKernel
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
@@ -101,11 +109,12 @@ _STAGE_SLACK_BYTES = 2048
 
 
 def _tiled_threads(features: int) -> list[int]:
-    """The whole-warp thread counts that tile ``features`` nearest to each of
-    ``_TILED_THREADS``, the smaller of two equally near."""
+    """The whole-warp thread counts that tile ``features``, two or more to a
+    thread, nearest to each of ``_TILED_THREADS``, the smaller of two equally
+    near."""
     counts = [
         threads
-        for threads in range(32, min(features, MAX_THREADS_PER_BLOCK) + 1, 32)
+        for threads in range(32, min(features - 1, MAX_THREADS_PER_BLOCK) + 1, 32)
         if features % threads == 0
     ]
     nearest: list[int] = []
@@ -163,6 +172,86 @@ def _tiled_entries(
     return entries
 
 
+def _balanced_entries(
+    features: int, vector: int
+) -> list[tuple[int, int, int, int, str]]:
+    """Staged entries for a row of any length, with about 16 and about 8
+    features per thread and a row group that fills the 16.
+
+    The threads are the power of two nearest to that many, from one warp up,
+    and take the row in 16-byte vectors, a short row of no power of two in
+    narrower ones; the last vectors, which they may not all have, are guarded.  On a B200 these were within 2% of the best of a
+    sweep for 96 features (32 threads, four rows), 128 (32, four), 1024 (64,
+    one), 4096 (256, one), 8192 (512, one) and 10000 (512, one) of LayerNorm's
+    backward. On shorter rows also try one narrower packet per thread
+    if the packets tile the row exactly across a full warp.
+    """
+    entries: list[tuple[int, int, int, int, str]] = []
+    if features <= 32:
+        # A thread has one feature, and no loop of lanes holds the row.
+        return entries
+    for lanes in (16, 8):
+        threads = min(
+            max(32, 1 << round(math.log2(max(1, features // lanes)))),
+            MAX_THREADS_PER_BLOCK,
+        )
+        # A row of no power of two is padded to the next one.  With packets no
+        # wider than a thread's part of that more threads have one, and the
+        # lowering proves them: 100 bf16 features over 32 threads take packets
+        # of 4.  On a B200 (rows of 40 to 120 features, a row and a column sum,
+        # four rows at a time) they were 1.03 to 2.9 times as fast as packets of
+        # 16 bytes.
+        padded = 1 << (features - 1).bit_length()
+        packet = vector if padded == features else min(vector, padded // threads)
+        held = -(-features // (threads * packet)) * packet
+        rows = next((rows for rows in (4, 2) if rows * held <= 16), 1)
+        entry = (32, threads, packet, rows, "pipelined")
+        if entry not in entries:
+            entries.append(entry)
+    # On a 64-feature bf16 row, _cute_resident_load_vector(..., 8)
+    # gives only eight threads work. Also try one vector per thread.
+    # For instance a chain of reductions can then emit:
+    #     x = _cute_resident_load_vector(resident_shared, ..., 2)
+    #     sums = _cute_resident_sums_disjoint(partials, 32, ...)
+    # Four such rows fit the same 16-feature budget, sharing the two
+    # barriers of a staged group. Keep the full packet first: a narrower
+    # load trades bandwidth per instruction for active threads.
+    width, tail = divmod(features, 32)
+    if not tail and width < vector and width & (width - 1) == 0:
+        entries.append((32, 32, width, 4, "pipelined"))
+    # A row group in flight per CTA instead of a stage: about as fast where a
+    # stage's shared memory leaves room for fewer CTAs.
+    entries.append((32, *entries[-1][1:3], 1, "resident"))
+    return entries
+
+
+def _stores_rows_apart(
+    env: CompileEnvironment, device_ir: DeviceIR, row_block: int
+) -> bool:
+    """Whether the row loop's stores index the row by its tile, so that the
+    lowering can prove the rows of a group apart (``_rows_apart``): not a
+    store that every row of a split repeats (``last[tile_s, :]``), nor one
+    through a computed index (``out[2 * (row // 2 % 48) + row % 2, :]``)."""
+    from ....device_ir import ForLoopGraphInfo
+
+    accesses = host_tensor_accesses(device_ir)
+    if accesses is None:
+        return False
+    tile = env.block_sizes[row_block].var
+    return all(
+        any(
+            isinstance(entry, torch.fx.Node)
+            and isinstance(size := entry.meta.get("val"), torch.SymInt)
+            and env.known_equal(size, tile)
+            for entry in cast("list[object]", node.args[1])
+        )
+        for info in device_ir.graphs
+        if isinstance(info, ForLoopGraphInfo) and row_block in info.block_ids
+        for graph, _name, node in accesses.stores
+        if graph == info.graph_id
+    )
+
+
 def _staged_rows(
     env: CompileEnvironment, device_ir: DeviceIR, features: int
 ) -> int | None:
@@ -208,25 +297,15 @@ def _row_tensors(device_ir: DeviceIR, features: int) -> list[torch.Tensor] | Non
 
 
 def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
-    """The features in 16 bytes of the rows the kernel loads, one async copy
-    or vector load: 4 of a 32-bit row, 8 of a 16-bit one.  ``None`` for rows
-    of any other element size, and when the rows' element sizes differ or
-    are unknown."""
-    sizes = {
-        tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()
-    }
-    if len(sizes) != 1:
-        return None
-    (size,) = sizes
+    """The features in 16 bytes of the widest rows the kernel loads, one
+    async copy or vector load: 4 of a 32-bit row, 8 of a 16-bit one.
+    ``None`` for rows of any other element size, and when the rows are
+    unknown."""
+    size = max(
+        (tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()),
+        default=0,
+    )
     return 16 // size if size in (2, 4) else None
-
-
-# The registers of an SM's file and the most one thread addresses, and those
-# a thread of a resident row uses beside its features' values (indices,
-# pointers, the row's scalars), as the rendered kernels show them.
-_REGISTER_FILE = 65536
-_THREAD_REGISTERS = 255
-_THREAD_REGISTER_OVERHEAD = 20
 
 
 def _feature_values(device_ir: DeviceIR, features: int) -> int | None:
@@ -239,7 +318,7 @@ def _feature_values(device_ir: DeviceIR, features: int) -> int | None:
 
     layer_norm_bwd holds five (two accumulators, the weight and two values
     of the row), rms_norm_bwd three, of an estimated four.  The estimate
-    places seeds only (``_spills``): the lowering takes any config.
+    places seeds only (``fits_thread_registers``): the lowering takes any config.
     """
     accesses = host_tensor_accesses(device_ir)
     if accesses is None:
@@ -256,18 +335,6 @@ def _feature_values(device_ir: DeviceIR, features: int) -> int | None:
     loaded = sum(wide(name) for name in accesses.loaded)
     stored = sum(wide(name) for name in {name for _, name, _ in accesses.stores})
     return loaded + max(0, stored - 1) if loaded else None
-
-
-def _spills(features: int, threads: int, values: int) -> bool:
-    """Whether ``values`` registers for each feature of a thread exceed what
-    one of ``threads`` threads has: its share of the SM's register file, at
-    most the 255 a thread addresses.  The rest goes to the thread's local
-    memory, and the row's passes run several times slower (rms_norm_bwd,
-    32768 fp32 features over 256 threads in coarse tiles of 32 rows: 2267 us
-    against 365 us reloading them)."""
-    return (features // threads) * values + _THREAD_REGISTER_OVERHEAD > min(
-        _THREAD_REGISTERS, _REGISTER_FILE // threads
-    )
 
 
 def _widest_threads(features: int, vector: int) -> int | None:
@@ -356,6 +423,59 @@ def _cta_rows(env: CompileEnvironment, plan: _ResidentPlan, coarse: int) -> int 
         return coarse
     rows = env.block_sizes[plan.row_block].size
     return env.size_hint(rows) if isinstance(rows, (int, torch.SymInt)) else None
+
+
+def _block_symbol(env: CompileEnvironment, block: int) -> sympy.Expr:
+    """The size that a value's dim along ``block`` has."""
+    size = env.block_sizes[block].var
+    return cast(
+        "sympy.Expr",
+        size._sympy_() if isinstance(size, torch.SymInt) else sympy.Integer(size),
+    )
+
+
+def _row_loop_loads(
+    env: CompileEnvironment, device_ir: DeviceIR, plan: _ResidentPlan
+) -> tuple[bool, bool]:
+    """Whether the row loop loads a value of the row's own (a mean, a scale)
+    that the lowering places: a floating-point one without the feature dim, at
+    an index that follows the row and that no load gives. And whether it loads
+    something for each row alike (a weight): at an index that does not follow
+    the row."""
+    from ....device_ir import ForLoopGraphInfo
+
+    features = _block_symbol(env, plan.reduction_block)
+    row = _block_symbol(env, plan.row_block)
+
+    def follows_row(value: object) -> bool:
+        if isinstance(value, torch.SymInt):
+            return value._sympy_() == row
+        return block_dims(value, row, None) > 0
+
+    own = repeated = False
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo) or plan.row_block not in (
+            info.block_ids
+        ):
+            continue
+        for node in info.graph.nodes:
+            value = node.meta.get("val")
+            if (
+                node.target is not language_load
+                or not isinstance(tensor := node.args[0], torch.fx.Node)
+                or tensor.target is not _tracing_ops._host_tensor
+                or not isinstance(value, torch.Tensor)
+                or value.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+            ):
+                continue
+            index = inputs(node) - {node}
+            if any(entry.target is language_load for entry in index):
+                continue
+            if not any(follows_row(entry.meta.get("val")) for entry in index):
+                repeated = True
+            elif not block_dims(value, features, plan.features):
+                own = True
+    return own, repeated
 
 
 class CuteResidentReductionHeuristic(AutotunerHeuristic):
@@ -455,6 +575,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             return frozenset()
         spec = env.config_spec
         spec.cute_resident_reduction_blocks.add(plan.reduction_block)
+        own, repeated = _row_loop_loads(env, device_ir, plan)
+        spec.cute_resident_row_values |= own
+        spec.cute_resident_repeated_loads |= repeated
         if _plan_blocks(spec, plan) and not _rows_subdivide_coarse(spec, plan):
             # One coarse index per CTA is the only coarse tile the resident
             # lowering schedules in this form (``_coarse_tile``), below the
@@ -484,18 +607,15 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         """What the device IR shows of the stores and carries the resident
         lowering proves whatever the config (``resident_reductions._plan``):
 
-        * The row loop holds exactly one store.  The lowering rematerializes
-          one row output per row: a row loop that stores two tensors (an
-          fp32 and a bf16 gradient, a row's two sums) or none is declined.
-        * Every store of the kernel, the row's and those after its loop,
-          writes a slice of features: a row sum stored once per row has no
-          feature vector to rematerialize.
+        * Every store after the row loop writes a slice of features: a carry
+          is one value for each of them.
         * Every stored tensor is proven apart from every loaded one and
-          from the tensor of every other store (two partials stored into
-          the halves of one workspace are not), by the storage rule the
-          lowering applies (``cute_nest_storage.proven_apart``).
-        * No value the row loop carries is computed from a reduction along
-          the row: the schedule moves the reductions against the carries.
+          from the tensor of every other store, by the storage rule the
+          lowering applies (``cute_nest_storage.proven_apart``), or the two
+          stores follow the row loop and write different slices of one
+          tensor (two partials in the halves of one workspace).
+        * No tensor holds 8-bit floats, whose loads and conversions are
+          helper calls that the lowering does not know.
 
         Where one of them fails every seed of the resident families ends in
         "resident reduction could not prove rectangular independent FP32
@@ -505,46 +625,51 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         from ....device_ir import ForLoopGraphInfo
 
         accesses = host_tensor_accesses(device_ir)
-        if accesses is None:
+        if accesses is None or any(
+            tensor.is_floating_point() and tensor.dtype.itemsize == 1
+            for tensor in accesses.tensors.values()
+        ):
             return False
-        rows = [
-            info
+        row_graphs = {
+            info.graph_id
             for info in device_ir.graphs
             if isinstance(info, ForLoopGraphInfo) and plan.row_block in info.block_ids
-        ]
-        row_graphs = {info.graph_id for info in rows}
-        stored = [name for _graph, name, _node in accesses.stores]
-        if sum(
-            graph in row_graphs for graph, _name, _node in accesses.stores
-        ) != 1 or not all(
-            any(isinstance(entry, slice) for entry in cast("list", node.args[1]))
-            for _graph, _name, node in accesses.stores
+        }
+        if not all(
+            graph in row_graphs
+            or any(isinstance(entry, slice) for entry in cast("list", node.args[1]))
+            for graph, _name, node in accesses.stores
         ):
             return False
-        # No tensor is apart from itself: two stores of one fail here.
         apart = proven_apart(env, device_ir, accesses.tensors)
-        if apart is None or not all(
-            frozenset(pair) in apart
-            for pair in (
-                *itertools.product(accesses.loaded, stored),
-                *itertools.combinations(stored, 2),
-            )
-        ):
+        if apart is None:
             return False
-        feature = env.block_sizes[plan.reduction_block].symbol()
-        for info in rows:
-            nodes = list(info.graph.nodes)
-            reductions = {
-                node for node in nodes if reduces(node, feature, plan.features)
-            }
-            if any(
-                isinstance(value, torch.fx.Node) and inputs(value) & reductions
-                for node in nodes
-                if node.op == "output"
-                for value in cast("list[object]", node.args[0])
-            ):
-                return False
-        return True
+
+        def halves(left: tuple, right: tuple) -> bool:
+            """Whether two stores after the row loop take different elements
+            of a dim that both index with an integer."""
+            one, other = (
+                cast("list[object]", node.args[1]) for node in (left[2], right[2])
+            )
+            return (
+                not {left[0], right[0]} & row_graphs
+                and len(one) == len(other)
+                and any(
+                    isinstance(a, int) and isinstance(b, int) and a != b
+                    for a, b in zip(one, other, strict=True)
+                )
+            )
+
+        return all(
+            frozenset((loaded, stored)) in apart
+            for loaded in accesses.loaded
+            for _graph, stored, _node in accesses.stores
+        ) and all(
+            halves(left, right)
+            if left[1] == right[1]
+            else frozenset((left[1], right[1])) in apart
+            for left, right in itertools.combinations(accesses.stores, 2)
+        )
 
     @classmethod
     def _seeds_resident(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -587,6 +712,91 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         if plan is None or not cls._admits_rows(env, device_ir, plan):
             return None
         return cls._seed_configs(env, device_ir, with_vector_rows=True)
+
+    @classmethod
+    def promote_for_column_carry(
+        cls, bound: BoundKernel[Any], args: tuple[object, ...]
+    ) -> None:
+        """Prefer a resident row when a row sum shares a loop with a
+        per-column carry. With ``out[i, j] = row.sum(-1)`` and
+        ``acc += row.sum(1)``, the scalar default can lower to
+            for lane in range(768):
+                for tile_j in range(...): ...  # update a column
+            for tile_j in range(...):
+                for lane in range(768): ...  # sum the row
+        This leaves two threads per row. With the resident seed a block
+        covers one row, loading packets once for both sums. It can also
+        use the whole row sum in ``acc += (row - row.sum(-1, True)).sum(1)``,
+        where the scalar interchange would add a partial sum and refuses.
+
+        A staged copy from a strided row can fail the lowering's proof.
+        Try seeds on static bindings only, so a probe cannot specialize
+        dynamic sizes, and keep the ordinary default if none renders.
+        """
+        from ....device_ir import ForLoopGraphInfo
+        from ....device_ir import ReductionLoopGraphInfo
+
+        spec = bound.config_spec
+        if (
+            not spec.cute_resident_reduction_blocks
+            or cls.name not in spec.autotuner_heuristics
+            or spec.compiler_default_config is not None
+            or not bound.settings.static_shapes
+            or bound.kernel._selects_given_config()
+            or bound.settings.autotune_config_overrides
+            or bound.env.process_group_name is not None
+        ):
+            return
+        # The plan already establishes the row sum. Look for the column
+        # dimension on a value carried out of the row loop, not on stores.
+        assert bound.host_function is not None
+        (block_id,) = spec.cute_resident_reduction_blocks
+        env = bound.env
+        block = env.block_sizes[block_id]
+        symbol, size = block.symbol(), int(block.numel)
+        if not any(
+            block_dims(node.meta.get("val"), symbol, size)
+            for info in bound.host_function.device_ir.graphs
+            if isinstance(info, ForLoopGraphInfo)
+            # A rolled sum returns the sum itself, not the row loop's carry.
+            and not isinstance(info, ReductionLoopGraphInfo)
+            for node in info.graph.output_node().all_input_nodes
+        ):
+            return
+        # A cached bind records its storage facts after this hook. Without
+        # the alignment of x, even a contiguous x[i, j, :] loses every
+        # staged seed: the lowering cannot prove its async copies aligned.
+        saved = env.bound_runtime_input_specialization_results
+        facts = env.codegen_facts()
+        try:
+            if not saved:
+                env.snapshot_runtime_input_specialization_results(
+                    dict(zip(bound.kernel.signature.parameters, args, strict=False))
+                )
+            spec.compiler_default_config = cls._first_renderable_default(bound)
+        except Exception:
+            # A probe is optional, like seed generation: never turn a
+            # render error into a bind error for every config.
+            log.debug("Could not probe the resident default", exc_info=True)
+        finally:
+            env.bound_runtime_input_specialization_results = saved
+            env.restore_codegen_facts(facts)
+
+    @staticmethod
+    def _first_renderable_default(bound: BoundKernel[Any]) -> Config | None:
+        spec = bound.config_spec
+        for seed in spec.compiler_seed_configs:
+            if seed.get("cute_reduction_schedule") not in ("resident", "pipelined"):
+                continue
+            spec.compiler_default_config = seed
+            try:
+                bound.to_code(spec.default_config())
+                return seed
+            except (exc.BackendUnsupported, exc.InvalidConfig):
+                continue
+            finally:
+                spec.compiler_default_config = None
+        return None
 
     @classmethod
     def _seed_configs(
@@ -657,36 +867,72 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 if entry not in lattice:
                     lattice.append(entry)
         scheduled = []
+        staged_rows = _staged_rows(env, device_ir, plan.features)
+        # A row group stores its rows without a barrier between them, and one
+        # warp without a stage passes none between two groups.
+        grouped = _stores_rows_apart(env, device_ir, plan.row_block)
+
+        def ordered(threads: int, schedule: str) -> bool:
+            """Whether a group of one row of the layout keeps the order of
+            rows that store over each other."""
+            return grouped or schedule == "pipelined" or threads > 32
+
         for coarse, threads, vector, rows, schedule, fit in lattice:
             cta_rows = _cta_rows(env, plan, coarse) if fit else None
             # The rows past a CTA's would only take masked staging; a split
             # of no rows still takes a group of one.
             group = rows if cta_rows is None else max(1, min(rows, cta_rows))
+            if with_vector_rows:
+                # (the lattice's own list keeps its groups: its one-row
+                # entries are the ones to deepen)
+                if not grouped:
+                    group = 1
+                if schedule == "pipelined" and staged_rows is not None:
+                    # A stage holds the group that runs and the one fetched
+                    # ahead of it: the lowering refuses a larger group's.
+                    while group > 1 and 2 * group > staged_rows:
+                        group //= 2
+                    if 2 * group > staged_rows:
+                        continue
             entry = (_coarse_tile(spec, plan, coarse), threads, vector, group, schedule)
-            if entry not in scheduled:
+            if entry not in scheduled and ordered(threads, schedule):
                 scheduled.append(entry)
         if with_vector_rows and _packet_vector(device_ir, plan.features) == 4:
             # The lattice's and the vector rows' 8-wide vectors are 16 bytes
             # of a 16-bit row.  A 32-bit row's are 4-wide, which ran it a
             # third faster (4096 fp32 features over 256 threads: 34.3 us
             # against 45.5 us): the same entries with them, after the
-            # existing ones, which keep their rank.  A 32-bit row is twice
-            # the bytes, so a staged twin takes the largest row group, of
-            # its entry's halved down to one, whose two slots the shared
-            # memory holds (8192 fp32 features: one row), and none when not
-            # even one row's do.
-            staged_rows = _staged_rows(env, device_ir, plan.features)
+            # existing ones, which keep their rank.
             for coarse, threads, vector, rows, schedule in tuple(scheduled):
                 if vector != 8:
                     continue
-                if schedule == "pipelined" and staged_rows is not None:
-                    while rows > 1 and 2 * rows > staged_rows:
-                        rows //= 2
+                twin = (coarse, threads, 4, rows, schedule)
+                if twin not in scheduled:
+                    scheduled.append(twin)
+        packet = _packet_vector(device_ir, plan.features) or 4
+        if with_vector_rows and all(entry[2] < packet for entry in scheduled):
+            # No entry so far takes the row in 16-byte vectors.
+            for coarse, threads, vector, rows, schedule in _balanced_entries(
+                plan.features, packet
+            ):
+                cta_rows = _cta_rows(env, plan, coarse)
+                if cta_rows is not None:
+                    rows = max(1, min(rows, cta_rows))
+                if not grouped:
+                    rows = 1
+                if staged_rows is not None:
+                    rows = min(rows, max(1, staged_rows // 2))
                     if 2 * rows > staged_rows:
-                        continue
-                packet = (coarse, threads, 4, rows, schedule)
-                if packet not in scheduled:
-                    scheduled.append(packet)
+                        schedule = "resident"
+                entry = (
+                    _coarse_tile(spec, plan, coarse),
+                    threads,
+                    vector,
+                    rows,
+                    schedule,
+                )
+                if entry not in scheduled and ordered(threads, schedule):
+                    scheduled.append(entry)
         # The same layouts with the row's second pass reading the row again
         # instead of holding its values in registers
         # (``cute_reduction_reloads`` "gmem"), where an estimate says that
@@ -701,10 +947,8 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         reloaded: list[tuple[int, int, int, int, str]] = []
         values = _feature_values(device_ir, plan.features) if with_vector_rows else None
         if values is not None:
-            staged_rows = _staged_rows(env, device_ir, plan.features)
-            packet = _packet_vector(device_ir, plan.features) or 4
             for coarse, threads, vector, rows, schedule in scheduled:
-                if not _spills(plan.features, threads, values):
+                if fits_thread_registers(plan.features // threads * values, threads):
                     continue
                 if schedule == "pipelined":
                     # Two slots of ``rows``: no twin of a stage that the
@@ -714,7 +958,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     twin = (coarse, threads, vector, rows, schedule)
                 else:
                     widest = _widest_threads(plan.features, packet)
-                    if widest is None:
+                    if widest is None or not ordered(widest, schedule):
                         continue
                     twin = (coarse, widest, packet, rows, schedule)
                 if twin not in reloaded:
@@ -755,6 +999,18 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     pid_type="flat",
                 )
             )
+            if spec.cute_resident_repeated_loads:
+                # Once per block: RMSNorm's backward on a B200, fp32, 4096
+                # features over 128 threads: 36.6 us against 59.5 us with a load
+                # per row.  Not always faster (256 features over 32 threads, four
+                # rows at a time: 46.2 us against 39.7 us), so the search has both.
+                seeds[-1].config["cute_reduction_repeated_loads"] = "block"
+            if schedule == "pipelined" and spec.cute_resident_row_values:
+                # A two-slot stage is one row group ahead, often too short
+                # for one thread's copy of the rows' own values (LayerNorm's
+                # backward, 12800 bf16 features: 71.0 us, against 63.5 us with
+                # every thread's load ahead into registers).
+                seeds[-1].config["cute_reduction_row_values"] = "register"
         return seeds or None
 
     @classmethod
@@ -765,10 +1021,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         summation tree fits, in order: the tree pairs complete subtrees of a
         thread's lanes (``resident_reductions._local_tree_update``), a power
         of two of them.  A row whose length is no power of two also has
-        thread counts that tile it otherwise (2560 features: 128 threads of
-        20 lanes), which the lowering refuses with the tree.  A seed whose
-        threads do not tile the row is none of this family's: it keeps the
-        tree it was offered before.
+        thread counts that hold it otherwise (2560 features: 128 threads of
+        20 lanes, 256 threads of three 4-wide vectors, the last of them in
+        half of the threads), which the lowering refuses with the tree.
         """
         plan = cls._plan(env, device_ir)
         result = []
@@ -779,6 +1034,19 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             ):
                 continue
             counts = seed.config.get("num_threads")
+            widths = seed.config.get("cute_vector_widths")
+            vector = next(
+                (
+                    width
+                    for item, width in zip(
+                        env.config_spec.cute_vector_widths,
+                        widths if isinstance(widths, list) else (),
+                        strict=False,
+                    )
+                    if plan is not None and item.block_id == plan.reduction_block
+                ),
+                1,
+            )
             threads = (
                 [
                     count
@@ -795,10 +1063,9 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 and len(threads) == 1
                 and isinstance(threads[0], int)
                 and threads[0] > 0
-                and plan.features % threads[0] == 0
             ):
                 lanes = plan.features // threads[0]
-                if lanes & (lanes - 1):
+                if plan.features % (threads[0] * vector) or lanes & (lanes - 1):
                     continue
             result.append(seed)
         return result
@@ -839,6 +1106,15 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             if item.block_id == plan.coarse_block
         )
         result = []
+        staged_rows = _staged_rows(env, device_ir, plan.features)
+        grouped = _stores_rows_apart(env, device_ir, plan.row_block)
+
+        def staged(rows: int) -> bool:
+            """Whether the shared memory holds four slots of ``rows``."""
+            return staged_rows is None or 4 * rows <= staged_rows
+
+        if not staged(1):
+            return []
         # The lattice's seeds alone: the 8-wide entries' one-row twins (an
         # occupancy tile of one row) are not its one-row pipeline seeds, and
         # keep their prefetch.
@@ -866,8 +1142,12 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             # SIMT has no PID search coordinate here. Omission already means
             # flat; keeping an explicit key would not survive strict transfer.
             values.pop("pid_type")
+            # Three groups ahead the copies are done in time, and the registers
+            # would shift three groups of values (RMSNorm's backward, 4096
+            # fp32 features: 24.8 us, against 23.8 us from the stage).
+            values.pop("cute_reduction_row_values", None)
             variants = [values]
-            if depth_blocks[plan.coarse_block] == 4:
+            if depth_blocks[plan.coarse_block] == 4 and grouped and staged(4):
                 # A four-row occupancy tile fills the four-deep ring as one
                 # group: also hold the whole tile resident at once.
                 variants.append(values | {"cute_reduction_group_rows": 4})
@@ -947,6 +1227,79 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         return _with_host_sums(spec, values)
 
     @classmethod
+    def output_is_product(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        """Whether the row's last sweep ends in its one store, of an fp32
+        product (or of one converted to the output's dtype): what the packed
+        row output needs (``resident_reductions._terminal_output_product``)."""
+        from ....device_ir import ForLoopGraphInfo
+
+        plan = cls._plan(env, device_ir)
+        accesses = host_tensor_accesses(device_ir)
+        if plan is None or accesses is None:
+            return False
+        rows = [
+            info
+            for info in device_ir.graphs
+            if isinstance(info, ForLoopGraphInfo) and plan.row_block in info.block_ids
+        ]
+        stores = [
+            node
+            for info in rows
+            for graph, _name, node in accesses.stores
+            if graph == info.graph_id
+        ]
+        if len(rows) != 1 or len(stores) != 1:
+            return False
+        (store,) = stores
+        value = store.args[2]
+        conversions = []
+        while (
+            isinstance(value, torch.fx.Node)
+            and value.target is torch.ops.prims.convert_element_type.default
+            and value.args[1] in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            conversions.append(value)
+            value = value.args[0]
+        symbol = _block_symbol(env, plan.reduction_block)
+        if (
+            not isinstance(value, torch.fx.Node)
+            or value.target is not torch.ops.aten.mul.Tensor
+            or not all(
+                isinstance(factor, torch.fx.Node)
+                and isinstance(tensor := factor.meta.get("val"), torch.Tensor)
+                and tensor.dtype == torch.float32
+                for factor in (value, *value.args)
+            )
+        ):
+            return False
+        # The sweep that a node runs in (one behind the last sum that it
+        # reads), and whether its value differs between the features.
+        sweeps: dict[torch.fx.Node, int] = {}
+        varying: set[torch.fx.Node] = set()
+        order = [*rows[0].graph.nodes]
+        for node in order:
+            reads = node.all_input_nodes
+            sums = {read for read in reads if reduces(read, symbol, plan.features)}
+            sweeps[node] = max(
+                (sweeps[read] + (read in sums) for read in reads), default=0
+            )
+            if (
+                node.target is language_load
+                and block_dims(node.meta.get("val"), symbol, plan.features)
+            ) or varying & {*reads} - sums:
+                varying.add(node)
+        # Behind the product, its sweep converts and stores it.
+        ahead = {*order[: order.index(value) + 1], *conversions}
+        return value in varying and all(
+            sweeps[node] < sweeps[store]
+            or sweeps[node] == sweeps[store]
+            and node in ahead
+            for node in order
+            if node.op == "call_function"
+            and isinstance(node.meta.get("val"), torch.Tensor)
+        )
+
+    @classmethod
     def serial_output_carrier(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
@@ -957,7 +1310,15 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         and the terminal product. This carrier never replaces an old seed.
         """
         plan = cls._plan(env, device_ir)
-        if plan is None or not cls._admits_rows(env, device_ir, plan):
+        if (
+            plan is None
+            or not cls._admits_rows(env, device_ir, plan)
+            or not _stores_rows_apart(env, device_ir, plan.row_block)
+        ):
+            return None
+        # Two slots of its groups of three rows.
+        staged_rows = _staged_rows(env, device_ir, plan.features)
+        if staged_rows is not None and staged_rows < 6:
             return None
         spec = env.config_spec
         if (

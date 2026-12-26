@@ -47,7 +47,11 @@ reader left, and the scheduler drops it.
 
 The values do not change: the pad computes the ops that stored z, in the
 same order on the same inputs, and is stored, and the transposes copy it.
-Declines (the pads then read the stored value, as before): a value that
+A pointwise value that is still inline needs no such copy. Keep its plain
+pad pointwise like its transposes, so one kernel can store all the layouts
+from a single computation rather than writing the fill separately.
+
+The recomputation into a stored pad declines for a value that
 another op than the pads reads; pads that are not one pad and its transposes
 (other paddings, other fills, a fill of the other sign, permutations); a
 value Inductor did not store, or stored for another reason (a reduction, an
@@ -56,8 +60,9 @@ into by its own lowering (scatter); a value an op writes in place
 (index_put_), or an op from it to a pad with effects or a higher-order op (a
 user Triton kernel's write in place); a value whose inputs, or a pad,
 something wrote into before the pads lower, through any buffer sharing their
-storage (V.graph.mutated_buffers). (Sizes are constants: helion.inductor
-fails the compile of a symbolic one.) The group decides once, at whichever
+storage (V.graph.mutated_buffers). The pad widths and fill must be positional
+constants, not keyword arguments or FX inputs such as symbolic widths.
+The group decides once, at whichever
 pad Inductor lowers first, so that it never declines at one pad and fires at
 another (which would compute the value twice), and its pad is never padded
 in place (config.inplace_padding, for a pad only a matmul reads), which
@@ -132,7 +137,7 @@ def _reads_only_input(user: torch.fx.Node, node: torch.fx.Node) -> bool:
 
 def _pad_args(pad: torch.fx.Node) -> tuple[list[tuple[int, int]], object]:
     """The (low, high) padding of each dim of the input of `pad`, a
-    constant_pad_nd of constant sizes (_view_args()), outermost first, and
+    constant_pad_nd with positional constants (TransposedPads.find), outermost first, and
     its fill."""
     ints = cast("list[int]", pad.args[1])
     value = pad.args[2] if len(pad.args) > 2 else 0
@@ -159,8 +164,8 @@ class TransposedPads:
     def find(node: torch.fx.Node) -> TransposedPads | None:
         """The TransposedPads that the pad `node` belongs to, when every op
         that reads its value (and the views of it) is that pad or one of its
-        transposes, and no op between the value and them writes into a
-        tensor; None otherwise."""
+        transposes, the pad widths and fill are positional constants, and
+        no op between the value and them writes into a tensor; None otherwise."""
         base = cast("torch.fx.Node", node.args[0])
         if base.op == "call_function" and base.target is PERMUTE:
             base = cast("torch.fx.Node", base.args[0])
@@ -188,6 +193,14 @@ class TransposedPads:
         if len(pads) != 1 or not permuted:
             return None
         (pad,) = pads
+        # Both paths replay the pad's FX arguments, not the lowered ones.
+        # In pad(z, [0, w]) and pad(z.t(), [0, 0, 0, w]), w can be an
+        # FX placeholder. Replaying it builds size + Node (TypeError)
+        # instead of size + Symbol. Leave such pads to Inductor, including
+        # when it visits the transpose first. _pad_args needs positional
+        # widths and fill, too: a keyword fill would be mistaken for zero.
+        if any(p.kwargs or len(p.all_input_nodes) != 1 for p in (pad, *permuted)):
+            return None
         pairs, value = _pad_args(pad)
         for pad_t, perm in permuted.items():
             found_t = _pad_args(pad_t)
@@ -354,13 +367,12 @@ def _pad_of_value(
 
 
 def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> object:
-    """The lowering of the pad V.graph.current_node lowers, with
-    cuda_backend "helion" on a CUDA device, when it belongs to
-    TransposedPads.find() and Inductor stored the value it pads: the pad of
-    the value recomputed, through `replaced` (the lowering of
-    aten.constant_pad_nd this one replaced, a user's) or, where that returns
-    None, Inductor's, and stored (a pad other than one right pad comes back
-    unrealized), or the copy of its transpose; None otherwise."""
+    """Lower a group from TransposedPads.find() with Helion on CUDA.
+
+    For a stored pointwise value recompute it into a pad and copy the
+    transposes. For an inline one keep the plain pad pointwise too. Use a
+    user's replaced lowering before Inductor's. Return None to decline.
+    """
     node = V.graph.current_node
     if not (
         inductor_config.cuda_backend == "helion"
@@ -381,6 +393,27 @@ def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> obj
         lowered[pads.pad] = _pad_of_value(x, pads, replaced)
     padded = lowered[pads.pad]
     if padded is None:
+        # For z = -x with x shaped [m, 4], F.pad(z, (0, 4)) and
+        # F.pad(z.T, (0, 0, 0, 4)), pad-as-cat normally writes -x and
+        # the fill into separate slices. The transpose reads -x back:
+        #     for y, x in hl.tile([m, 4]): ...  # -x
+        #     for y, x in hl.tile([m, 4]): ...  # fill
+        #     for y, x in hl.tile([8, m]): ...  # transposed pad
+        # Keep both pads pointwise. The scheduler can then emit both
+        # stores from the same masked value, with out1 transposed:
+        #     for y, x in hl.tile([8, m]):
+        #         out0[y, x] = tmp
+        #         out1[y, x] = tmp
+        storage = x.data.unwrap_view() if isinstance(x.data, ir.BaseView) else x.data
+        if (
+            replaced is None
+            and isinstance(storage, ir.StorageBox)
+            and type(storage.data) is ir.Pointwise
+        ):
+            with inductor_config.patch(force_pointwise_cat=True, inplace_padding=False):
+                return inductor_lowering.lowerings[PAD](
+                    x, *node.args[1:], **node.kwargs
+                )
         return None
     if node is pads.pad:
         return padded
@@ -393,13 +426,26 @@ def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> obj
 
 def lowering_of_pads(replaced: Callable[..., Any] | None) -> Callable[..., Any]:
     """The user lowering of aten.constant_pad_nd: transposed_pad(), else
-    the replaced entry (a user's lowering, or None for Inductor's)."""
+    the replaced entry, else Inductor's (translate ATen's keyword arguments
+    for Helion on CUDA)."""
 
     def lowering(x: object, *args: object, **kwargs: object) -> object:
         out = transposed_pad(x, replaced)
         if out is None and replaced is not None:
-            # A user's lowering, else never asked: Inductor's would pad.
             out = replaced(x, *args, **kwargs)
+        if (
+            out is None
+            and ("pad" in kwargs or "value" in kwargs)
+            and inductor_config.cuda_backend == "helion"
+            and isinstance(x, ir.TensorBox)
+            and (device := x.get_device()) is not None
+            and device.type == "cuda"
+        ):
+            # ATen names them pad and value, Inductor padding and fill_value.
+            # After the user's lowering declines constant_pad_nd(x, pad=[0, 3]),
+            # forwarding kwargs would raise TypeError: unexpected keyword 'pad'.
+            padding = args[0] if args else kwargs["pad"]
+            return inductor_lowering.lowerings[PAD](x, padding, kwargs.get("value", 0))
         return out
 
     return lowering

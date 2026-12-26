@@ -6,16 +6,18 @@ import torch
 from torch.fx import Node
 
 from ....language._tracing_ops import _mask_to
+from ....language._tracing_ops import _new_var
+from ....language.creation_ops import full
 from ....language.view_ops import subscript
 from ...utils import is_full_slice
 
 
 def explicitly_replicated_axis(node: Node, dim: int) -> bool:
-    """Whether ``dim`` comes from an explicit singleton expansion.
+    """Whether ``dim`` comes from a singleton expansion or a scalar fill.
 
-    Only coordinate-preserving pointwise operations and singleton-only views
-    are transparent. In particular, a reshape of distributed source axes is
-    not a replication proof, nor is an unrelated reduction with the same size.
+    Copies, permutations, pointwise operations and singleton-only views can
+    preserve the proof. A reshape of distributed source axes is not a
+    replication proof, nor is an unrelated reduction with the same size.
     """
 
     # Postorder over the FX DAG keeps both work and Python stack depth bounded.
@@ -51,14 +53,36 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
     ):
         return False
     dim %= value.ndim
+    if node.target in (torch.ops.aten.full.default, full):
+        # full([i, 8], x[0]) emits one scalar load, just as a literal fill
+        # emits one constant. Neither indexes the eight copies.
+        return True
     if not node.args or not isinstance(node.args[0], Node):
         return False
     source = node.args[0]
     source_value = source.meta.get("val")
     if not isinstance(source_value, torch.Tensor):
         return False
-    if node.target is _mask_to:
+    if node.target in (_mask_to, _new_var):
         return ((source, dim),)
+    # A permutation moves the broadcast dim, not the scalar it holds.
+    # expand(m, 8).permute(1, 0).sum(0) still needs eight lanes per m.
+    if node.target is torch.ops.aten.permute.default:
+        order = node.args[1]
+        if not isinstance(order, (list, tuple)):
+            return False
+        axis = order[dim]
+        if not isinstance(axis, int):
+            return False
+        return ((source, axis % value.ndim),)
+    if node.target is torch.ops.aten.transpose.int:
+        left, right = node.args[1:]
+        if not isinstance(left, int) or not isinstance(right, int):
+            return False
+        left, right = left % value.ndim, right % value.ndim
+        return ((source, {left: right, right: left}.get(dim, dim)),)
+    if node.target is torch.ops.aten.t.default:
+        return ((source, value.ndim - 1 - dim),)
     if node.target is subscript:
         indices = node.args[1]
         if not isinstance(indices, (list, tuple)) or not all(
@@ -95,11 +119,18 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         torch.Tag.pointwise not in node.target.tags
     ):
         return False
-    inputs = [
-        arg
-        for arg in node.all_input_nodes
-        if isinstance(arg.meta.get("val"), torch.Tensor)
-    ]
-    if not inputs or any(arg.meta["val"].shape != value.shape for arg in inputs):
-        return False
-    return tuple((arg, dim) for arg in inputs)
+    # In x[:, None].expand(m, 8) + y[:, None], the add broadcasts y
+    # implicitly. Neither load indexes the eight lanes, but the generated
+    # warp_reduction_sum(..., threads_in_group=8) still consumes all eight.
+    inputs: list[tuple[Node, int]] = []
+    for arg in node.all_input_nodes:
+        tensor = arg.meta.get("val")
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        axis = dim - (value.ndim - tensor.ndim)
+        if axis < 0 or tensor.shape[axis] == 1:
+            continue
+        if tensor.shape[axis] != value.shape[dim]:
+            return False
+        inputs.append((arg, axis))
+    return tuple(inputs) if inputs else False
