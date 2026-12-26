@@ -137,6 +137,8 @@ class CuteSearchFacts:
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
 
+    # None until asked; (None,) if no seed rendered for this binding.
+    unsearched_seed: tuple[Config | None] | None = None
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.
@@ -320,6 +322,20 @@ class CuteCodegenState:
     # reduction dim of its padded size (``cute_padded_range_reduction_block``);
     # a load or store over it masks the lanes past its length.
     padded_range_blocks: dict[Node, int] = dataclasses.field(default_factory=dict)
+    # A range on a reduction of its own length gets the block's mask,
+    # unlike one on a reduction of its padded length. A gather can still
+    # have the padded shape and hide that block from its consumers.
+    masked_range_blocks: dict[Node, int] = dataclasses.field(default_factory=dict)
+    # Index or update value -> dim -> masked range block. Multiple atomics
+    # can share a gather, and each asks for its covered axes more than once.
+    masked_range_dims: dict[Node, dict[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    # Each atomic asks for its covered axes, lane masks and pointer form.
+    # Trace its index back to its range bindings once for all three.
+    padded_atomic_ranges: dict[Node, dict[Node, int]] = dataclasses.field(
+        default_factory=dict
+    )
     # Stack of ``(if_node_id, branch_side)`` entries describing the
     # mutually-exclusive control-flow branch the current codegen is inside.
     # ``branch_side`` is 0 for the ``if`` body and 1 for the ``else`` body of
@@ -786,6 +802,8 @@ class CuteLaneState:
     # Original schedule induction variables. Rewrite their Int64 ranges only
     # after the footprint and vector-tail passes have seen the logical loop.
     wide_pid_loops: set[str] = dataclasses.field(default_factory=set)
+    # Static axes of the shared tile dispatch, computed once for all roots.
+    sibling_grid_axes: frozenset[int] | None = None
     # Physical (axis, thread extent) for grid index/base assignments.
     # The launcher consults only names that survive final AST lowering;
     # this does not depend on blocked/strided index-expression spelling.
