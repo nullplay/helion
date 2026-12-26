@@ -25,6 +25,7 @@ from ..ast_read_writes import ReadWrites
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import deep_clone
+from ._ast_pass_utils import live_in
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import substitute_names
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
@@ -102,10 +103,10 @@ def _range_size(loop: ast.For, constants: Mapping[str, object]) -> int | None:
     return len(range(start, stop, step))
 
 
-def _float_zero(node: ast.expr) -> bool:
+def _float_zero(node: ast.expr, dtype: str = "cutlass.Float32") -> bool:
     return (
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "cutlass.Float32"
+        and ast.unparse(node.func) == dtype
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and type(node.args[0].value) in (int, float)
@@ -352,6 +353,14 @@ class _PacketReductions:
         """``ReadWrites`` read counts of the body as the rolled matcher saw it."""
         return ReadWrites.from_ast(ast.Module(body=self.body, type_ignores=[])).reads
 
+    @cached_property
+    def rolled_live_ins(self) -> set[str]:
+        # Two sweeps can both spell ``for lane in range(2)``. A read
+        # inside the second sweep sees its own lane, not the first's.
+        # A ``use(lane)`` after the first sweep would need the removed
+        # binding: decline if any statement can read an incoming lane.
+        return {name for stmt in self.body for name in live_in([stmt], ())}
+
     def fresh(self, suffix: str) -> str:
         while True:
             value = f"{self.prefix}_{suffix}_{self.counter}"
@@ -388,11 +397,15 @@ class _PacketReductions:
         return result
 
     def combine(
-        self, accumulator: str, partials: list[str], traversal: ast.stmt
+        self,
+        accumulator: str,
+        partials: list[str],
+        traversal: ast.stmt,
+        dtype: str = "cutlass.Float32",
     ) -> list[ast.stmt]:
         """Zeroed partials, the expanded traversal, a butterfly join of the
         partials and the final assignment back to the accumulator."""
-        result = [self.statement(f"{name} = cutlass.Float32(0)") for name in partials]
+        result = [self.statement(f"{name} = {dtype}(0)") for name in partials]
         result.append(traversal)
         # Butterfly halves give (0+2)+(1+3) for a four-lane vector.
         while len(partials) > 1:
@@ -693,7 +706,10 @@ class _PacketReductions:
         return self.combine(accumulator, partials, transformed)
 
     def split_rolled(self, init: ast.stmt, outer: ast.For) -> list[ast.stmt] | None:
-        """Split the innermost ``range_constexpr`` traversal of a rolled nest.
+        """Split a constant-width inner traversal of a rolled nest.
+
+        Vector packets use ``range_constexpr``. A pair of scalar fp64
+        loads has no vector packet; the same two iterations use ``range``.
 
         Unlike ``split`` this admits any wrapper depth and only proven
         relocatable assignments (loads included) around the one accumulator
@@ -704,9 +720,11 @@ class _PacketReductions:
             isinstance(init, ast.Assign)
             and len(init.targets) == 1
             and isinstance(init.targets[0], ast.Name)
-            and _float_zero(init.value)
             and not outer.orelse
         ):
+            return None
+        double = _float_zero(init.value, "cutlass.Float64")
+        if not double and not _float_zero(init.value):
             return None
         accumulator = init.targets[0].id
         updates: list[ast.Assign] = []
@@ -754,7 +772,10 @@ class _PacketReductions:
             inner is not outer
             and isinstance(inner.target, ast.Name)
             and isinstance(iterator, ast.Call)
-            and ast.unparse(iterator.func) == "cutlass.range_constexpr"
+            and (
+                ast.unparse(iterator.func) == "cutlass.range_constexpr"
+                or (double and ast.unparse(iterator.func) == "range")
+            )
             and len(iterator.args) == 1
             and isinstance(iterator.args[0], ast.Constant)
             and iterator.args[0].value in (2, 4, 8)
@@ -762,9 +783,14 @@ class _PacketReductions:
             return None
         width = iterator.args[0].value
         inner_reads = ReadWrites.from_ast(inner).reads[inner.target.id]
-        if self.rolled_reads[inner.target.id] != inner_reads:
+        outer_reads = ReadWrites.from_ast(outer).reads
+        if self.rolled_reads[inner.target.id] != inner_reads and (
+            not double
+            or outer_reads[inner.target.id] != inner_reads
+            or inner.target.id in self.rolled_live_ins
+        ):
             return None
-        if ReadWrites.from_ast(outer).reads[accumulator] != 1:
+        if outer_reads[accumulator] != 1:
             return None
         locals_ = {
             statement.targets[0].id
@@ -812,7 +838,12 @@ class _PacketReductions:
         # nodes until this successful proof replaces the innermost traversal.
         changed = Replace().visit(outer)
         assert isinstance(changed, ast.For)
-        return self.combine(accumulator, partials, changed)
+        # In a rolled fp64 sum, ``part = Float32(0)`` would give the loop
+        # a Float32 input and a Float64 carry after ``part += Float64(x)``.
+        assert isinstance(init.value, ast.Call)
+        return self.combine(
+            accumulator, partials, changed, ast.unparse(init.value.func)
+        )
 
     def replicate(
         self, stmt: ast.stmt, prefix: list[ast.stmt]
@@ -1016,7 +1047,7 @@ def _walk(body: list[ast.stmt]) -> Iterator[ast.AST]:
 
 
 def split_rolled_vector_sums(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Independent FP32 sums across a cached rolled vector traversal.
+    """Independent FP32 or FP64 sums across a rolled vector traversal.
 
     Top-level only: each zero-initialized accumulator followed by a rolled
     loop nest is offered to ``_PacketReductions.split_rolled``.  Fresh names

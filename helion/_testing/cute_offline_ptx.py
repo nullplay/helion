@@ -42,7 +42,7 @@ def offline_ptx(
     with cpu_target(forbid_native=False):
         bound = cpu_bind(kernel, args)
         source = directory / f"{kernel.name}_generated.py"
-        source.write_text(bound.to_code(bound.config_spec.default_config()))
+        source.write_text(bound.to_code(bound.config_spec.untuned_config()))
         getattr(load_generated_module(source), kernel.name)(*args, _launcher=record)
         ((entry, grid, tensors, block),) = launches
         # The dump is asked for in this compile's own options.  A dump

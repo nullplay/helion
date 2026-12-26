@@ -263,7 +263,7 @@ def compile_sm120_offline(
     with sm120_render_target():
         bound = kernel._bind_isolated(args)
         base = (
-            kernel.configs[0] if kernel.configs else bound.config_spec.default_config()
+            kernel.configs[0] if kernel.configs else bound.config_spec.untuned_config()
         )
         source = bound.to_code(helion.Config.from_dict(base.config | config))
     with tempfile.TemporaryDirectory() as dump_dir:

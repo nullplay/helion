@@ -49,10 +49,12 @@ def mock_kernel(settings: Settings, **attrs: object) -> SimpleNamespace:
     ``compile_config`` of a search that compiles configs."""
     config_spec = SimpleNamespace(
         default_config=lambda: Config(block_sizes=[1]),
+        untuned_config=lambda: config_spec.default_config(),
         search_surface=BackendSearchSurface(),
         cute_flash_search_enabled=False,
         compiler_seed_timeout_retry_repetitions=None,
         compiler_default_config=None,
+        untuned_seed=None,
         autotuner_lead_seeds=[],
         create_config_generation=lambda **kwargs: SimpleNamespace(
             invalid_config_count=0

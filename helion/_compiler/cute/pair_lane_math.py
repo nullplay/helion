@@ -269,6 +269,7 @@ from .half_extremum_folds import HELPER as HALF_FOLD_HELPER
 from .half_extremum_folds import loaded_packets
 from .half_extremum_folds import loads_packet
 from .hoist_loop_invariant_recip import EXACT_DIV_FAST_HELPER
+from .packet_access import SWEEP_LIST_PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -550,6 +551,8 @@ def pair_lane_math(
         accounted=accounted,
         # (the walks read ``escaped``)
         walks={},
+        reads=_reads(walked),
+        parents=parents,
     )
     return _rewrite_block(body, set(), occupied, definitions)
 
@@ -655,6 +658,9 @@ class _Definitions:
     # The answers of the walks over what the kernel binds its names to
     # (``_packet_valued`` and its kin), each name decided once.
     walks: dict[str, _Fixpoint] = dataclasses.field(default_factory=dict)
+    # The kernel's reads of each name, and each node's parent (``_Uses``).
+    reads: dict[str, list[ast.Name]] = dataclasses.field(default_factory=dict)
+    parents: dict[int, ast.AST] = dataclasses.field(default_factory=dict)
 
     def walk(self, kind: str, start: bool, decide: Callable[[str], bool]) -> _Fixpoint:
         """The answers of the walk ``kind``."""
@@ -1871,6 +1877,10 @@ def _resident_fragment(value: ast.expr, definitions: _Definitions) -> bool:
     )(key)
 
 
+# The key of a list's elements in the walks over names.
+_ELEMENTS_OF = "elements of "
+
+
 def _immutable_value(
     value: ast.expr, definitions: _Definitions, *, packets: bool = True
 ) -> bool:
@@ -1884,17 +1894,32 @@ def _immutable_value(
     type (``_SCALAR_TYPES``: a scalar whatever it converts) or the bitcast
     of such a value; a comparison, also as the printer writes one
     (``operator.eq``); arithmetic, a select or a math call of
-    such values; a name every value of which is one of these (a cycle of
-    names passes values around and adds none).  An element or a view of any
-    container, a display, an allocation, a name the kernel does not assign,
-    an operator function other than a comparison and every other call are
-    not on it."""
+    such values; an element of a list that hands an unrolled sweep's values
+    on (``x = _swept_x[lane]``) and holds only these; a name every value of
+    which is one of these (a cycle of names passes values around and adds
+    none).  An element or a view of any other container, a display,
+    an allocation, a name the kernel does not assign, an operator function
+    other than a comparison and every other call are not on it."""
 
     def immutable(part: ast.expr) -> bool:
         return _immutable_value(part, definitions, packets=packets)
 
+    kind = "immutable value" if packets else "immutable scalar"
+
     def named(name: str) -> bool:
         values = definitions.values.get(name, ())
+        if name.startswith(_ELEMENTS_OF):
+            name = name.removeprefix(_ELEMENTS_OF)
+            values = definitions.values.get(name, ())
+            return (
+                name not in definitions.escaped
+                and bool(values)
+                and all(
+                    isinstance(item, ast.List) and all(map(immutable, item.elts))
+                    for item in values
+                )
+                and all(map(immutable, definitions.values.get(_stored_key(name), ())))
+            )
         return bool(values) and all(
             (
                 name in definitions.constexpr_indices
@@ -1948,8 +1973,14 @@ def _immutable_value(
             )
         )
     if isinstance(value, ast.Name):
-        kind = "immutable value" if packets else "immutable scalar"
         return definitions.walk(kind, True, named)(value.id)
+    if (
+        isinstance(value, ast.Subscript)
+        and isinstance(value.value, ast.Name)
+        and value.value.id.startswith(SWEEP_LIST_PREFIX)
+        and _integer_index(value.slice, definitions.integers)
+    ):
+        return definitions.walk(kind, True, named)(_ELEMENTS_OF + value.value.id)
     return False
 
 
@@ -3034,7 +3065,11 @@ class _Kinds:
 
     def fragment_type(self, tensor: str) -> str | None:
         """The element type of the register fragment ``tensor`` when every
-        allocation of it gives the same one."""
+        allocation of it gives the same one, and of the list of a sweep's
+        values (``carry_unrolled_sweeps``) when all of them have the same
+        one."""
+        if tensor.startswith(SWEEP_LIST_PREFIX):
+            return self.kernel_wide().list_type(tensor)
         types = {
             call_path_str(value.args[1])
             if isinstance(value, ast.Call)
@@ -3044,6 +3079,24 @@ class _Kinds:
             for value in self.definitions.get(tensor, [])
         }
         return types.pop() if len(types) == 1 else None
+
+    def list_type(self, name: str) -> str | None:
+        key = f"list {name}"
+        if name in self.escaped or key in self.resolving:
+            return None
+        if key not in self.cache:
+            self.resolving.add(key)
+            types = {
+                _FP32_CTOR
+                if self.kind(value) == _F32
+                else _BF16_CTOR
+                if self.bf16_lane(value)
+                else None
+                for value in self.definitions.get(_stored_key(name), [])
+            }
+            self.resolving.discard(key)
+            self.cache[key] = types.pop() if len(types) == 1 else None
+        return self.cache[key]
 
     def _resolve(self, key: str, compute: Callable[[], bool]) -> bool:
         """``compute()``, or False when ``key`` is already being resolved
@@ -3104,7 +3157,7 @@ class _Kinds:
             kinds = {self.kind(node.body), self.kind(node.orelse)}
             return _F32 if _F32 in kinds and kinds <= {_F32, _PY_FLOAT} else None
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-            # An element of an fp32 register fragment.
+            # An element of an fp32 register fragment or list.
             return _F32 if self.fragment_type(node.value.id) == _FP32_CTOR else None
         if isinstance(node, ast.Call):
             path = call_path_str(node.func)
@@ -3989,65 +4042,70 @@ def _parents(
     return parents
 
 
+@dataclasses.dataclass(frozen=True)
+class _Uses:
+    """The reads in a run of statements, by name, with every node's parent:
+    of a loop body, whose ``carried`` names are read outside it too (after
+    the loop, or by the next lane), or of the whole kernel (``kernel`` is
+    None)."""
+
+    reads: dict[str, list[ast.Name]]
+    parents: dict[int, ast.AST]
+    kinds: _Kinds
+    carried: set[str] = dataclasses.field(default_factory=set)
+    kernel: _Uses | None = None
+
+
+def _reads(walked: Iterable[ast.AST]) -> dict[str, list[ast.Name]]:
+    reads: dict[str, list[ast.Name]] = {}
+    for node in walked:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            reads.setdefault(node.id, []).append(node)
+    return reads
+
+
 def _feeds_a_sum(
-    name: str,
-    statements: list[ast.stmt],
-    parents: dict[int, ast.AST],
-    kinds: _Kinds,
-    carried: set[str],
-    seen: set[str] | None = None,
+    name: str, uses: _Uses, seen: set[tuple[str, bool]] | None = None
 ) -> bool:
     """Whether ``name`` (or a value that only forwards it) is an operand of a
     sum or a difference, or reaches a consumer that could contract it.  A
-    ``carried`` name is read outside ``statements`` (after the loop, or by
-    the next lane), where it may be either."""
+    ``carried`` name may be either where it is read outside the statements."""
     seen = set() if seen is None else seen
-    if name in carried:
+    if name in uses.carried:
         return True
-    if name in seen:
+    # A later loop reads an element of a list under the name it had in this one
+    # (``p = _swept_p[lane]``): its reads there are not visited yet.
+    key = name, uses.kernel is None
+    if key in seen:
         return False
-    seen.add(name)
-    return any(
-        isinstance(node, ast.Name)
-        and node.id == name
-        and isinstance(node.ctx, ast.Load)
-        and _use_feeds_a_sum(node, statements, parents, kinds, carried, seen)
-        for statement in statements
-        for node in ast.walk(statement)
-    )
+    seen.add(key)
+    return any(_use_feeds_a_sum(node, uses, seen) for node in uses.reads.get(name, ()))
 
 
-def _use_feeds_a_sum(
-    node: ast.expr,
-    statements: list[ast.stmt],
-    parents: dict[int, ast.AST],
-    kinds: _Kinds,
-    carried: set[str],
-    seen: set[str],
-) -> bool:
-    parent = parents.get(id(node))
+def _use_feeds_a_sum(node: ast.expr, uses: _Uses, seen: set[tuple[str, bool]]) -> bool:
+    parent = uses.parents.get(id(node))
     if isinstance(parent, ast.Assign):
         # A plain forward ``u = t``: follow ``u``.
         target = parent.targets[0] if len(parent.targets) == 1 else None
         if isinstance(target, ast.Name) and parent.value is node:
-            return _feeds_a_sum(target.id, statements, parents, kinds, carried, seen)
+            return _feeds_a_sum(target.id, uses, seen)
         return True
     if isinstance(parent, ast.BinOp):
         if isinstance(parent.op, (ast.Add, ast.Sub)):
             return True
         if (
             isinstance(parent.op, (ast.Mult, ast.Div))
-            and (folded := _fold_operand(parent, kinds)) is not None
+            and (folded := _fold_operand(parent, uses.kinds)) is not None
             and folded[0] is node
         ):
-            return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+            return _use_feeds_a_sum(parent, uses, seen)
         return not isinstance(parent.op, (ast.Mult, ast.Div))
     if isinstance(parent, ast.UnaryOp):
-        return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+        return _use_feeds_a_sum(parent, uses, seen)
     if isinstance(parent, ast.IfExp):
         if parent.test is node:
             return False
-        return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+        return _use_feeds_a_sum(parent, uses, seen)
     if isinstance(parent, ast.Compare):
         return False
     if isinstance(parent, ast.Call):
@@ -4055,14 +4113,44 @@ def _use_feeds_a_sum(
             return True
         path = call_path_str(parent.func)
         if path == _FP32_CTOR:
-            return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
-        if _is_call(parent, _FMA_CALL, 3) and "add" in _fma_folds(parent, kinds):
+            return _use_feeds_a_sum(parent, uses, seen)
+        if _is_call(parent, _FMA_CALL, 3) and "add" in _fma_folds(parent, uses.kinds):
             # Folded into the sum of its other operands.
             return True
+        statement = uses.parents.get(id(parent))
+        if (
+            isinstance(statement, ast.Expr)
+            and (appended := _appended(statement)) is not None
+            and appended[0].startswith(SWEEP_LIST_PREFIX)
+        ):
+            return _elements_feed_a_sum(appended[0], uses.kernel or uses, seen)
         # Any other call may add it, a container it is appended to included
         # (a later loop may read the element into a sum).
         return path not in _NON_CONTRACTING_CONSUMERS
     return True
+
+
+def _elements_feed_a_sum(
+    container: str, kernel: _Uses, seen: set[tuple[str, bool]]
+) -> bool:
+    """Whether an element of the list ``container`` reaches a sum: another
+    loop may read it, as a later sweep of an unrolled row reads what an
+    earlier one computed (``x = _swept_x[lane]``)."""
+    if container in kernel.kinds.escaped:
+        return True
+    key = _ELEMENTS_OF + container, True
+    if key in seen:
+        return False
+    seen.add(key)
+    for name in kernel.reads.get(container, ()):
+        use = kernel.parents.get(id(name))
+        if isinstance(use, ast.Attribute):
+            # ``container.append``: a list the kernel does not follow has
+            # escaped.
+            continue
+        if not isinstance(use, ast.Subscript) or _use_feeds_a_sum(use, kernel, seen):
+            return True
+    return False
 
 
 def _arithmetic_pairs(
@@ -4092,7 +4180,14 @@ def _arithmetic_pairs(
         definitions.summaries,
     )
     products = _Products(kinds)
-    parents = _parents(body)
+    walked = _walked(body)
+    uses = _Uses(
+        _reads(walked),
+        _parents(body, walked),
+        kinds,
+        carried,
+        _Uses(definitions.reads, definitions.parents, kinds.kernel_wide()),
+    )
     result: dict[int, str] = {}
     for index, statement in enumerate(body):
         if not (
@@ -4127,7 +4222,7 @@ def _arithmetic_pairs(
             # operation would compute.
             continue
         if kind == "mul":
-            if _feeds_a_sum(name, body, parents, kinds, carried):
+            if _feeds_a_sum(name, uses):
                 continue
         elif any(
             products.may_be_product(operand) or kinds.widened_bf16_lane(operand)

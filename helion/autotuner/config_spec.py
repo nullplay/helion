@@ -1287,6 +1287,12 @@ class CompilerSeeds:
     first where deferred: a reader sees what an eager ranking would leave."""
 
     compiler_default_config: helion.Config | None = None
+    # The seed that the kernel runs untuned, where the backend chose one that
+    # is not ``compiler_default_config`` (``untuned_config``). It defends its
+    # title in the final selection of a search, and ``HeuristicSearch`` times
+    # it ahead of the other compiler seeds, both as a promoted default; but no
+    # search judges accuracy by it.
+    untuned_seed: helion.Config | None = None
     compiler_seed_configs: list[helion.Config] = dataclasses.field(default_factory=list)
     # A compiler may request complete initial coverage of its normalized
     # seeds after the unchanged nominal and declared-coverage population.
@@ -1343,6 +1349,7 @@ class ConfigSpec:
     compiler_default_config: _CompilerSeedField[helion.Config | None] = (
         _CompilerSeedField()
     )
+    untuned_seed: _CompilerSeedField[helion.Config | None] = _CompilerSeedField()
     compiler_seed_configs: _CompilerSeedField[list[helion.Config]] = (
         _CompilerSeedField()
     )
@@ -1554,6 +1561,12 @@ class ConfigSpec:
         # Device-IR facts enable this only for plausible in-place 16-bit state
         # updates. Generated-AST matching is stricter and remains authoritative.
         self.cute_resident_reduction_blocks: set[int] = set()
+        # Whether such a row loop loads a value of the row's own, which
+        # ``cute_reduction_row_values`` keeps in the stage or in registers.
+        self.cute_resident_row_values = False
+        # Whether it loads something for each row alike, which
+        # ``cute_reduction_repeated_loads`` loads once per row or per block.
+        self.cute_resident_repeated_loads = False
         self.cute_sequence_reduction_blocks: set[int] = set()
         # Persistent reduction blocks whose device IR admits the register-tile
         # lane nesting and whose extent is static (``DeviceIR`` fills this in;
@@ -4748,13 +4761,27 @@ class ConfigSpec:
         return self._base_default_config()
 
     def default_config(self) -> helion.Config:
-        """Return the config used for execution when autotuning is disabled."""
+        """Return the spec default. For execution without tuning a backend
+        may select another config in ``Backend.unsearched_default_config``.
+        """
         if self.compiler_default_config is None:
             return self.autotune_reference_config()
+        return self.default_config_from(self.compiler_default_config)
+
+    def untuned_config(self) -> helion.Config:
+        """The config that the kernel runs without a search, before the user's
+        overrides: ``default_config`` where the backend chose no other
+        (``untuned_seed``)."""
+        if self.untuned_seed is None:
+            return self.default_config()
+        return self.default_config_from(self.untuned_seed)
+
+    def default_config_from(self, seed: helion.Config) -> helion.Config:
+        """The default config that promoting ``seed`` gives."""
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over
         # the full base defaults so every other key — including user register_tunable defaults — is
         # preserved rather than dropped.
-        merged = self.promoted_default_values(self.compiler_default_config.config)
+        merged = self.promoted_default_values(seed.config)
         loops = merged.get("reduction_loops")
         marked = [spec.override_persistent for spec in self.reduction_loops]
         if isinstance(loops, list) and any(marked):
@@ -5190,7 +5217,8 @@ class ConfigSpec:
         The seeds the compiler ranks first (``autotuner_lead_seeds``) are
         part of that seed policy: ``HeuristicSearch`` times them before the
         other seeds, so the ordered list is included where it is not empty.
-        A spec without lead seeds keeps the key it had.
+        So is the seed that the kernel runs untuned (``untuned_seed``). A
+        spec without either keeps the key it had.
         """
         structural_hash = self.structural_fingerprint_hash(
             advanced_controls_files=advanced_controls_files
@@ -5212,6 +5240,11 @@ class ConfigSpec:
             )
             result = hashlib.sha256(
                 repr((result, "autotuner_lead_seeds:v1", lead_seeds)).encode("utf-8")
+            ).hexdigest()
+        if self.untuned_seed is not None:
+            untuned = _canonical_config(self.untuned_seed)
+            result = hashlib.sha256(
+                repr((result, "untuned_seed:v1", untuned)).encode("utf-8")
             ).hexdigest()
         return result
 
@@ -6070,7 +6103,11 @@ class CuteReductionReloadSpec(_BlockIdItem):
     the values that sweep computes from them with pure inline asm (the
     Philox chain of a word0 ``hl.rand`` draw) or a transcendental (``exp``,
     ``exp2``, ``log``, ``log2``, ``tanh``, ``erf``), which the later sweeps
-    then read instead of recomputing.  ``"gmem"`` re-loads from global memory
+    then read instead of recomputing.  In a row that is unrolled over a
+    thread's elements, each value goes from the sweep that first computes it
+    to every later one that reads it, plain arithmetic included, and a store
+    runs in the last sweep that reads one of its operands anyway
+    (``carry_unrolled_sweeps``).  ``"gmem"`` re-loads from global memory
     on later sweeps (the row is usually still resident in L2, and no
     registers are burned) and recomputes those values.  ``"auto"`` (default)
     keeps the legacy size heuristic in ``fuse_two_pass_loads`` and carries
@@ -6080,20 +6117,29 @@ class CuteReductionReloadSpec(_BlockIdItem):
     reduction.
 
     The resident reduction schedules (``cute_reduction_schedule``
-    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
-    fragment whatever the mode, but for ``"gmem"``: the row's second pass
-    then computes the first pass's values of each feature again, on the
-    row's loads, which come from the stage under ``"pipelined"`` and from
-    global memory otherwise.  Three rows keep their registers under
-    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
-    second pass reads a value computed from a carry, and a row whose
-    reloading pass fails a proof that the holding pass passes (a row group
-    runs a row's own statements again for each of its rows, which it proves
-    for statements that load nothing and compute an integer or a boolean or
-    assign a floating-point literal: a group that would run an FP16 value of
-    the row again keeps its registers).  A row that the holding pass refuses
-    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
-    reloading one computes a boolean of the feature again.
+    ``"resident"`` and ``"pipelined"``) sweep a row's features once more than
+    they have sums that depend on each other, and hold the values that a later
+    sweep reads in register fragments whatever the mode, but for ``"gmem"``:
+    each sweep then computes the values of the earlier ones that it reads
+    again, on the row's loads, which come from the stage under
+    ``"pipelined"`` and from global memory otherwise.  Three rows keep their
+    registers under ``"gmem"`` as well: a row of the deferred serial row
+    schedule, a row whose later sweep reads a value computed from a carry,
+    and a row whose reloading sweeps fail a proof that the holding ones pass
+    (a row group runs a row's own statements again for each of its rows,
+    which it proves for statements that load nothing and compute an integer
+    or a boolean or assign a floating-point literal: a group that would run
+    an FP16 value of the row again keeps its registers).
+
+    The mode also places what every row reads alike (RMSNorm's weight) under
+    ``cute_reduction_repeated_loads`` ``"block"``; without it each row loads
+    it again.  ``"register"`` loads it once per block into a register fragment where a
+    thread has registers for it and the block is known to have a row (its row
+    loop has a constant number of them, not the clipped rest of a last tile),
+    and each row again otherwise.
+    ``"pipelined"`` stages it once, for all rows of the block, under
+    ``"auto"`` and ``"gmem"``.  ``"resident"``, which stages nothing, takes
+    ``"auto"`` for ``"register"`` and loads it for each row under ``"gmem"``.
     """
 
     def __init__(self, *, block_id: int) -> None:

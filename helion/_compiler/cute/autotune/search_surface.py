@@ -10,6 +10,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+from collections import Counter
 import dataclasses
 import itertools
 import logging
@@ -32,6 +33,7 @@ from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
 from ....autotuner.config_fragment import EnumFragment
+from ....autotuner.config_fragment import ListOf
 from ....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from ....autotuner.config_spec import ReductionLoopSpec
 from ....autotuner.config_spec import _as_sequence
@@ -1214,9 +1216,10 @@ def _row_keeps_requested_threads(
         return False
     if available is None:
         others = _thread_count(
+            config_spec,
             _tile_axis_threads(
                 config_spec, config, _reduction_axis_block_ids(config_spec)
-            )
+            ),
         )
         available = cast("int", config_spec.max_reduction_threads) // others
     if requested > available:
@@ -1639,14 +1642,19 @@ def _normalize_cute_reduction_schedule(
     key = "cute_reduction_schedule"
     group_key = "cute_reduction_group_rows"
     depth_key = "cute_reduction_pipeline_depth"
+    values_key = "cute_reduction_row_values"
+    loads_key = "cute_reduction_repeated_loads"
     if not config_spec.cute_resident_reduction_blocks:
-        if any(k in config for k in (key, group_key, depth_key)) and not fix_invalid:
+        keys = (key, group_key, depth_key, values_key, loads_key)
+        if any(k in config for k in keys) and not fix_invalid:
             raise InvalidConfig(
                 "resident CuTe reductions require static serial-row sums"
             )
         config.pop(key, None)
         config.pop(group_key, None)
         config.pop(depth_key, None)
+        config.pop(values_key, None)
+        config.pop(loads_key, None)
         return
     value = config.setdefault(key, "scalar")
     if value not in ("scalar", "resident", "pipelined"):
@@ -1676,6 +1684,48 @@ def _normalize_cute_reduction_schedule(
         else:
             raise InvalidConfig(
                 "CuTe reduction pipeline depth 4 requires the pipelined schedule"
+            )
+    # (an omitted one, the stage, adds no key either)
+    values = config.get(values_key, "stage")
+    if values_key in config and not config_spec.cute_resident_row_values:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_row_values requires a row loop that loads a "
+                "value of the row's own"
+            )
+        config.pop(values_key)
+    elif values not in ("stage", "register"):
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction row values: {values!r}")
+    elif values == "register" and config[key] != "pipelined":
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction row values in registers require the pipelined schedule"
+            )
+    loads = config.get(loads_key, "row")
+    if loads_key in config and not config_spec.cute_resident_repeated_loads:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_repeated_loads requires a row loop that loads "
+                "something for each row alike"
+            )
+        config.pop(loads_key)
+    elif loads not in ("row", "block"):
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction repeated loads: {loads!r}")
+    elif loads == "block" and config[key] == "scalar":
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction repeated loads once per block require a resident "
+                "or pipelined schedule"
             )
 
 
@@ -2123,6 +2173,15 @@ def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
     loads take the flat NCHW form of a channel's elements (a BatchNorm's
     channel pass), the knob renders the knob-off code."""
     return config_spec.cute_guarded_lane_sites and not config_spec.matmul_facts
+
+
+def indexed_packets_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_indexed_packets`` is offered: a kernel without a matmul
+    that loads through an index tensor or under an ``extra_mask``
+    (``guarded_lanes.has_guarded_lane_sites``).  Structure only: whether an
+    index steps by one over a vector's lanes depends on the config's widths,
+    and a load that proves nothing loads elements with the knob too."""
+    return guarded_lanes_offered(config_spec)
 
 
 def pointwise_guarded_lane_sites(config_spec: ConfigSpec) -> bool:
@@ -4959,7 +5018,8 @@ def _cute_reduction_plans(
     # The budget is CuTe's (``CuteBackend.max_reduction_threads``): never None.
     budget = cast("int", config_spec.max_reduction_threads)
     others = _thread_count(
-        _tile_axis_threads(config_spec, config, _reduction_axis_block_ids(config_spec))
+        config_spec,
+        _tile_axis_threads(config_spec, config, _reduction_axis_block_ids(config_spec)),
     )
     rolled = config_spec.reduction_loops.valid_block_ids()
     plans: list[_CuteReductionPlan] = []
@@ -5956,6 +6016,21 @@ def normalize_knobs(
         fix_invalid=fix_invalid,
         fill=False,
     )
+    if "cute_matrix_transpose" in config:
+        _normalize_gated_boolean(
+            config,
+            "cute_matrix_transpose",
+            enabled=matrix_transpose_offered(config_spec),
+            requirement=(
+                "a full-tile fp16 or bf16 load feeding a full-tile store in a "
+                "static pointwise kernel eligible for cute_staged_load"
+            ),
+            fix_invalid=fix_invalid,
+            fill=False,
+        )
+        # Without a shared image both settings emit the same global load.
+        if not config.get("cute_staged_load"):
+            config.pop("cute_matrix_transpose", None)
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
@@ -5976,6 +6051,17 @@ def normalize_knobs(
         config,
         "cute_guarded_lanes",
         enabled=guarded_lanes_offered(config_spec),
+        requirement=(
+            "a load through a computed or gathered coordinate or with an "
+            "extra_mask, in a kernel without a matmul"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_indexed_packets",
+        enabled=indexed_packets_offered(config_spec),
         requirement=(
             "a load through a computed or gathered coordinate or with an "
             "extra_mask, in a kernel without a matmul"
@@ -6585,12 +6671,28 @@ def _tile_axis_threads(
     return axes
 
 
-def _thread_count(axes: Mapping[int, tuple[str, int]]) -> int:
-    """The threads the tile axes of ``_tile_axis_threads`` take together."""
-    count = 1
-    for _, threads in axes.values():
-        count *= threads
-    return count
+def _thread_count(spec: ConfigSpec, axes: Mapping[int, tuple[str, int]]) -> int:
+    """Threads of the tile axes that share the launch with the reduction."""
+    # For independent loops over the same reduction block, each requesting
+    # the same tile width, every arm reads exactly the same coordinate:
+    #   if pid < split: i = base_i + thread_idx()[1]
+    #   else:           j = base_j + thread_idx()[1]
+    # Eight such grids with eight tile threads use 8, not 8**8. Keep the
+    # conservative repair for implicit or different layouts.
+    paths = spec.cute_tile_loop_path_reductions
+    if (
+        len(axes) > 1
+        and len(spec.reduction_block_ids) == 1
+        and len(axes) == len(paths)
+        and not spec.multi_phase
+        and not spec.matmul_facts
+        and len(set(axes.values())) == 1
+        and all(paths.get(((axis,),)) == spec.reduction_block_ids for axis in axes)
+    ):
+        source, width = next(iter(axes.values()))
+        if source == "num_threads":
+            return width
+    return math.prod(threads for _, threads in axes.values())
 
 
 def _bounded_blocks(config_spec: ConfigSpec) -> dict[int, list[BlockSizeSpec]]:
@@ -6692,12 +6794,9 @@ def _shrink_tile_for_nested_reduction(
     # Root loops run one at a time and the launch takes the per-axis maximum
     # of their tiles; the codegen gives a reduction what that shared launch
     # leaves it (``TileStrategyDispatch.shared_launch_reduction_threads``).
-    # The budget multiplies the tile axes of every root instead, a
-    # conservative bound on that maximum, and the repair shrinks against the
-    # product too: it never sizes chunks for threads the reduction does not
-    # get, though it can shrink a tile the launch had room for.  It only
-    # turns a rejected config into one that renders, so a multi-root kernel
-    # keeps a valid default.
+    # Use the same bound as the reduction planner at each step. Except for
+    # identical explicit sibling axes, this is the product of all root axes,
+    # a conservative bound that can shrink a tile the launch had room for.
     num_threads = cast("list[int] | None", config.get("num_threads"))
     values = {
         "block_sizes": list(cast("list[int]", config["block_sizes"])),
@@ -6710,7 +6809,7 @@ def _shrink_tile_for_nested_reduction(
     bounded = _bounded_blocks(config_spec)
     while True:
         axes = _tile_axis_threads(config_spec, values, reduction_block_ids)
-        tile_threads = _thread_count(axes)
+        tile_threads = _thread_count(config_spec, axes)
         if tile_threads <= max_threads:
             break
         # Of equally wide axes, one whose halving clamps no block it bounds
@@ -6778,7 +6877,7 @@ def normalize_reduction_threads(
         if tc_state.row_stats_reduction_seed is not None and tc_state.matmul_block_ids:
             excluded_block_ids.update(tc_state.matmul_block_ids)
         other_threads = _thread_count(
-            _tile_axis_threads(config_spec, config, excluded_block_ids)
+            config_spec, _tile_axis_threads(config_spec, config, excluded_block_ids)
         )
         available = max(1, budget // other_threads)
         reduction_loops = config.get("reduction_loops", [])
@@ -7426,6 +7525,127 @@ def pdl_fields(
     )
 
 
+@dataclasses.dataclass
+class _StreamPolicies(ListOf):
+    """Coalesce proposals, not the config slots: autotune_multi exchanges
+    the same per-load lists between contiguous and strided bindings.
+    """
+
+    reused: tuple[bool, ...]
+
+    def random(self) -> list[object]:
+        hints = {key: self.inner.random() for key in dict.fromkeys(self.reused)}
+        return [hints[key] for key in self.reused]
+
+    def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
+        assert isinstance(current, list) and len(current) == self.length
+        assert isinstance(self.inner, EnumFragment)
+        neighbors: list[object] = []
+        mixed = any(self.reused) and not all(self.reused)
+        for hint in self.inner._active_choices():
+            uniform = [hint] * self.length
+            if uniform != current:
+                neighbors.append(uniform)
+            if mixed:
+                for key in (True, False):
+                    move = [
+                        hint if reused == key else old
+                        for old, reused in zip(current, self.reused, strict=True)
+                    ]
+                    if move != current and move != uniform and move not in neighbors:
+                        neighbors.append(move)
+        return neighbors
+
+
+def _pointwise_load_policies(spec: ConfigSpec) -> ListOf:
+    """For sibling loops reading x[tile] and y[tile] on a shared block,
+    propose ["first", "first"], without also compiling ["first", ""] and
+    ["", "first"]. Retain separate moves for streams from repeated host
+    arguments: x[tile], y[tile], x[tile] can try ["last", "", "last"].
+    A tensor list has one host name, so its streams move together too.
+    """
+    policies = spec.load_eviction_policies
+    grid = spec.kernel_grid_fact
+    if not grid or len(grid.roots) < 2 or not spec.pointwise_facts:
+        return policies
+    axes = grid.roots[0].block_ids
+    if len(axes) != 1 or any(root.block_ids != axes for root in grid.roots):
+        return policies
+    roots = {root.root_graph_id for root in grid.roots}
+    loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+    if (
+        len(loads) != policies.length
+        or {load.graph_id for load in loads} != roots
+        or len({load.dtype for load in loads}) != 1
+        or any(
+            load.eviction_index != index
+            or load.subscript_block_ids != axes
+            or any(load.subscript_is_scalar)
+            or load.subscript_index_scales != (1,)
+            or (load.subscript_strides != (1,) and load.subscript_extents != (1,))
+            or load.reductions_fed
+            or load.loaded_index_block_ids
+            for index, load in enumerate(loads)
+        )
+    ):
+        return policies
+    uses = Counter(load.tensor_name for load in loads)
+    return _StreamPolicies(
+        policies.inner,
+        policies.length,
+        tuple(uses[load.tensor_name] > 1 for load in loads),
+    )
+
+
+def policy_reset_groups(
+    spec: ConfigSpec, config: Config, policies: list[object]
+) -> list[tuple[int, ...]]:
+    """The units of the selected kernel's load-policy simplification."""
+    pending = [i for i, policy in enumerate(policies) if policy != ""]
+    widths = config.get("cute_vector_widths")
+    if isinstance(widths, list) and (grid := spec.kernel_grid_fact) is not None:
+        streams = _pointwise_load_policies(spec)
+        if isinstance(streams, _StreamPolicies) and streams.length == len(policies):
+            width = spec.cute_vector_widths.config_get(
+                widths, grid.roots[0].block_ids[0], 1
+            )
+            # For x[i], y[j], z[k] with a shared width of 8 and lengths
+            # 512, 256, 19, the first two can emit hinted packet loads
+            # while the third emits a plain element load. Try clearing the
+            # tail hints together, not rendering the whole kernel once for
+            # every x, y, ... that still needs its hint. Alignment is only
+            # a proposal: a mixed class can keep an inert hint, never lose
+            # a live one, because the search still compares the full source.
+            loads = [fact for fact in spec.memory_op_facts if fact.kind == "load"]
+            groups: dict[tuple[bool, object, bool], list[int]] = {}
+            for i in pending:
+                packet = loads[i].subscript_extents[0] % width == 0
+                key = streams.reused[i], policies[i], packet
+                groups.setdefault(key, []).append(i)
+            return [tuple(group) for group in groups.values()]
+    return [(i,) for i in pending]
+
+
+def matrix_transpose_offered(spec: ConfigSpec) -> bool:
+    """A full-tile 16-bit load feeding a full-tile pointwise store.
+
+    The broader ``cute_staged_load`` gate also admits kernels with
+    gathers or broadcast bias. Neither supplies the tile of halfwords
+    for a matrix read. Test the subscripts here, not the packet sizes
+    or whether a seed fits: those can change with the extents.
+    """
+    if not spec.cute_transposed_load_sites or not spec.pointwise_facts:
+        return False
+    blocks = set(spec.num_threads.valid_block_ids())
+    return len(blocks) >= 2 and any(
+        op.kind == "load"
+        and op.dtype in (torch.float16, torch.bfloat16)
+        and set(op.subscript_block_ids) == blocks
+        and any(set(store) == blocks for store in op.stores_fed)
+        for op in spec.memory_op_facts
+    )
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7882,7 +8102,7 @@ def cute_flat_fields(
             config_spec.supports_config_key("load_eviction_policies")
             and config_spec.load_eviction_policies.length > 0
         ):
-            fields["load_eviction_policies"] = config_spec.load_eviction_policies
+            fields["load_eviction_policies"] = _pointwise_load_policies(config_spec)
         # Universal pid emission honors ``loop_orders`` and the
         # better order is shape-dependent. tcgen05 exposes the same
         # field from tcgen05_config.surface.flat_fields().
@@ -7947,6 +8167,14 @@ def cute_flat_fields(
             ):
                 fields["cute_reduction_pack_output"] = BooleanFragment()
             fields["cute_reduction_pipeline_depth"] = EnumFragment(choices=(2, 4))
+            if config_spec.cute_resident_row_values:
+                fields["cute_reduction_row_values"] = EnumFragment(
+                    choices=("stage", "register")
+                )
+            if config_spec.cute_resident_repeated_loads:
+                fields["cute_reduction_repeated_loads"] = EnumFragment(
+                    choices=("row", "block")
+                )
         # Cache policy of the full 16-byte global packet flushes:
         # ``streaming`` (``st.global.cs``, evict-first) keeps an
         # output written once from displacing re-read inputs;
@@ -7980,6 +8208,8 @@ def cute_flat_fields(
             # proven to read a box of rows per block (a masked load, a
             # gather) the code stays as it is (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
+            if matrix_transpose_offered(config_spec):
+                fields["cute_matrix_transpose"] = BooleanFragment()
         if (
             config_spec.cute_lane_gather_store_sites
             or config_spec.cute_staged_batched_store_sites
@@ -8008,6 +8238,10 @@ def cute_flat_fields(
             # extent) the pass leaves the code as it is (``guard_lanes``);
             # a padded packet still loads predicated.
             fields["cute_guarded_lanes"] = BooleanFragment()
+        if indexed_packets_offered(config_spec):
+            # Packets through an index, or under a mask, that is proven one
+            # packet's; the same elements and values.
+            fields["cute_indexed_packets"] = BooleanFragment()
         if fmnmx_extrema_offered(config_spec):
             # An fp32 maximum / minimum as one FMNMX.NaN instead of two
             # compares and a select; the same values but for the sign of a
@@ -8926,6 +9160,71 @@ def flatten_missing_field_default(
     return surface.flatten_missing_field_default(config_spec.tcgen05, key, config)
 
 
+def _share_sibling_reduction_threads(spec: ConfigSpec, config: Config) -> None:
+    """Pick a common group for independent reductions in the reference launch."""
+    rdims = spec.reduction_block_ids
+    paths = spec.cute_tile_loop_path_reductions
+    if (
+        len(rdims) < 2
+        or spec.multi_phase
+        or spec.matmul_facts
+        or config.get("num_threads")
+        or any(len(path) != 1 or len(ids) > 1 for path, ids in paths.items())
+        or {block for ids in paths.values() for block in ids} != rdims
+        # A full slice used twice (max then first matching index) may
+        # have no rolled loop. Use the reductions, not their loop knobs.
+        or spec.reduction_kernel_fact is None
+        or {r.block_id for r in spec.reduction_kernel_fact.reductions} != rdims
+        or not rdims <= spec.cute_static_reduction_extents.keys()
+    ):
+        return
+    # With rdim 32 then 16 the second arm would generate
+    #   value = (in1.iterator + thread_idx()[0]).load()
+    #   warp_reduction_sum(value, threads_in_group=16)
+    # in a 32-thread launch. The surplus check rejects it. Give both
+    # groups 16 lanes instead: the first reads thread_idx()[0] + lane * 16
+    # for lane in range(2). Two rolled reductions with chunks of 4096
+    # can instead keep block=(1024, 1, 1): take the smaller request, not
+    # a warp, unless an indexed reduction needs the warp primitive.
+    chunks = cast("list[int | None]", config.get("reduction_loops") or [])
+    group = (
+        WARP_THREADS
+        if rdims & spec.cute_indexed_reduction_block_ids
+        else cast("int", spec.max_reduction_threads)
+    )
+    widest_persistent = 0
+    for block in rdims:
+        chunk = spec.reduction_loops.config_get(chunks, block, None)
+        width = chunk or spec.cute_static_reduction_extents[block]
+        if width < 2:
+            return
+        group = min(group, next_power_of_2(width))
+        if chunk is None:
+            widest_persistent = max(widest_persistent, width)
+
+    # A persistent row that needs several lanes folds to a warp
+    # (prove_lanes_keep_threads). Count the widest tile on each shared
+    # axis: with four rows per tile, a rolled reduction can use (256, 4, 1)
+    # but a persistent 512 beside it would fall back to one thread.
+    if widest_persistent and group > WARP_THREADS:
+        sizes = cast("list[int]", config.get("block_sizes") or [])
+        axes: dict[int, int] = {}
+        for (grid,) in paths:
+            axis = 0
+            for block in grid:
+                size = spec.block_sizes.config_get(
+                    sizes, block, spec.cute_tile_fixed_block_sizes.get(block, 1)
+                )
+                if size > 1:
+                    axes[axis] = max(axes.get(axis, 1), size)
+                    axis += 1
+        if widest_persistent > fit_reduction_threads(group, math.prod(axes.values())):
+            group = WARP_THREADS
+    config.config["num_threads"] = [
+        group if item.block_id in rdims else 0 for item in spec.num_threads
+    ]
+
+
 def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
     # The additive finalizer choice must not change existing seed configs.
     config.config.pop(SPLIT_K_FINALIZER_KEY, None)
@@ -9713,6 +10012,9 @@ class CuteSearchSurface(BackendSearchSurface):
         return _held_capture_overrides(overrides)
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
+        # Finalize the reference after normalization has chosen the rolled
+        # chunks. Doing this in normalize would also change explicit configs.
+        _share_sibling_reduction_threads(config_spec, config)
         trim_reference_config(config_spec, config)
 
     def trim_default_config(self, config_spec: ConfigSpec, config: Config) -> None:

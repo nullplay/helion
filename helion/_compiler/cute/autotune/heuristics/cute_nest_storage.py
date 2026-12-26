@@ -140,7 +140,9 @@ def proven_apart(
         )
 
 
-def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+def lanes_may_reorder(
+    env: CompileEnvironment, device_ir: DeviceIR, *, original_stores: bool = False
+) -> bool:
     """Whether running a thread's lanes one after another may change what
     the kernel leaves in memory: a write (a store or an atomic update) may
     land on an element that another write lands on or that a load reads.
@@ -162,8 +164,15 @@ def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     writes it and finishes one write of the tile before it begins the next
     (``KNOWN_GAPS.md``, cute-lane-loop-runs-accesses-lane-by-lane).  The
     seeds that give a thread such lanes around a store ask this of the
-    kernel: the fallback tile, the masked rows, the element columns."""
+    kernel: the fallback tile, the masked rows, the element columns.
+
+    Those callers conservatively count a store again in each extracted
+    reduction loop. With ``original_stores``, count only its occurrences
+    in the original graphs. The roller copies their nodes, so a second
+    store in the program itself still counts twice.
+    """
     # The heuristics are imported while ``device_ir`` still is.
+    from ....device_ir import ReductionLoopGraphInfo
     from ....device_ir import control_flow_child_graph_ids
 
     tensors: dict[str, torch.Tensor] = {}
@@ -195,7 +204,13 @@ def lanes_may_reorder(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
                 return True
             tensors[name] = fake
             if write:
-                written.append(name)
+                # With a rolled row, out[i, :] = row - row.mean() is in
+                # both the original graph and its extracted second sweep.
+                # They represent one store, not two that could race.
+                if not (
+                    original_stores and isinstance(graph_info, ReductionLoopGraphInfo)
+                ):
+                    written.append(name)
             else:
                 loaded.add(name)
     if not written:

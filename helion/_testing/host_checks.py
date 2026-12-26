@@ -20,14 +20,14 @@ if TYPE_CHECKING:
 
 def cute_code(fn: Callable[..., object], *args: object) -> str:
     """The module that the CuTe backend generates for the kernel function
-    ``fn`` bound to ``args`` on the CPU, with static shapes and the default
-    config."""
+    ``fn`` bound to ``args`` on the CPU, with static shapes and without
+    tuning."""
     kernel = helion.kernel(
         fn, backend="cute", static_shapes=True, autotune_effort="none"
     )
     with cpu_render_target():
         bound = cpu_bind(kernel, args)
-        return bound.to_code(bound.config_spec.default_config())
+        return bound.to_code(bound.config_spec.untuned_config())
 
 
 def cute_code_for_cuda(fn: Callable[..., object], *args: object) -> str:
@@ -38,7 +38,7 @@ def cute_code_for_cuda(fn: Callable[..., object], *args: object) -> str:
     )
     with cpu_target(), cuda_metadata_trace():
         bound = cpu_bind(kernel, args)
-        return bound.to_code(bound.config_spec.default_config())
+        return bound.to_code(bound.config_spec.untuned_config())
 
 
 # The raise of a host check: the builtin RuntimeError, named through the

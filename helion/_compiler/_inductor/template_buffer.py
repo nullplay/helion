@@ -358,7 +358,7 @@ class _FusionAutotuneAdapter:
             config = (
                 Config.from_dict(config)
                 if config is not None
-                else self._bound_kernel.config_spec.default_config()
+                else self._bound_kernel.config_spec.untuned_config()
             )
         fn, path = self._factory(config)
         if path is not None:

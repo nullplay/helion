@@ -262,6 +262,7 @@ def rank_compiler_seed_configs(
     seeds.autotuner_heuristics = []
     seeds.autotuner_lead_seeds = []
     seeds.compiler_default_config = None
+    seeds.untuned_seed = None
     seeds.compiler_seed_timeout_retry_repetitions = None
     if env.settings.disable_autotuner_heuristics:
         return configs
