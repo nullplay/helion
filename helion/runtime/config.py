@@ -141,6 +141,8 @@ CuteAffineScanScheduleLiteral = Literal[
     "direct_m16n16_v1",
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
+CuteReductionRowValuesLiteral = Literal["stage", "register"]
+CuteReductionRepeatedLoadsLiteral = Literal["row", "block"]
 CutePdlReleaseLiteral = Literal[
     "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
@@ -204,6 +206,7 @@ class Config(Mapping[str, object]):
         cute_uniform_lane_compares: bool | None = None,
         cute_tail_peel: bool | None = None,
         cute_guarded_lanes: bool | None = None,
+        cute_indexed_packets: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
         cute_early_sweep_loads: bool | None = None,
@@ -213,6 +216,7 @@ class Config(Mapping[str, object]):
         cute_accumulate_stores: bool | None = None,
         cute_staged_store: bool | None = None,
         cute_staged_load: bool | None = None,
+        cute_matrix_transpose: bool | None = None,
         cute_wide_packet_hints: bool | None = None,
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
@@ -229,6 +233,8 @@ class Config(Mapping[str, object]):
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
         cute_reduction_pipeline_depth: int | None = None,
+        cute_reduction_row_values: CuteReductionRowValuesLiteral | None = None,
+        cute_reduction_repeated_loads: CuteReductionRepeatedLoadsLiteral | None = None,
         cute_host_paired_sum: CuteHostPairedSumLiteral | None = None,
         num_warps: int | None = None,
         num_stages: int | None = None,
@@ -600,6 +606,24 @@ class Config(Mapping[str, object]):
                 have a load through a computed or gathered coordinate or
                 with an ``extra_mask``, and elsewhere rejected (an explicit
                 False is dropped).
+            cute_indexed_packets: Load a packet instead of single elements
+                wherever the lowered index is proven to step by one over a
+                vector's lanes from a multiple of its width, whatever the
+                index is made of: a transposed row
+                (``x[64 * (r // 32) + r % 32]``), a row at a loaded base
+                (``x[1024 * idx[tile_y][:, None] + r]``, also where a
+                negative ``idx`` wraps), and a part of a cat, whose mask
+                (``r < 4096``, ``r // 256 < 16``) is one value for the
+                packet.  Rolled and persistent rows and tiles alike; a rolled
+                packet under such a mask loads predicated with
+                ``cute_guarded_lanes``.  The same elements are read, so every
+                value is unchanged.  A packet that is mostly masked off (one
+                small part of a wide cat) can cost more than the elements it
+                replaces, which the branch around each of them skips.  Off by
+                default; offered to the autotuner on kernels without a matmul
+                that have a load through a computed or gathered coordinate or
+                with an ``extra_mask``, and elsewhere rejected (an explicit
+                False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
                 ``torch.minimum`` (and the ``relu`` and ``clamp`` beside it)
                 to the single NaN-propagating instruction the extremum
@@ -818,6 +842,15 @@ class Config(Mapping[str, object]):
                 than a store (bf16, fp16, fp32, int16 or int32 loads), without
                 a matmul, and elsewhere rejected (an explicit False is
                 dropped).
+            cute_matrix_transpose: With ``cute_staged_load``, read a strip
+                from shared memory as aligned packets along the input axis
+                or with ``ldmatrix`` along the output axis. Offered when a
+                full-tile fp16 or bf16 load feeds a full-tile pointwise store.
+                Also allows staging a contiguous plane as a box of rows or
+                a masked batch whose pitch is not a whole number of rows.
+                These boxes can use scalar shared reads when the thread
+                layout fits neither strip. Masks still apply per element.
+                Off when omitted or when ``cute_staged_load`` is off.
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets
                 (``cute_vector_widths`` 8 for fp32, 16 for bf16/fp16) through
@@ -1185,6 +1218,17 @@ class Config(Mapping[str, object]):
                 the proved CuTe pipelined resident-reduction schedule. Defaults
                 to 2. Depth 4 prefetches three row groups ahead and requires
                 enough shared memory for all four slots and reduction scratch.
+            cute_reduction_row_values: Where the pipelined resident-reduction
+                schedule keeps a row's own values (its mean or scale, one
+                element a row) until the row runs. ``"stage"`` (the default)
+                has one thread copy them to shared memory beside the row;
+                ``"register"`` has every thread load them ahead into
+                registers, which the features' copies do not wait for.
+            cute_reduction_repeated_loads: How often the resident-reduction
+                schedules load what every row reads alike (a normalization's
+                weight). ``"row"`` (the default) loads it for each row,
+                ``"block"`` once for all rows of the block, into registers or
+                into the stage (``cute_reduction_reloads``).
             cute_host_paired_sum: Fuse a proved host FP32 sum(0)/cast pair or
                 terminal sum/cast. ``"off"`` (the default) retains Torch calls;
                 ``"mapped"`` and ``"narrow"`` change independent-column
@@ -1365,6 +1409,7 @@ class Config(Mapping[str, object]):
             "cute_uniform_lane_compares": cute_uniform_lane_compares,
             "cute_tail_peel": cute_tail_peel,
             "cute_guarded_lanes": cute_guarded_lanes,
+            "cute_indexed_packets": cute_indexed_packets,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
             "cute_early_sweep_loads": cute_early_sweep_loads,
@@ -1374,6 +1419,7 @@ class Config(Mapping[str, object]):
             "cute_accumulate_stores": cute_accumulate_stores,
             "cute_staged_store": cute_staged_store,
             "cute_staged_load": cute_staged_load,
+            "cute_matrix_transpose": cute_matrix_transpose,
             "cute_wide_packet_hints": cute_wide_packet_hints,
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
@@ -1390,6 +1436,8 @@ class Config(Mapping[str, object]):
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,
             "cute_reduction_pipeline_depth": cute_reduction_pipeline_depth,
+            "cute_reduction_row_values": cute_reduction_row_values,
+            "cute_reduction_repeated_loads": cute_reduction_repeated_loads,
             "cute_host_paired_sum": cute_host_paired_sum,
             "num_warps": num_warps,
             "num_stages": num_stages,
