@@ -41,7 +41,10 @@ Every lane's result stays bit for bit what the scalar code computes:
   is none.  A sum or difference of
   a widened bf16 lane stays scalar too, for speed: ptxas reads the bf16 half
   of a register straight into a scalar add (``FHADD.BF16``), while a packed
-  add needs both lanes widened first.
+  add needs both lanes widened first.  For the same reason a sum of a
+  widened fp16 lane (``x + r``, ``x - r``) and an fma of two widened lanes
+  (``FHFMA``) stay scalar, unless other arithmetic of the loop widens every
+  such lane anyway (``_direct_halves``, ``_widened_anyway``).
 
 How the lanes interleave: the rewritten loop runs ``V // 2`` trips, each the
 body for lane ``2p`` (``a``), then for lane ``2p + 1`` (``b``) with ``b``'s
@@ -193,7 +196,8 @@ operation is a constant where one operand decides it alone, which the
 pass counts (``_decided``): a value combined with itself (``x - x``), a
 product or a mask by what may be zero, a remainder by what may be 1; so
 is a comparison of a value with itself, and a power, whose zero exponent
-gives 1.  For the rest this is taken, not shown.  Operations that are
+gives 1.  For the rest this is taken, not shown (KNOWN_GAPS.md,
+``cute-packed-sum-beside-a-product-of-known-bits``).  Operations that are
 each harmless compose to a constant (``(x * 2) & 1``), and LLVM decides a
 comparison or an extremum from the range of an operand (a thread index
 below the largest block, a maximum with an infinity).  Telling takes the
@@ -249,9 +253,11 @@ import ast
 import dataclasses
 from itertools import starmap
 import math
+import operator
 import re
 import struct
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 
 import torch
@@ -293,6 +299,7 @@ _FMA_CALL = "cute.math.fma"
 _FP32_CTOR = "cutlass.Float32"
 _FP64_CTOR = "cutlass.Float64"
 _BF16_CTOR = "cutlass.BFloat16"
+_HALF_CTORS = frozenset({_BF16_CTOR, "cutlass.Float16"})
 # The packed fp32 operation of each paired arithmetic kind.
 _PACKED_ARITHMETIC = {
     "mul": "cute.arch.mul_packed_f32x2",
@@ -2832,6 +2839,24 @@ def _stored_key(name: str) -> str:
     return f"{name}[]"
 
 
+class _Half(NamedTuple):
+    """A 16-bit float lane that is widened to fp32: its type and its source
+    text (of a widened lane that a fragment holds, the element's)."""
+
+    type: str
+    lane: str
+
+
+class _Undecided(Exception):
+    """A name that ``_Kinds`` has to decide before it can go on.  Raised where
+    a recursion would call itself for the name: a chain of names may be longer
+    than Python's stack."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
 class _Kinds:
     """Which expressions of a loop body are DSL fp32 values: ``local``
     assignments of the body first, then the kernel's ``definitions``."""
@@ -2862,10 +2887,15 @@ class _Kinds:
             {} if summaries is None else summaries
         )
         self.local_summaries: dict[str, frozenset[str]] = {}
+        self.summarizing = False
         self.pending: dict[str, frozenset[str]] = {}
         # Whether each fp32 fragment holds widened bf16 lanes alone (a cycle
         # of fragments proves nothing).
         self.widened = _Fixpoint(False, self._holds_widened_lanes)
+        # The same of each 16-bit type, and the lane that each local widens
+        # (``widened_lane``).
+        self.holds_halves = _Fixpoint(False, self._holds_halves)
+        self.halves: dict[str, _Half | None] = {}
         self.cache: dict[str, str | None] = {}
         self.resolving: set[str] = set()
         self._kernel_wide: _Kinds | None = None
@@ -2900,9 +2930,9 @@ class _Kinds:
         names their values read (``_settle``)."""
         if name in self.local:
             if name not in self.local_summaries:
-                # (no local reads itself: it would be a running value)
-                self.local_summaries[name] = _NO_CONSTANT
-                self.local_summaries[name] = _constants(self.local[name], self)
+                if self.summarizing:
+                    raise _Undecided(name)
+                self._summarize(name)
             return self.local_summaries[name]
         wide = self.kernel_wide()
         if name in wide.pending:
@@ -2910,6 +2940,26 @@ class _Kinds:
         if name not in wide.summaries:
             wide._settle(name)
         return wide.summaries[name]
+
+    def _summarize(self, name: str) -> None:
+        """Decide what the local ``name`` may be as a constant, after each
+        undecided local that its value reads, in the order of the reads."""
+        self.summarizing = True
+        pending = [name]
+        try:
+            while pending:
+                current = pending[-1]
+                # (no local reads itself: it would be a running value)
+                self.local_summaries[current] = _NO_CONSTANT
+                try:
+                    tags = _constants(self.local[current], self)
+                except _Undecided as undecided:
+                    pending.append(undecided.name)
+                    continue
+                self.local_summaries[current] = tags
+                pending.pop()
+        finally:
+            self.summarizing = False
 
     def _settle(self, name: str) -> None:
         """Fill ``summaries`` for ``name`` and every name and container
@@ -2933,9 +2983,17 @@ class _Kinds:
         self.pending = dict.fromkeys(reached, _NO_CONSTANT)
         # (what a name reads first, as far as the order found says)
         reached.reverse()
+        # What a product may be can shrink when a factor may be more, so names
+        # that read one another may come back to the answers of an earlier pass,
+        # and would again and again: from there on an answer only grows.
+        passed: set[tuple[frozenset[str], ...]] = set()
+        repeats = False
         changed = True
         while changed:
             changed = False
+            answers = tuple(self.pending.values())
+            repeats = repeats or answers in passed
+            passed.add(answers)
             for current in reached:
                 values = self.definitions.get(current, ())
                 parts = [_constants(value, self) for value in values]
@@ -2969,6 +3027,8 @@ class _Kinds:
                     )
                 ):
                     tags |= _ANY_CONSTANT
+                if repeats:
+                    tags |= self.pending[current]
                 if tags != self.pending[current]:
                     self.pending[current] = tags
                     changed = True
@@ -2994,55 +3054,118 @@ class _Kinds:
         tensor = _scalar_load_tensor(node)
         return None if tensor is None else self.tensor_dtypes.get(tensor)
 
-    def bf16_lane(self, node: ast.expr) -> bool:
-        """Whether ``node`` is a bf16 value the loop body computes (a lane,
-        not a loop invariant)."""
-        if isinstance(node, ast.Name):
-            value = self.local.get(node.id)
-            return value is not None and self._resolve(
-                f"bf16 {node.id}", lambda: self.bf16_lane(value)
-            )
+    def local_value(self, node: ast.expr) -> ast.expr:
+        """What the loop body computes under the name ``node``; ``node`` where
+        it is no name of the body.  (No local reads itself: it would be a
+        running value.)"""
+        while isinstance(node, ast.Name) and node.id in self.local:
+            node = self.local[node.id]
+        return node
+
+    def half_lane(self, node: ast.expr) -> str | None:
+        """The type of ``node`` when it is a 16-bit float the loop body
+        computes (a lane, not a loop invariant), else None."""
+        node = self.local_value(node)
+        path = None
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-            return self.fragment_type(node.value.id) == _BF16_CTOR
-        if isinstance(node, ast.Call):
+            path = self.fragment_type(node.value.id)
+        elif isinstance(node, ast.Call):
+            path = call_path_str(node.func)
             if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "bitcast"
                 and len(node.args) == 1
             ):
-                return call_path_str(node.args[0]) == _BF16_CTOR
-            return (
-                call_path_str(node.func) == _BF16_CTOR
-                or self.load_dtype(node) == _BF16_CTOR
-            )
-        return False
+                path = call_path_str(node.args[0])
+            elif path not in _HALF_CTORS:
+                path = self.load_dtype(node)
+        return path if path in _HALF_CTORS else None
+
+    def widened_lane(self, node: ast.expr) -> _Half | None:
+        """The 16-bit lane that ``node`` widens to fp32: directly, through the
+        body's names, an fp32 conversion of it or an operation NVVM folds away
+        (``x * 1``), or as an element of an fp32 fragment that holds only such
+        lanes of one type.  None for any other value."""
+        names: list[str] = []
+        half: _Half | None = None
+        while True:
+            if isinstance(node, ast.Name):
+                if node.id not in self.local or node.id in self.halves:
+                    half = self.halves.get(node.id)
+                    break
+                names.append(node.id)
+                node = self.local[node.id]
+            elif isinstance(node, ast.BinOp):
+                operand = _folds_to_operand(node, self)
+                if operand is None:
+                    break
+                node = operand
+            elif _is_call(node, _FP32_CTOR, 1):
+                assert isinstance(node, ast.Call)
+                (operand,) = node.args
+                if (type_ := self.half_lane(operand)) is not None:
+                    half = _Half(type_, ast.unparse(operand))
+                    break
+                node = operand
+            else:
+                if (
+                    isinstance(node, ast.Subscript)
+                    and isinstance(node.value, ast.Name)
+                    and self.fragment_type(node.value.id) == _FP32_CTOR
+                ):
+                    wide = self.kernel_wide()
+                    for type_ in sorted(_HALF_CTORS):
+                        if wide.holds_halves(f"{type_} {node.value.id}"):
+                            half = _Half(type_, ast.unparse(node))
+                break
+        self.halves.update(dict.fromkeys(names, half))
+        return half
+
+    def _holds_halves(self, key: str) -> bool:
+        """Whether every value the kernel stores into the fp32 fragment of
+        ``key`` (``<type> <fragment>``) is a widened lane of that 16-bit type
+        (of these kernel-wide kinds)."""
+        type_, tensor = key.split()
+        stored = self.definitions.get(_stored_key(tensor), [])
+        return bool(stored) and all(
+            (half := self.widened_lane(value)) is not None and half.type == type_
+            for value in stored
+        )
 
     def widened_bf16_lane(self, node: ast.expr) -> bool:
         """Whether ``node`` is a bf16 lane widened to fp32, directly, through
         the body's names or through an fp32 fragment that holds only such
         values.  ptxas reads the bf16 half of a register straight into a
         scalar add (``FHADD.BF16``); a packed add needs both lanes widened
-        first, two more instructions per pair."""
-        if isinstance(node, ast.Name):
-            value = self.local.get(node.id)
-            return value is not None and self._resolve(
-                f"widened {node.id}", lambda: self.widened_bf16_lane(value)
-            )
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-            tensor = node.value.id
-            if self.fragment_type(tensor) != _FP32_CTOR:
+        first, two more instructions per pair.  ``r - x`` and ``x + 0.5`` widen
+        them either way, and pairing them would be faster, but it would let
+        bf16 kernels reach the gap that fp32 ones have (KNOWN_GAPS.md,
+        ``cute-packed-sum-beside-a-product-of-known-bits``).
+
+        (``widened_lane`` sees more, and asks for no type.  What a cycle of names
+        is typed as depends on the name asked for first, so the questions that
+        decide what pairs stay as they are.)"""
+        while True:
+            if isinstance(node, ast.Name):
+                value = self.local.get(node.id)
+                if value is None:
+                    return False
+                node = value
+            elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                tensor = node.value.id
+                if self.fragment_type(tensor) != _FP32_CTOR:
+                    return False
+                return self.kernel_wide().widened(tensor)
+            elif _is_call(node, _FP32_CTOR, 1):
+                assert isinstance(node, ast.Call)
+                (operand,) = node.args
+                if self.half_lane(operand) == _BF16_CTOR:
+                    return True
+                if self.kind(operand) != _F32:
+                    return False
+                node = operand
+            else:
                 return False
-            return self.kernel_wide().widened(tensor)
-        if (
-            isinstance(node, ast.Call)
-            and call_path_str(node.func) == _FP32_CTOR
-            and len(node.args) == 1
-        ):
-            (operand,) = node.args
-            return self.bf16_lane(operand) or (
-                self.kind(operand) == _F32 and self.widened_bf16_lane(operand)
-            )
-        return False
 
     def _holds_widened_lanes(self, tensor: str) -> bool:
         """Whether every value the kernel stores into the fp32 fragment
@@ -3063,38 +3186,45 @@ class _Kinds:
         }
         return types.pop() if len(types) == 1 else None
 
-    def _resolve(self, key: str, compute: Callable[[], bool]) -> bool:
-        """``compute()``, or False when ``key`` is already being resolved
-        (a cycle proves nothing)."""
-        if key in self.resolving:
-            return False
-        self.resolving.add(key)
-        try:
-            return compute()
-        finally:
-            self.resolving.discard(key)
-
     def values(self, name: str) -> list[ast.expr]:
         if name in self.local:
             return [self.local[name]]
         return self.definitions.get(name, [])
 
     def name(self, name: str) -> str | None:
+        """The type that all values of ``name`` have, or None.  A name that is
+        read again while it is being decided counts as one without a type, so
+        what a cycle of names is typed as depends on the order in which they are
+        read: here that of the values, each name before what follows it."""
         if name == self.lane:
             return _PY_INT
         if name in self.cache:
             return self.cache[name]
         if name in self.resolving:
             return None
-        values = self.values(name)
-        if not values:
-            return None
-        self.resolving.add(name)
-        kinds = {self.kind(value) for value in values}
-        self.resolving.discard(name)
-        result = kinds.pop() if len(kinds) == 1 else None
-        self.cache[name] = result
-        return result
+        if self.resolving:
+            raise _Undecided(name)
+        # Each name being decided with its values that are left, the next one
+        # last, and the types of those before it.
+        pending: list[tuple[str, list[ast.expr], set[str | None]]] = []
+        undecided = name
+        while undecided not in self.cache:
+            if undecided not in self.resolving:
+                self.resolving.add(undecided)
+                pending.append((undecided, self.values(undecided)[::-1], set()))
+            current, values, kinds = pending[-1]
+            try:
+                while values:
+                    kinds.add(self.kind(values[-1]))
+                    values.pop()
+            except _Undecided as error:
+                undecided = error.name
+                continue
+            pending.pop()
+            self.resolving.discard(current)
+            self.cache[current] = kinds.pop() if len(kinds) == 1 else None
+            undecided = pending[-1][0] if pending else name
+        return self.cache[name]
 
     def kind(self, node: ast.expr) -> str | None:
         if isinstance(node, ast.Constant):
@@ -3638,37 +3768,44 @@ def _fp32_bits(node: ast.expr) -> int | None:
     return (-bits.value if negative else bits.value) & 0xFFFFFFFF
 
 
-def _trace_value(
-    node: ast.expr, kinds: _Kinds, seen: frozenset[str] = frozenset()
-) -> int | float | None:
+def _trace_value(node: ast.expr, kinds: _Kinds) -> int | float | None:
     """The value of the trace-time constant ``node`` when it is plain to
     see (a literal, a sign, a ``cutlass.Float32`` of one, the bits of one,
     a name with that one value), else None; a ``cutlass.Float32`` rounds to
     fp32."""
-    bits = _fp32_bits(node)
-    if bits is not None:
-        return struct.unpack("f", struct.pack("I", bits))[0]
-    if isinstance(node, ast.Constant):
-        value = node.value
-        return (
-            value
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-            else None
-        )
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        value = _trace_value(node.operand, kinds, seen)
-        if value is None or isinstance(node.op, ast.UAdd):
-            return value
-        return -value
-    if _is_call(node, _FP32_CTOR, 1):
-        assert isinstance(node, ast.Call)
-        value = _trace_value(node.args[0], kinds, seen)
-        return None if value is None else _as_f32(value)
-    if isinstance(node, ast.Name) and node.id not in seen:
-        values = kinds.values(node.id)
-        if len(values) == 1:
-            return _trace_value(values[0], kinds, seen | {node.id})
-    return None
+    seen: set[str] = set()
+    # What is done to the constant, the last first.
+    steps: list[Callable[[float], float]] = []
+    while True:
+        bits = _fp32_bits(node)
+        if bits is not None:
+            value = struct.unpack("f", struct.pack("I", bits))[0]
+            break
+        if isinstance(node, ast.Constant):
+            value = node.value
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return None
+            break
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            if isinstance(node.op, ast.USub):
+                steps.append(operator.neg)
+            node = node.operand
+        elif _is_call(node, _FP32_CTOR, 1):
+            assert isinstance(node, ast.Call)
+            steps.append(_as_f32)
+            node = node.args[0]
+        elif (
+            isinstance(node, ast.Name)
+            and node.id not in seen
+            and len(values := kinds.values(node.id)) == 1
+        ):
+            seen.add(node.id)
+            node = values[0]
+        else:
+            return None
+    for step in reversed(steps):
+        value = step(value)
+    return value
 
 
 def _exact_reciprocal(value: float) -> bool:
@@ -3731,6 +3868,39 @@ def _fold_operand(node: ast.BinOp, kinds: _Kinds) -> tuple[ast.expr, bool] | Non
             return operand, True
         if _constants(constant, kinds) & {zero, _UNKNOWN}:
             return operand, False
+    return None
+
+
+def _is_minus_one(node: ast.expr, kinds: _Kinds) -> bool:
+    """Whether ``node`` is plain to see a -1 in fp32: NVVM folds ``x * -1`` to
+    a negation."""
+    value = _trace_value(node, kinds)
+    return value is not None and _as_f32(value) == -1.0
+
+
+def _folds_to_operand(node: ast.BinOp, kinds: _Kinds) -> ast.expr | None:
+    """``x`` when NVVM certainly folds ``node`` to it: the folds of
+    ``_fold_operand`` by a constant that is plain to see, but for those to
+    ``-x`` (``x * -1``, ``-0.0 - x``)."""
+
+    def tagged(side: ast.expr, tag: str) -> bool:
+        value = _trace_value(side, kinds)
+        return (
+            value is not None and _tag(value) == tag and not _is_minus_one(side, kinds)
+        )
+
+    if isinstance(node.op, (ast.Mult, ast.Div)):
+        if tagged(node.right, _ONE):
+            return node.left
+        if isinstance(node.op, ast.Mult) and tagged(node.left, _ONE):
+            return node.right
+    elif isinstance(node.op, ast.Add):
+        if tagged(node.right, _MINUS_ZERO):
+            return node.left
+        if tagged(node.left, _MINUS_ZERO):
+            return node.right
+    elif isinstance(node.op, ast.Sub) and tagged(node.right, _PLUS_ZERO):
+        return node.left
     return None
 
 
@@ -4007,48 +4177,55 @@ def _parents(
     return parents
 
 
+def _reads(walked: Iterable[ast.AST]) -> dict[str, list[ast.Name]]:
+    """The reads of each name."""
+    reads: dict[str, list[ast.Name]] = {}
+    for node in walked:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            reads.setdefault(node.id, []).append(node)
+    return reads
+
+
 def _feeds_a_sum(
     name: str,
-    statements: list[ast.stmt],
+    reads: Mapping[str, list[ast.Name]],
     parents: dict[int, ast.AST],
     kinds: _Kinds,
     carried: set[str],
-    seen: set[str] | None = None,
 ) -> bool:
     """Whether ``name`` (or a value that only forwards it) is an operand of a
     sum or a difference, or reaches a consumer that could contract it.  A
-    ``carried`` name is read outside ``statements`` (after the loop, or by
-    the next lane), where it may be either."""
-    seen = set() if seen is None else seen
+    ``carried`` name is read outside the statements of ``reads`` (after the
+    loop, or by the next lane), where it may be either."""
     if name in carried:
         return True
-    if name in seen:
-        return False
-    seen.add(name)
-    return any(
-        isinstance(node, ast.Name)
-        and node.id == name
-        and isinstance(node.ctx, ast.Load)
-        and _use_feeds_a_sum(node, statements, parents, kinds, carried, seen)
-        for statement in statements
-        for node in ast.walk(statement)
-    )
+    seen = {name}
+    # The reads that are left, the next one last: those of a name that ``name``
+    # is forwarded to come before the rest.
+    pending = reads.get(name, [])[::-1]
+    while pending:
+        reached = _use_feeds_a_sum(pending.pop(), parents, kinds)
+        if isinstance(reached, str):
+            if reached in carried:
+                return True
+            if reached not in seen:
+                seen.add(reached)
+                pending += reads.get(reached, [])[::-1]
+        elif reached:
+            return True
+    return False
 
 
 def _use_feeds_a_sum(
-    node: ast.expr,
-    statements: list[ast.stmt],
-    parents: dict[int, ast.AST],
-    kinds: _Kinds,
-    carried: set[str],
-    seen: set[str],
-) -> bool:
+    node: ast.expr, parents: dict[int, ast.AST], kinds: _Kinds
+) -> bool | str:
+    """Whether the read ``node`` does, or the name it is forwarded to."""
     parent = parents.get(id(node))
     if isinstance(parent, ast.Assign):
         # A plain forward ``u = t``: follow ``u``.
         target = parent.targets[0] if len(parent.targets) == 1 else None
         if isinstance(target, ast.Name) and parent.value is node:
-            return _feeds_a_sum(target.id, statements, parents, kinds, carried, seen)
+            return target.id
         return True
     if isinstance(parent, ast.BinOp):
         if isinstance(parent.op, (ast.Add, ast.Sub)):
@@ -4058,14 +4235,14 @@ def _use_feeds_a_sum(
             and (folded := _fold_operand(parent, kinds)) is not None
             and folded[0] is node
         ):
-            return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+            return _use_feeds_a_sum(parent, parents, kinds)
         return not isinstance(parent.op, (ast.Mult, ast.Div))
     if isinstance(parent, ast.UnaryOp):
-        return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+        return _use_feeds_a_sum(parent, parents, kinds)
     if isinstance(parent, ast.IfExp):
         if parent.test is node:
             return False
-        return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+        return _use_feeds_a_sum(parent, parents, kinds)
     if isinstance(parent, ast.Compare):
         return False
     if isinstance(parent, ast.Call):
@@ -4073,7 +4250,7 @@ def _use_feeds_a_sum(
             return True
         path = call_path_str(parent.func)
         if path == _FP32_CTOR:
-            return _use_feeds_a_sum(parent, statements, parents, kinds, carried, seen)
+            return _use_feeds_a_sum(parent, parents, kinds)
         if _is_call(parent, _FMA_CALL, 3) and "add" in _fma_folds(parent, kinds):
             # Folded into the sum of its other operands.
             return True
@@ -4081,6 +4258,168 @@ def _use_feeds_a_sum(
         # (a later loop may read the element into a sum).
         return path not in _NON_CONTRACTING_CONSUMERS
     return True
+
+
+def _fhfma_lanes(
+    factors: Sequence[ast.expr], kinds: _Kinds
+) -> tuple[_Half, _Half] | None:
+    """The lanes of ``factors`` when ``FHFMA`` reads both from their half of a
+    register: two widened lanes of one 16-bit type."""
+    x, y = map(kinds.widened_lane, factors)
+    if x is None or y is None or x.type != y.type:
+        return None
+    return x, y
+
+
+def _direct_halves(value: ast.expr, kinds: _Kinds) -> list[ast.expr]:
+    """The operands of ``value``, widened 16-bit lanes, that a scalar
+    instruction reads straight from their half of a register: ``x`` and ``y``
+    of ``x + r``, ``x - r`` and ``x + y`` (``FHADD``) and of ``fma(x, y, r)``
+    (``FHFMA``).  ptxas has none for the subtrahend, for a sum with a constant,
+    for an fma with one factor of 32 bits or a negated addend, or for the
+    addend: those it widens first.
+
+    The square of an fp16 lane (``fma(x, x, r)``) is left out although it has
+    one: packed, it needs one lane widened, not two, and was up to 1.04x
+    faster (GB200)."""
+    if isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub)):
+        sides = [(value.left, value.right)]
+        if isinstance(value.op, ast.Add):
+            sides.append((value.right, value.left))
+        return [
+            lane
+            for lane, other in sides
+            if kinds.widened_lane(lane) is not None
+            and _trace_value(other, kinds) is None
+        ]
+    if _is_call(value, _FMA_CALL, 3):
+        assert isinstance(value, ast.Call)
+        *factors, addend = value.args
+        addend = kinds.local_value(addend)
+        negated = (
+            isinstance(addend, ast.UnaryOp)
+            and isinstance(addend.op, ast.USub)
+            and _trace_value(addend, kinds) is None
+        )
+        lanes = _fhfma_lanes(factors, kinds)
+        if lanes is not None and not negated:
+            x, y = lanes
+            if x != y or x.type == _BF16_CTOR:
+                return factors
+    return []
+
+
+def _widened_anyway(
+    walked: Iterable[ast.AST], paired: set[int], kinds: _Kinds
+) -> set[_Half]:
+    """The 16-bit lanes that a loop body computes with in 32 bits, paired or
+    not: the operands of each sum, product, quotient, fma, extremum and math
+    function that no scalar instruction reads as halves (``_direct_halves``).
+    A sum contracts a product that it reads: that widens the sum's other
+    operand (``FFMA``), and the factors unless they are two lanes and no
+    difference reads the product (``FHFMA``).  Not a lane that is only compared,
+    selected, narrowed again or handed on."""
+    # The product that each name of the body stands for.
+    product_of: dict[str, ast.BinOp] = {}
+
+    def product(node: ast.expr) -> ast.BinOp | None:
+        while True:
+            if _is_call(node, _FP32_CTOR, 1):
+                assert isinstance(node, ast.Call)
+                node = node.args[0]
+            elif (
+                isinstance(node, ast.BinOp)
+                and (operand := _folds_to_operand(node, kinds)) is not None
+            ):
+                node = operand
+            else:
+                break
+        if isinstance(node, ast.Name):
+            return product_of.get(node.id)
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Mult)
+            and not any(_is_minus_one(side, kinds) for side in (node.left, node.right))
+        ):
+            return node
+        return None
+
+    # (in the body's order: a name reads those before it)
+    for name, value in kinds.local.items():
+        if (found := product(value)) is not None:
+            product_of[name] = found
+    # Each operation with the operands that it widens, and the products that
+    # sums and that differences read.
+    operations: list[tuple[ast.expr, list[ast.expr]]] = []
+    added: set[int] = set()
+    subtracted: set[int] = set()
+    for node in walked:
+        if isinstance(node, ast.BinOp):
+            if _folds_to_operand(node, kinds) is not None:
+                continue
+            operands = [node.left, node.right]
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                products = [p for each in operands if (p := product(each)) is not None]
+                read = added if isinstance(node.op, ast.Add) else subtracted
+                read.update(map(id, products))
+                if products:
+                    operations.append((node, operands))
+                    continue
+        elif isinstance(node, ast.Call) and (
+            (path := call_path_str(node.func) or "").startswith("cute.math.")
+            or path in ("cute.arch.fmax", "cute.arch.fmin")
+        ):
+            operands = node.args
+        else:
+            continue
+        # (a packed operation widens all that it reads)
+        halves = [] if id(node) in paired else _direct_halves(node, kinds)
+        direct = set(map(id, halves))
+        operations.append((node, [each for each in operands if id(each) not in direct]))
+    contracted = added - subtracted
+    return {
+        half
+        for node, operands in operations
+        if not (
+            id(node) in contracted
+            and isinstance(node, ast.BinOp)
+            and _fhfma_lanes([node.left, node.right], kinds) is not None
+        )
+        for operand in operands
+        if (half := kinds.widened_lane(operand)) is not None
+    }
+
+
+def _pairs_worth_widening(
+    pairs: dict[int, str],
+    body: list[ast.stmt],
+    walked: Sequence[ast.AST],
+    kinds: _Kinds,
+) -> dict[int, str]:
+    """``pairs`` (``_arithmetic_pairs``) without the sums, differences and fmas
+    that would widen a 16-bit lane for nothing else: their scalar instruction
+    reads it from its half of a register.  Asked last, and of the operands'
+    spelling alone, so that what may pair at all is decided as if there were no
+    such lanes."""
+    halves: dict[int, set[_Half | None]] = {}
+    paired: set[int] = set()
+    for index, kind in pairs.items():
+        value = cast("ast.Assign", body[index]).value
+        if kind == "fma" or (
+            isinstance(value, ast.BinOp)
+            and None in map(kinds.widened_lane, (value.left, value.right))
+        ):
+            halves[index] = set(map(kinds.widened_lane, _direct_halves(value, kinds)))
+        else:
+            paired.add(id(value))
+    if not any(halves.values()):
+        return pairs
+    widened = _widened_anyway(walked, paired, kinds)
+    return {
+        index: kind
+        for index, kind in pairs.items()
+        if halves.get(index, set()) <= widened
+    }
 
 
 def _arithmetic_pairs(
@@ -4111,7 +4450,9 @@ def _arithmetic_pairs(
         definitions.summaries,
     )
     products = _Products(kinds)
-    parents = _parents(body)
+    walked = _walked(body)
+    parents = _parents(body, walked)
+    reads = _reads(walked)
     result: dict[int, str] = {}
     for index, statement in enumerate(body):
         if not (
@@ -4149,7 +4490,7 @@ def _arithmetic_pairs(
             # operation would compute.
             continue
         if kind == "mul":
-            if _feeds_a_sum(name, body, parents, kinds, carried):
+            if _feeds_a_sum(name, reads, parents, kinds, carried):
                 continue
         elif any(
             products.may_be_product(operand) or kinds.widened_bf16_lane(operand)
@@ -4157,7 +4498,7 @@ def _arithmetic_pairs(
         ):
             continue
         result[index] = kind
-    return result
+    return _pairs_worth_widening(result, body, walked, kinds)
 
 
 def _match_arithmetic(statement: ast.stmt, kind: str) -> _Pair:
