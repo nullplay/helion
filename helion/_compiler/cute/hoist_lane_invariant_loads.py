@@ -133,19 +133,24 @@ and only integers move, so the results are unchanged bit for bit.
 from __future__ import annotations
 
 import ast
+from collections import Counter
+from functools import partial
 from typing import TYPE_CHECKING
 from typing import TypeGuard
 
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ..ast_read_writes import binding_names
 from ..ast_read_writes import binding_targets
+from ..ast_read_writes import bindings
+from ..ast_read_writes import target_names
 from ._ast_pass_utils import _FOLD_DOT_HELPER
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import names_read
-from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import resolve_alias
 from ._ast_pass_utils import tensor_roots_may_alias
@@ -155,9 +160,10 @@ from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _is_private_store_staging_append
+from .hoist_lane_invariant_reductions import _is_private_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
+from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import call_write_roots
 from .packet_access import match_packet_access
 from .packet_access import store_pointer
@@ -167,6 +173,7 @@ from .scalar_integer import _integer_expression
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
 
@@ -217,8 +224,11 @@ class _Context:
         rmem_names: set[str],
         integer_names: Collection[str],
         float_names: Collection[str],
+        comparison_calls: bool = False,
     ) -> None:
         self.body = body
+        # Whether comparison calls are integral (``_integral``).
+        self.comparison_calls = comparison_calls
         self.tensor_names = set(tensor_dtypes)
         # The integer and boolean tensors, the only ones whose loads move.
         self.integer_tensors = {
@@ -240,8 +250,19 @@ class _Context:
         # from one (``doc = doc_lanes[lane]``) is integral.
         self.integer_tables: set[str] = set()
 
-    def canonical(self, names: set[str]) -> set[str]:
+    def canonical(self, names: Iterable[str]) -> set[str]:
         return {resolve_alias(name, self.rename_groups) for name in names}
+
+    def bindings(self, node: ast.AST) -> Counter[str]:
+        """How many times ``node`` binds or deletes each group."""
+        return Counter(
+            resolve_alias(name.id, self.rename_groups) for name in bindings(node)
+        )
+
+    def reads(self, *nodes: ast.AST) -> set[str]:
+        """The groups ``nodes`` read (``_read_name``)."""
+        names = (_read_name(child) for node in nodes for child in ast.walk(node))
+        return self.canonical(name for name in names if name is not None)
 
     def integral_names(self) -> set[str]:
         """``integral_bound_names`` of the kernel body, computed on first use."""
@@ -253,6 +274,9 @@ class _Context:
                 integer_tensors=self.integer_tensors,
                 rename_groups=self.rename_groups,
                 integer_tables=self.integer_tables,
+                integer_value=partial(
+                    _integral, comparison_calls=self.comparison_calls
+                ),
             )
         return self._integral_names
 
@@ -457,8 +481,9 @@ def _loop_admits_hoisting(
                     node, allow_load=True, allow_reduction=tables
                 )
                 or (tables and _policy_load(node) is not None)
-                or _is_private_store_staging_append(node)
+                or _is_private_append(node)
                 or path in _LOOP_CALLS
+                or path == PERSISTENT_BRANCH_VEC_LOAD
                 or _trace_list_append(node, lists) is not None
             ):
                 return None
@@ -489,14 +514,9 @@ def _loop_writes(loop: ast.For, ctx: _Context) -> dict[str, int]:
     group, with the number of writes.  A register an element store or a
     staging append writes counts twice: it is never a value that moves, and
     nothing reading it moves either."""
-    writes: dict[str, int] = {}
-    for node in ast.walk(loop):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            name = resolve_alias(node.id, ctx.rename_groups)
-            writes[name] = writes.get(name, 0) + 1
-    for root in _mutation_roots(loop):
-        name = resolve_alias(root, ctx.rename_groups)
-        writes[name] = writes.get(name, 0) + 2
+    writes = ctx.bindings(loop)
+    for name in ctx.canonical(_mutation_roots(loop)):
+        writes[name] += 2
     return writes
 
 
@@ -602,7 +622,7 @@ def _only_integers_become_invariant(
         if (
             _rounds(node)
             and made_invariant(node)
-            and not _integral(node, integral, ctx.integer_tensors)
+            and not _integral(node, integral, ctx.integer_tensors, ctx.comparison_calls)
         ):
             return False
     return True
@@ -692,7 +712,7 @@ def _loop_invariant_names(
                 stores.append((where, values, node))
             else:
                 stores.extend((where, [arg], node) for arg in node.args)
-        elif isinstance(node, ast.Call) and _is_private_store_staging_append(node):
+        elif isinstance(node, ast.Call) and _is_private_append(node):
             stores.append((None, node.args, node))
         elif (
             isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))
@@ -737,7 +757,7 @@ def _loop_invariant_names(
     def record(target: ast.expr, value: ast.expr, extra: set[str]) -> None:
         for part, part_value in _paired(target, value):
             value_reads = reads_of(part_value) | extra
-            for name in names_stored_or_deleted(part):
+            for name in target_names(part):
                 group = resolve_alias(name, ctx.rename_groups)
                 reads_of_writes.setdefault(group, []).append(value_reads)
 
@@ -897,13 +917,25 @@ def _memory_subscript(node: ast.AST) -> TypeGuard[ast.Subscript]:
     )
 
 
-def _integral(node: ast.expr, integral: set[str], integer_tensors: set[str]) -> bool:
+def _integral(
+    node: ast.expr,
+    integral: set[str],
+    integer_tensors: set[str],
+    comparison_calls: bool = False,
+) -> bool:
     """Whether ``node`` yields an integer or a boolean: an ``integral`` name,
     an integer literal, an integer or boolean conversion (whatever it
     converts: arithmetic inside it is checked as its own operation), a load
     of ``integer_tensors`` or a scalar ``cute.arch.load`` of an integer
     carrier, an address, or integer arithmetic (an operator or a call that
-    computes one, ``_binary``), comparisons and selects over such values."""
+    computes one, ``_binary``), comparisons and selects over such values.  With
+    ``comparison_calls``, ``operator.lt(n, 0)`` is a comparison too, how a mask
+    or ``torch.where`` spells one: what a wrapped base ``n + 16 if
+    operator.lt(n, 0) else n`` chooses by."""
+
+    def whole(value: ast.expr) -> bool:
+        return _integral(value, integral, integer_tensors, comparison_calls)
+
     if isinstance(node, ast.Constant):
         return type(node.value) in (int, bool)
     if isinstance(node, ast.Name):
@@ -917,32 +949,32 @@ def _integral(node: ast.expr, integral: set[str], integer_tensors: set[str]) -> 
     if access is not None and access.kind == "arch_load":
         # A scalar ``cute.arch.load`` yields the carrier type it names.
         return access.carrier in CUTLASS_INTEGER_TYPE_NAMES
+    if (
+        comparison_calls
+        and isinstance(node, ast.Call)
+        and call_path_str(node.func) in COMPARISON_CALLS
+    ):
+        return all(map(whole, node.args))
     if (binary := _binary(node)) is not None:
         op, left, right = binary
         if isinstance(op, (ast.Add, ast.Sub)) and _is_pointer(
             left, integral, integer_tensors
         ):
             # An address: a tensor's iterator plus integer offsets.
-            return _integral(right, integral, integer_tensors)
+            return whole(right)
         return isinstance(op, _INTEGER_OPERATORS) and all(
-            _integral(side, integral, integer_tensors) for side in (left, right)
+            whole(side) for side in (left, right)
         )
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, (ast.Not, ast.Invert, ast.USub, ast.UAdd)) and (
-            _integral(node.operand, integral, integer_tensors)
+            whole(node.operand)
         )
     if isinstance(node, ast.Compare):
-        return all(
-            _integral(operand, integral, integer_tensors)
-            for operand in (node.left, *node.comparators)
-        )
+        return all(whole(operand) for operand in (node.left, *node.comparators))
     if isinstance(node, ast.BoolOp):
-        return all(_integral(value, integral, integer_tensors) for value in node.values)
+        return all(whole(value) for value in node.values)
     if isinstance(node, ast.IfExp):
-        return all(
-            _integral(part, integral, integer_tensors)
-            for part in (node.test, node.body, node.orelse)
-        )
+        return all(whole(part) for part in (node.test, node.body, node.orelse))
     # Launch coordinates, layout strides and loads of integer tensors.
     return _integer_expression(node, "", integral, integer_tensors=integer_tensors)
 
@@ -1062,8 +1094,11 @@ def _table_integral(value: ast.expr, known: set[str], ctx: _Context) -> bool:
         and len(value.args) == 2
         and not value.keywords
     ):
-        return all(_integral(arg, known, ctx.integer_tensors) for arg in value.args)
-    return _integral(value, known, ctx.integer_tensors)
+        return all(
+            _integral(arg, known, ctx.integer_tensors, ctx.comparison_calls)
+            for arg in value.args
+        )
+    return _integral(value, known, ctx.integer_tensors, ctx.comparison_calls)
 
 
 def _trace_lists(body: list[ast.stmt]) -> set[str]:
@@ -1107,10 +1142,10 @@ def _integer_arithmetic(
         and (
             _table_integral(value, known, ctx)
             if tables
-            else _integral(value, known, ctx.integer_tensors)
+            else _integral(value, known, ctx.integer_tensors, ctx.comparison_calls)
         )
         and all(
-            _integral(node, known, ctx.integer_tensors)
+            _integral(node, known, ctx.integer_tensors, ctx.comparison_calls)
             for node in ast.walk(value)
             if _rounds(node)
         )
@@ -1170,18 +1205,37 @@ def _copyable_definition(value: ast.expr, known: set[str], ctx: _Context) -> boo
 _MAX_TABLE_VALUES = 32
 
 
-def _names_read_outside(body: list[ast.stmt], loop: ast.For) -> set[str]:
-    """The names ``body`` reads outside ``loop``, a statement of it."""
+def _read_name(node: ast.AST) -> str | None:
+    """The name that ``node`` itself reads: a load, or the target of ``key +=
+    1``, whose context is that of a store."""
+    if isinstance(node, ast.AugAssign):
+        node = node.target
+        return node.id if isinstance(node, ast.Name) else None
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        return node.id
+    return None
+
+
+def _table_names(ctx: _Context, outer: ast.For) -> tuple[set[str], set[str]]:
+    """Spellings taken anywhere, and rename groups read outside ``outer``.
+
+    ``last_key = key`` or ``key += 1`` after the rows (or on an enclosing
+    loop's next trip) needs the rows to keep binding ``key`` from a table. A
+    moved statement counts as outside even if the rows also contain it.
+    """
+    taken = {node.id for node in ast.walk(outer) if isinstance(node, ast.Name)}
     reads: set[str] = set()
-    pending: list[ast.AST] = list(body)
+    pending: list[ast.AST] = [*ctx.body, *ctx.moved]
     while pending:
         node = pending.pop()
-        if node is loop:
+        if node is outer:
             continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            reads.add(node.id)
+        if isinstance(node, ast.Name):
+            taken.add(node.id)
+        if (name := _read_name(node)) is not None:
+            reads.add(name)
         pending.extend(ast.iter_child_nodes(node))
-    return reads
+    return taken, ctx.canonical(reads)
 
 
 def _read_tables(
@@ -1219,23 +1273,19 @@ def _read_tables(
 def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     """``outer`` preceded by the tables of its inner lane loops' repeated
     loads (see the module docstring), or ``[outer]``."""
-    if loop_extent(outer, kinds=("constexpr",), minimum=2) is None:
+    if loop_extent(outer, kinds=("constexpr",), minimum=2) is None or not any(
+        isinstance(stmt, ast.For) for stmt in outer.body
+    ):
         return [outer]
     store_roots = _loop_admits_hoisting(outer, ctx, tables=True)
     if store_roots is None:
         return [outer]
-    written = ctx.canonical(names_stored_or_deleted(outer) | _mutation_roots(outer))
-    taken = {
-        node.id
-        for node in ast.walk(ast.Module(body=[*ctx.body, *ctx.moved], type_ignores=[]))
-        if isinstance(node, ast.Name)
-    }
+    # How many times ``outer`` binds each name.  Its rows change only once a
+    # table is made, after which no leading definition is looked for.
+    bound = ctx.bindings(outer)
+    written = {*bound, *ctx.canonical(_mutation_roots(outer))}
     known = set(ctx.integral_names())
-    # Names read anywhere but in ``outer`` (after it, or by an enclosing
-    # loop's next iteration): a chain name among them keeps its binding in
-    # the rows, from its table, or ``last_key = key`` after the loop would
-    # read a name the rows no longer bind.
-    read_outside = ctx.canonical(_names_read_outside([*ctx.body, *ctx.moved], outer))
+    table_names = None
     prefix: list[ast.stmt] = []
     prefix_names: set[str] = set()
     tables: list[ast.stmt] = []
@@ -1258,14 +1308,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
             reads = ctx.canonical(names_read(value))
             if (
                 target not in outer_reads
-                and sum(
-                    1
-                    for node in ast.walk(outer)
-                    if isinstance(node, ast.Name)
-                    and isinstance(node.ctx, ast.Store)
-                    and resolve_alias(node.id, ctx.rename_groups) == target
-                )
-                == 1
+                and bound[target] == 1
                 and all(read not in written or read in prefix_names for read in reads)
                 and _copyable_definition(value, known, ctx)
             ):
@@ -1283,13 +1326,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
         ):
             continue
         lane = stmt.target.id
-        inner_writes: dict[str, int] = {}
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name) and isinstance(
-                node.ctx, (ast.Store, ast.Del)
-            ):
-                key = resolve_alias(node.id, ctx.rename_groups)
-                inner_writes[key] = inner_writes.get(key, 0) + 1
+        inner_writes = ctx.bindings(stmt)
         chain: list[tuple[int, str]] = []
         chain_names: set[str] = set()
         read_before: set[str] = set()
@@ -1301,7 +1338,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
                 target = resolve_alias(name, ctx.rename_groups)
                 reads = ctx.canonical(names_read(value))
                 if (
-                    inner_writes.get(target) == 1
+                    inner_writes[target] == 1
                     and target not in read_before
                     and all(
                         read == lane
@@ -1320,23 +1357,26 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
                         for node in ast.walk(value)
                     )
             read_before |= ctx.canonical(names_read(inner_stmt))
+        if not loads:
+            continue
+        # Only a chain with a load needs the names of the whole kernel, and
+        # one scan serves every inner loop of ``outer``: a scan for each of a
+        # kernel's sibling loops costs the square of their number.
+        if table_names is None:
+            table_names = _table_names(ctx, outer)
+        taken, read_outside = table_names
         chain_indices = {index for index, _ in chain}
         # The names of the chain the rows still read. An address temporary
         # that only table loads read (``key`` of ``doc = load(seeds + key)``)
         # goes dead once the loads come from tables: it gets no table and
         # leaves the row loop, and takes no value of the budget below.
-        read_by_rows = set().union(
+        read_by_rows = read_outside | ctx.reads(
             *(
-                ctx.canonical(names_read(inner))
+                inner
                 for index, inner in enumerate(stmt.body)
                 if index not in chain_indices
             ),
-            *(
-                ctx.canonical(names_read(other))
-                for other in outer.body
-                if other is not stmt
-            ),
-            read_outside,
+            *(other for other in outer.body if other is not stmt),
         )
         kept = {
             index: name
@@ -1345,11 +1385,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
         }
         # Every table entry stays live across the whole outer loop: at most
         # _MAX_TABLE_VALUES of them.
-        if (
-            not loads
-            or not kept
-            or table_values + lane_extent * len(kept) > _MAX_TABLE_VALUES
-        ):
+        if not kept or table_values + lane_extent * len(kept) > _MAX_TABLE_VALUES:
             continue
         # Every spelling of a chain name's rename group that the chain reads
         # (``key_1 = base + lane`` read as ``key``) reads the table loop's
@@ -1432,6 +1468,7 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
         tables.extend(new_tables)
         ctx.integer_tables |= set(lists.values())
         table_lanes.add(table_lane)
+        # (in place: ``table_names`` holds this set for the next inner loop)
         taken |= set(renames.values()) | set(lists.values())
     if not tables:
         return [outer]
@@ -1451,6 +1488,71 @@ def _tabulate_inner_loads(outer: ast.For, ctx: _Context) -> list[ast.stmt]:
     # around the tables can tell their address arithmetic is integer.
     ctx.forget_derived_names()
     return [*used, *tables, outer]
+
+
+def _drop_repeated_loads(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
+    """``body`` without the scalar integer loads it makes again: each sweep of
+    a row gives up the same base::
+
+        base = (idx.iterator + ...).load()
+        for synthetic_lane_1 in range_constexpr(8):
+            ...  # the mean
+        base = (idx.iterator + ...).load()  # dropped
+        for synthetic_lane_1 in range_constexpr(8):
+            ...  # the variance
+
+    The kernel never writes the loaded tensors, and no statement in between
+    writes the name or a name of the address, so ``base`` holds the value.  A
+    call that may write memory it does not name, such as an impure inline
+    asm, may write them.  An address that reads an element of a name
+    (``offsets[0]``) is not followed: another name may write it."""
+    written = [
+        roots
+        for node in ast.walk(ast.Module(body=[*body, *ctx.body], type_ignores=[]))
+        if isinstance(node, ast.Call)
+        and ((roots := _write_roots(node, ctx)) is None or roots)
+    ]
+
+    def read_only(pointer: ast.AST) -> bool:
+        roots = _address_roots(pointer, ctx.tensor_names)
+        return (
+            not any(
+                isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                for node in ast.walk(pointer)
+            )
+            and roots is not None
+            and roots <= ctx.integer_tensors
+            and not any(
+                tensor_roots_may_alias(roots, destination, ctx.disjoint)
+                for destination in written
+            )
+        )
+
+    # Each name a load assigned: the value's text, and the names it reads.
+    held: dict[str, tuple[str, set[str]]] = {}
+    kept: list[ast.stmt] = []
+    for stmt in body:
+        loaded = None
+        if (assignment := name_assignment(stmt)) is not None:
+            name, value = assignment
+            pointer = _scalar_load_pointer(value)
+            if pointer is not None and read_only(pointer):
+                reads = ctx.canonical(names_read(value))
+                if resolve_alias(name, ctx.rename_groups) not in reads:
+                    loaded = name, ast.unparse(value), reads
+                    if held.get(name, ("",))[0] == loaded[1]:
+                        continue
+        writes = ctx.canonical(binding_names(stmt) | _mutation_roots(stmt))
+        held = {
+            name: (text, reads)
+            for name, (text, reads) in held.items()
+            if resolve_alias(name, ctx.rename_groups) not in writes
+            and not reads & writes
+        }
+        if loaded is not None:
+            held[loaded[0]] = loaded[1:]
+        kept.append(stmt)
+    return kept
 
 
 def _rewrite(body: list[ast.stmt], ctx: _Context) -> list[ast.stmt]:
@@ -1481,9 +1583,12 @@ def hoist_lane_invariant_loads(
     rename_groups: Mapping[str, str] | None = None,
     integer_names: Collection[str] = (),
     float_names: Collection[str] = (),
+    indexed_rows: bool = False,
 ) -> list[ast.stmt]:
     """Move lane-invariant integer loads in front of their lane loops (see
-    the module docstring).  ``integer_names`` and ``float_names`` are the
+    the module docstring).  With ``indexed_rows``, a base may choose by a
+    comparison call (``_integral``), and one load of each base is kept
+    (``_drop_repeated_loads``).  ``integer_names`` and ``float_names`` are the
     kernel's integer and float names that ``body`` reads without assigning
     them: constexprs and parameters."""
     rmem_names = {
@@ -1500,5 +1605,7 @@ def hoist_lane_invariant_loads(
         rmem_names,
         integer_names,
         float_names,
+        indexed_rows,
     )
-    return _rewrite(body, ctx)
+    result = _rewrite(body, ctx)
+    return _drop_repeated_loads(result, ctx) if indexed_rows else result

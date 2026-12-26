@@ -16,11 +16,13 @@ from torch._prims_common import is_non_overlapping_and_dense_or_false
 from .. import config
 from ..lowering.softmax_division import ieee_division
 from ..support import ONLINE_SOFTMAX
+from ..support import default_config_facts
 from ..support import emulate_half_erf
 from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
+from .explicit_casts import restore_conversions
 from .online_softmax import online_softmax_patterns
 
 
@@ -135,14 +137,44 @@ def preserve_matmul_output_strides(graph: torch.fx.Graph) -> None:
             source.meta["inductor_realize_to_strides"] = True
 
 
+# The ops whose arguments the lowerings of this package read by position.
+_READ_BY_POSITION = (
+    torch.ops.aten.constant_pad_nd.default,
+    torch.ops.aten.mm.default,
+    torch.ops.aten.permute.default,
+    torch.ops.aten.unsqueeze.default,
+)
+
+
+def write_arguments_by_position(graph: torch.fx.Graph) -> None:
+    """Give each call of _READ_BY_POSITION its arguments in the order of the
+    schema. An earlier pass may have written
+        constant_pad_nd(z, pad=[0, 3], value=2.0)
+    where the lowerings read node.args[1]. Not every op of ATen: Inductor's
+    lowering of var.dim takes its keepdim by keyword alone."""
+    for target in _READ_BY_POSITION:
+        for node in graph.find_nodes(op="call_function", target=target):
+            if not node.kwargs:
+                continue
+            args, kwargs = [*node.args], dict(node.kwargs)
+            for argument in target._schema.arguments[len(args) :]:
+                if argument.name not in kwargs:
+                    break
+                args.append(kwargs.pop(argument.name))
+            node.args, node.kwargs = tuple(args), kwargs
+
+
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
-    before it (`inner`). For CuTe it sets the stride hint on matmul
-    epilogues. With cuda_backend "helion" before PyTorch 2.17 it
-    rewrites softmax to online softmax, as Inductor does for Triton:
-    torch.softmax(x, -1) is then one pass over each row for the max and the
-    sum of exps (online_softmax_reduce), and one that writes
+    before it (`inner`). It first restores the conversions that
+    explicit_casts.py kept apart (restore_conversions()), and it writes the
+    arguments that the lowerings read by position (write_arguments_by_position()).
+    For CuTe it sets the
+    stride hint on matmul epilogues. With cuda_backend "helion" before
+    PyTorch 2.17 it rewrites softmax to online softmax, as Inductor does for
+    Triton: torch.softmax(x, -1) is then one pass over each row for the max and
+    the sum of exps (online_softmax_reduce), and one that writes
     exp(x - max) / sum, rather than three. From 2.17 on, Inductor's own
     pattern pass rewrites it, for HelionScheduling's feature ONLINE_SOFTMAX.
     A softmax over a cat is its parts' by then (HelionPostGradPrePass)."""
@@ -151,8 +183,12 @@ class HelionPostGradPass(CustomGraphModulePass):
         self.inner = inner
 
     def __call__(self, gm: torch.fx.GraphModule) -> None:
+        if inductor_config.cuda_backend == "helion":
+            restore_conversions(gm.graph)
         if self.inner is not None:
             self.inner(gm)
+        if inductor_config.cuda_backend == "helion":
+            write_arguments_by_position(gm.graph)
         # Choosing where to store the base also changes which kernel
         # computes the epilogue. Only CuTe has been measured for this
         # tradeoff between dot tile choices and an extra matrix store.
@@ -189,4 +225,13 @@ class HelionPostGradPass(CustomGraphModulePass):
         division = ieee_division() if helion else None
         # HELION_FAST_MATH also controls the emulated half erf lowering.
         half_erf = emulate_half_erf() if helion else None
-        return (get_hash_for_files((__file__,)), inner, reductions, division, half_erf)
+        # The plan of mixed sums relies on the default configs of its kernels.
+        defaults = default_config_facts() if helion else None
+        return (
+            get_hash_for_files((__file__,)),
+            inner,
+            reductions,
+            division,
+            half_erf,
+            defaults,
+        )
