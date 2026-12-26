@@ -92,6 +92,7 @@ from torch.utils._sympy.functions import ModularIndexing
 
 from .transposed_pads import _writes_between
 from .transposed_pads import _written
+from .transposed_pads import static_ints
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -112,14 +113,6 @@ VIEWS = (
     aten.reshape.default,
     aten.unsqueeze.default,
 )
-
-
-def static_ints(values: Sequence[object]) -> list[int] | None:
-    """`values` as Python ints where each is a constant (an int, or a sympy
-    Integer of an IR node's size), else None (a dynamic size)."""
-    if not all(isinstance(v, (int, sympy.Integer)) for v in values):
-        return None
-    return [int(cast("int", v)) for v in values]
 
 
 def exprs(*values: int) -> list[sympy.Expr]:

@@ -47,7 +47,13 @@ reader left, and the scheduler drops it.
 
 The values do not change: the pad computes the ops that stored z, in the
 same order on the same inputs, and is stored, and the transposes copy it.
-Declines (the pads then read the stored value, as before): a value that
+A pointwise value that is still inline needs no such copy. Keep its plain
+pad pointwise like its transposes, so one kernel can store all the layouts
+from a single computation rather than writing the fill separately. On untuned
+CuTe, leave batched transposes and a value that a kernel with a reduction of
+its rows computes (_computed_by_rows()) to the original lowering.
+
+The recomputation into a stored pad declines for a value that
 another op than the pads reads; pads that are not one pad and its transposes
 (other paddings, other fills, a fill of the other sign, permutations); a
 value Inductor did not store, or stored for another reason (a reduction, an
@@ -56,8 +62,9 @@ into by its own lowering (scatter); a value an op writes in place
 (index_put_), or an op from it to a pad with effects or a higher-order op (a
 user Triton kernel's write in place); a value whose inputs, or a pad,
 something wrote into before the pads lower, through any buffer sharing their
-storage (V.graph.mutated_buffers). (Sizes are constants: helion.inductor
-fails the compile of a symbolic one.) The group decides once, at whichever
+storage (V.graph.mutated_buffers). The pad widths and the fill must be
+constants, not FX inputs such as symbolic widths.
+The group decides once, at whichever
 pad Inductor lowers first, so that it never declines at one pad and fires at
 another (which would compute the value twice), and its pad is never padded
 in place (config.inplace_padding, for a pad only a matmul reads), which
@@ -73,6 +80,7 @@ from typing import Any
 from typing import cast
 import weakref
 
+import sympy
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
@@ -80,9 +88,12 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config as helion_config
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
 aten = torch.ops.aten
 
@@ -132,8 +143,8 @@ def _reads_only_input(user: torch.fx.Node, node: torch.fx.Node) -> bool:
 
 def _pad_args(pad: torch.fx.Node) -> tuple[list[tuple[int, int]], object]:
     """The (low, high) padding of each dim of the input of `pad`, a
-    constant_pad_nd of constant sizes (_view_args()), outermost first, and
-    its fill."""
+    constant_pad_nd of constant widths (TransposedPads.find()), outermost
+    first, and its fill."""
     ints = cast("list[int]", pad.args[1])
     value = pad.args[2] if len(pad.args) > 2 else 0
     ndim = cast("torch.fx.Node", pad.args[0]).meta["val"].dim()
@@ -159,8 +170,8 @@ class TransposedPads:
     def find(node: torch.fx.Node) -> TransposedPads | None:
         """The TransposedPads that the pad `node` belongs to, when every op
         that reads its value (and the views of it) is that pad or one of its
-        transposes, and no op between the value and them writes into a
-        tensor; None otherwise."""
+        transposes, the pad widths and fill are constants, and no op between
+        the value and them writes into a tensor; None otherwise."""
         base = cast("torch.fx.Node", node.args[0])
         if base.op == "call_function" and base.target is PERMUTE:
             base = cast("torch.fx.Node", base.args[0])
@@ -188,6 +199,13 @@ class TransposedPads:
         if len(pads) != 1 or not permuted:
             return None
         (pad,) = pads
+        # Both paths replay the pad's FX arguments, not the lowered ones.
+        # In pad(z, [0, w]) and pad(z.t(), [0, 0, 0, w]), w can be an
+        # FX placeholder. Replaying it builds size + Node (TypeError)
+        # instead of size + Symbol. Leave such pads to Inductor, including
+        # when it visits the transpose first.
+        if any(len(p.all_input_nodes) != 1 for p in (pad, *permuted)):
+            return None
         pairs, value = _pad_args(pad)
         for pad_t, perm in permuted.items():
             found_t = _pad_args(pad_t)
@@ -211,8 +229,8 @@ class TransposedPads:
             ):
                 # A view's parent read by another op too, as z.sum(-1) of z
                 # reshaped and padded: as for z read by another op above. A
-                # keyword dim, a post-grad pass's unsqueeze(z, dim=0), would
-                # fail _view_args(): "unsqueeze() missing ... argument: 'dim'".
+                # keyword dim, a post-grad pass's squeeze(z, dim=0), would get
+                # lost in _view_args(), and squeeze(z) drops every dim of one.
                 return None
             source = parent
         # fx nodes compare by their order in the graph.
@@ -280,6 +298,14 @@ def _same_fill(a: object, b: object) -> bool:
     return type(a) is type(b) and a == b
 
 
+def _storage(x: object) -> object:
+    """What holds the values of the lowered tensor `x`, behind its views."""
+    storage: object = x.data if isinstance(x, ir.TensorBox) else None
+    while isinstance(storage, ir.BaseView):
+        storage = storage.data
+    return storage
+
+
 def _stored_pointwise(x: object, source: torch.fx.Node) -> ir.Pointwise | None:
     """The Pointwise that lowering `source` returned, when Inductor stored it
     and `x`, the lowered input of a pad, views that storage (a view that
@@ -288,9 +314,7 @@ def _stored_pointwise(x: object, source: torch.fx.Node) -> ir.Pointwise | None:
     stores lest inlining it overflow Python's recursion
     (GraphLowering.run_node()), or a stored buffer a lowering writes into
     (V.graph.mutated_buffers)."""
-    storage: object = x.data if isinstance(x, ir.TensorBox) else None
-    while isinstance(storage, ir.BaseView):
-        storage = storage.data
+    storage = _storage(x)
     if not (
         isinstance(storage, ir.StorageBox)
         and isinstance(stored := storage.data, ir.ComputedBuffer)
@@ -305,6 +329,58 @@ def _stored_pointwise(x: object, source: torch.fx.Node) -> ir.Pointwise | None:
     ):
         return None
     return pointwise
+
+
+def static_ints(values: Sequence[object]) -> list[int] | None:
+    """`values` as Python ints where each is a constant (an int, or a sympy
+    Integer of an IR node's size), else None (a dynamic size)."""
+    if not all(isinstance(v, (int, sympy.Integer)) for v in values):
+        return None
+    return [int(cast("int", v)) for v in values]
+
+
+def _computed_by_rows(value: ir.Pointwise) -> bool:
+    """Whether `value` joins a kernel that reduces its rows, as z below does:
+
+        p = logits.softmax(-1)
+        z = p + g
+        return p, F.pad(z, (0, 7)), F.pad(z.t(), (0, 0, 0, 7))
+
+    for tile_x in hl.tile(8192) sums a row, then stores p, and can store z
+    beside it into the pad's rows, in the order of the memory. A tile of both
+    axes writes them in blocks of 32 by 32 without a search. The second store,
+    [8192, 50272] in bf16, took 2.4 ms there and 0.24 ms in the row's kernel
+    (B200)."""
+    sizes = static_ints(value.ranges)
+    if not sizes:
+        # A dynamic size, which Helion declines later, or a scalar.
+        return False
+    for name in value.get_read_names():
+        op = _defining_op(name)
+        if (
+            isinstance(op, ir.ComputedBuffer)
+            and isinstance(op.data, ir.Pointwise)
+            and (stored := static_ints(op.data.ranges))
+            # p can be a matrix where z is a batch of them.
+            and stored[-1] == sizes[-1]
+            and math.prod(stored) == math.prod(sizes)
+            and any(
+                isinstance(reduction, ir.Reduction)
+                and static_ints(reduction.reduction_ranges) == sizes[-1:]
+                for reduction in (
+                    source.data if isinstance(source, ir.ComputedBuffer) else source
+                    for source in map(_defining_op, op.data.get_read_names())
+                )
+            )
+        ):
+            return True
+    return False
+
+
+def _defining_op(name: str) -> ir.Operation | None:
+    """The op of the buffer `name`; None for a graph input or a constant."""
+    buffer = V.graph.try_get_buffer(name)
+    return buffer.get_defining_op() if isinstance(buffer, ir.Buffer) else None
 
 
 # The pad each graph lowered for a TransposedPads, by its pad node, so that
@@ -354,13 +430,12 @@ def _pad_of_value(
 
 
 def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> object:
-    """The lowering of the pad V.graph.current_node lowers, with
-    cuda_backend "helion" on a CUDA device, when it belongs to
-    TransposedPads.find() and Inductor stored the value it pads: the pad of
-    the value recomputed, through `replaced` (the lowering of
-    aten.constant_pad_nd this one replaced, a user's) or, where that returns
-    None, Inductor's, and stored (a pad other than one right pad comes back
-    unrealized), or the copy of its transpose; None otherwise."""
+    """Lower a group from TransposedPads.find() with Helion on CUDA.
+
+    For a stored pointwise value recompute it into a pad and copy the
+    transposes. For an inline one keep the plain pad pointwise too. Use a
+    user's replaced lowering before Inductor's. Return None to decline.
+    """
     node = V.graph.current_node
     if not (
         inductor_config.cuda_backend == "helion"
@@ -381,7 +456,37 @@ def transposed_pad(x: object, replaced: Callable[..., Any] | None = None) -> obj
         lowered[pads.pad] = _pad_of_value(x, pads, replaced)
     padded = lowered[pads.pad]
     if padded is None:
-        return None
+        # For z = -x with x shaped [m, 4], F.pad(z, (0, 4)) and
+        # F.pad(z.T, (0, 0, 0, 4)), pad-as-cat normally writes -x and
+        # the fill into separate slices. The transpose reads -x back:
+        #     for y, x in hl.tile([m, 4]): ...  # -x
+        #     for y, x in hl.tile([m, 4]): ...  # fill
+        #     for y, x in hl.tile([8, m]): ...  # transposed pad
+        # Keep both pads pointwise. The scheduler can then emit both
+        # stores from the same masked value, with out1 transposed:
+        #     for y, x in hl.tile([8, m]):
+        #         out0[y, x] = tmp
+        #         out1[y, x] = tmp
+        storage = _storage(x)
+        if (
+            replaced is not None
+            or not isinstance(storage, ir.StorageBox)
+            or type(value := storage.data) is not ir.Pointwise
+        ):
+            return None
+        # Without a search, a CuTe tile walks the rows of a matrix in no good
+        # order. Its store of the plain pad is dear where the kernel that
+        # computes the value can write it row by row, and for a batched
+        # transpose, out0[z, y, x] = out1[z, y, x] = v. Give the fill and the
+        # transpose their own tiles there.
+        if (
+            helion_config.backend == "cute"
+            and helion_config.autotune_effort == "none"
+            and (len(x.get_size()) > 2 or _computed_by_rows(value))
+        ):
+            return None
+        with inductor_config.patch(force_pointwise_cat=True, inplace_padding=False):
+            return inductor_lowering.lowerings[PAD](x, *node.args[1:])
     if node is pads.pad:
         return padded
     if _written([cast("ir.TensorBox", padded).get_name()]):
