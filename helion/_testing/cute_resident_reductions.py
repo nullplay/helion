@@ -90,6 +90,10 @@ def _rewrite(
     group_rows: int = 1,
     pipelined: bool = False,
     pipeline_depth: int = 2,
+    row_values: str = "stage",
+    # (not a config's default: these rows load their weight ahead themselves, and
+    # a row that loads it takes the path with more to prove)
+    repeated_loads: str = "block",
     local_tree: bool = False,
     row_schedule: str = "batched",
     pack_output: bool = False,
@@ -122,6 +126,8 @@ def _rewrite(
             group_rows=group_rows,
             pipelined=pipelined,
             pipeline_depth=pipeline_depth,
+            row_values=row_values,
+            repeated_loads=repeated_loads,
             row_schedule=row_schedule,
             pack_output=pack_output,
             local_tree=local_tree,
@@ -205,6 +211,9 @@ def _namespace() -> dict[str, object]:
 
     return {
         "_cute_resident_sums": lambda values, threads: values.copy(),
+        "_cute_resident_sums_disjoint": lambda values, threads, scratch, slot: (
+            values.copy()
+        ),
         "_cute_resident_copy_async": copy_async,
         "_cute_resident_load_vector": load_vector,
         "_cute_resident_store_vector": store_vector,
@@ -214,6 +223,13 @@ def _namespace() -> dict[str, object]:
             Float32=np.float32,
             range_constexpr=range,
             const_expr=lambda value: value,
+            utils=SimpleNamespace(
+                SmemAllocator=lambda: SimpleNamespace(
+                    allocate_tensor=lambda dtype, layout: _Tensor(
+                        np.empty(layout, dtype=dtype)
+                    )
+                )
+            ),
         ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
@@ -290,7 +306,13 @@ def _run_pipeline(
     np.testing.assert_array_equal(partial, expected_partial)
     np.testing.assert_array_equal(np.signbit(partial), np.signbit(expected_partial))
     assert tensors["x"].reads == tensors["dy"].reads == row_loads * rows * _FEATURES
-    assert tensors["mean"].reads == tensors["scale"].reads == rows
+    # The stage's one thread reads each row's values once.  Registers take the
+    # values of a whole group each time, the last row's for the rows past it, and
+    # none for a loop without a row.
+    own = rows
+    if "resident_row_ahead" in source and rows:
+        own = (depth - 1 + math.ceil(rows / group_rows)) * group_rows
+    assert tensors["mean"].reads == tensors["scale"].reads == own
     assert tensors["weight"].reads == _FEATURES
     assert len(ages) == len(waits) == (math.ceil(rows / group_rows) if depth else 0)
     assert max(ages, default=0) <= depth

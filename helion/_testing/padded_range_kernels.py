@@ -8,9 +8,10 @@ load over it has the padded size, and so has the reduction dim of its sum.
 
 The row kernels are shared by ``test/test_rolled_reduction_positions.py``
 (their numerics and reduction dims) and ``test/test_config_api.py`` (the
-``reduction_loops`` slots of the configs older versions saved for them), the
-grid kernels by ``test/test_padded_range_reduction.py`` (their codegen) and
-``test/test_reductions.py`` (their numerics).
+``reduction_loops`` slots of the configs older versions saved for them).
+``test/test_padded_range_reduction.py`` checks the codegen of the grid and
+broadcast kernels; ``test/test_reductions.py`` and ``test/test_indexing.py``
+check their numerics.
 """
 
 from __future__ import annotations
@@ -62,6 +63,44 @@ def grid_pick_column(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         # Typed before the range's subscript names the extent of 200.
         values = hl.load(x, [i, cols])
         out[i] = torch.where(cols[None, :] == pos[i], values[None, :], 0.0).sum(-1)
+    return out
+
+
+def broadcast_range_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sum the first 48 values in each group of 64, by a flat index."""
+    out = torch.empty([x.numel() // 64], dtype=x.dtype, device=x.device)
+    for i in hl.tile(out.size(0)):
+        r = hl.arange(48)
+        out[i] = x[i.index[:, None] * 64 + r].sum(-1)
+    return out
+
+
+def broadcast_range_updates(
+    x: torch.Tensor, ids: torch.Tensor, dst: torch.Tensor, acc: torch.Tensor
+) -> torch.Tensor:
+    """Sum, store and add at the first 48 ids, broadcast along either axis."""
+    out = torch.empty([x.numel() // 64], dtype=x.dtype, device=x.device)
+    for i in hl.tile(out.size(0)):
+        offsets = ids[hl.arange(48)]
+        pos = i.index[:, None] * 64 + offsets.unsqueeze(0)
+        transposed = i.index[None, :] * 64 + offsets.unsqueeze(-1)
+        values = x[pos]
+        out[i] = (values + 1).sum(-1)
+        dst[pos] = values + 2
+        hl.atomic_add(acc, [transposed], x[transposed] + 3)
+    return out
+
+
+def grid_padded_range_add_weights(
+    x: torch.Tensor, acc: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    """Add a host vector once per row over the same range the sum reads."""
+    out = x.new_empty([7])
+    for i in hl.grid(7):
+        r = hl.arange(48)
+        values = x[i * 64 + r]
+        hl.atomic_add(acc, [r], weights)
+        out[i] = values.sum(-1)
     return out
 
 
