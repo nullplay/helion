@@ -678,6 +678,7 @@ def lower_indexed_row_tiles(
                 by_root[p.consumer],
                 staged,
                 p,
+                block,
             ):
                 accepted.insert(0, accepted.pop(i))
                 break
