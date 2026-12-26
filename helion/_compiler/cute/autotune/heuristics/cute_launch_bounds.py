@@ -1,8 +1,10 @@
 """Additive coverage of the CuTe launch-bounds option (``cute_min_blocks_per_mp``):
-a coverage group for matmul kernels, compiler seeds for flat pointwise ones."""
+a coverage group for matmul kernels, compiler seeds for flat pointwise ones,
+and a choice of those layouts for unsearched gathers."""
 
 from __future__ import annotations
 
+import contextlib
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -13,8 +15,10 @@ from .....autotuner.config_fragment import EnumFragment
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
+    from .....autotuner.config_generation import ConfigGeneration
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
@@ -184,13 +188,10 @@ def pointwise_min_blocks_seeds(env: CompileEnvironment) -> list[Config]:
     ):
         return []
     generation = spec.create_config_generation()
+    carrier = _pointwise_control(generation)
+    if carrier is None:
+        return []
     try:
-        _, default = generation.canonicalize_flat(generation.default_flat())
-        requested = deepcopy(default.config) | {
-            "block_sizes": [POINTWISE_THREADS],
-            "num_threads": [POINTWISE_THREADS],
-        }
-        _, carrier = generation.strict_config_pair(Config.from_dict(requested))
         _, witness = generation.strict_config_pair(
             Config.from_dict(
                 deepcopy(carrier.config) | {MIN_BLOCKS_KEY: POINTWISE_MIN_BLOCKS}
@@ -198,15 +199,108 @@ def pointwise_min_blocks_seeds(env: CompileEnvironment) -> list[Config]:
         )
     except InvalidConfig:
         return []
+    if not same_value(
+        witness.config.get(MIN_BLOCKS_KEY), POINTWISE_MIN_BLOCKS
+    ) or _without_count(witness) != _without_count(carrier):
+        return []
+    return [witness, carrier]
+
+
+def _pointwise_control(generation: ConfigGeneration) -> Config | None:
+    try:
+        _, default = generation.canonicalize_flat(generation.default_flat())
+        requested = deepcopy(default.config) | {
+            "block_sizes": [POINTWISE_THREADS],
+            "num_threads": [POINTWISE_THREADS],
+        }
+        _, carrier = generation.strict_config_pair(Config.from_dict(requested))
+    except InvalidConfig:
+        return None
     if (
         carrier.config.get("block_sizes") != [POINTWISE_THREADS]
         or carrier.config.get("num_threads") != [POINTWISE_THREADS]
         or not same_value(carrier.config.get(MIN_BLOCKS_KEY, 0), 0)
-        or not same_value(witness.config.get(MIN_BLOCKS_KEY), POINTWISE_MIN_BLOCKS)
-        or _without_count(witness) != _without_count(carrier)
     ):
-        return []
-    return [witness, carrier]
+        return None
+    return carrier
+
+
+def flat_gather_default(env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
+    """A pointwise seed for an unsearched flat, dependent load.
+
+    ``out[t] = table[ids[t]]`` at the reference tile launches one warp per
+    CTA. Take the pointwise control's full CTA instead, when there is one
+    for every SM. If even the packed grid exceeds one resident wave,
+    ``i = load_vec(ids + 4 * tid); ... table[i[lane]]`` gives
+    the scheduler independent reads to issue while waiting on a chain.
+    On smaller grids packing can leave SMs idle: 65,536 queries over 2,048
+    boundaries take 5.3 us in packets on B200, 4.0 us one per thread.
+    Keep the control there even though the cap it controls is not seeded.
+    """
+    from ....unflattened_loops import block_size_value_block_ids
+    from ...search_surface import single_axis_pure_pointwise_warp_block
+
+    spec = env.config_spec
+    block = single_axis_pure_pointwise_warp_block(spec)
+    if (
+        block is None
+        or not env.settings.static_shapes
+        or env.settings.disable_autotuner_heuristics
+        or env.settings.autotune_config_overrides
+        or env.process_group_name is not None
+        or spec.compiler_default_config is not None
+        or spec.has_explicit_pdl
+        or len(device_ir.graphs) != 1
+        or not _pointwise_tile(env)
+        or block.size_hint < POINTWISE_THREADS * spec.num_sm
+    ):
+        return None
+    fact = spec.pointwise_facts[0]
+    # With ``a[t] = left[ids[t]]; b[t] = right[ids[t]]`` a thread can
+    # already issue independent loads. Packing both chains can just reduce
+    # the number of warps in flight. Leave those kernels to the search.
+    stores = [op for op in spec.memory_op_facts if op.kind == "store"]
+    if (
+        fact.max_op_slab_numel != 1
+        or fact.relied_block_ids
+        or len(stores) != 1
+        or stores[0].subscript_block_ids != (block.block_id,)
+        or stores[0].subscript_strides != (1,)
+        or not any(
+            op.kind == "load" and op.loaded_index_block_ids == (block.block_id,)
+            for op in spec.memory_op_facts
+        )
+        or lanes_may_reorder(env, device_ir)
+    ):
+        return None
+    # In ``out[t] = table[ids[t]] + t.block_size``, changing the tile
+    # changes ``load + 32`` to ``load + 512``, not just the addresses.
+    if device_ir.host_function is None:
+        return None
+    environment = contextlib.nullcontext() if env.has_current() else env
+    with environment, device_ir.host_function:
+        if block_size_value_block_ids(device_ir.graphs):
+            return None
+    generation = spec.create_config_generation()
+    for seed in spec.compiler_seed_configs:
+        widths = seed.config.get("cute_vector_widths")
+        if (
+            seed.config.get("num_threads") == [POINTWISE_THREADS]
+            and isinstance(widths, list)
+            and widths[0] > 1
+            and seed.block_sizes == [POINTWISE_THREADS * widths[0]]
+        ):
+            # Count the CTAs after packing: 196608 elements launch 1536
+            # scalar CTAs but only 384 with four elements per thread.
+            if (
+                block.size_hint
+                <= seed.block_sizes[0] * POINTWISE_RESIDENT_CTAS * spec.num_sm
+            ):
+                break
+            pair = generation.transfer_seed(seed)
+            if pair is not None:
+                return pair[1]
+    return _pointwise_control(generation)
 
 
 def _without_count(config: Config) -> dict[str, object]:
