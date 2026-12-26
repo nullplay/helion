@@ -186,6 +186,20 @@ def contiguous_reads(
     return along_r, along_x
 
 
+def runs_along_x(node_schedule: list[NodeScheduleEntry], numel: int) -> bool:
+    """Whether each load and store of a pointwise loop moves neighbors along
+    its innermost axis: in0[tile_y, tile_x] or in1[tile_x], not in2[tile_y]."""
+    kinds = (MemoryUsageType.LOAD, MemoryUsageType.STORE)
+    found = accesses(node_schedule, numel, 1, kinds)
+    return found is not None and all(
+        any(
+            step == 1 and access.index.coeff(var) == 1
+            for var, (step, _) in access.spans.items()
+        )
+        for access in found
+    )
+
+
 def boundaries(access: Access) -> Iterable[int]:
     """The flat steps where the access's index breaks the space into dims: the
     span of each of its variables, and the divisors and moduli its index takes
