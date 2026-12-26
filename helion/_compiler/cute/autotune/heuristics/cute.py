@@ -14,6 +14,7 @@ the config spec.  ``autotune/heuristics/__init__.py`` ranks them by
 
 from __future__ import annotations
 
+import ast
 import collections
 import contextlib
 from copy import deepcopy
@@ -45,6 +46,7 @@ from .....autotuner.config_spec import get_valid_eviction_policies
 from .....exc import InvalidConfig
 from .....language._gelu_tanh_approx import _gelu_erf
 from .....language._gelu_tanh_approx import _gelu_tanh_approx
+from .....language._tracing_ops import _get_symnode
 from .....language._tracing_ops import _host_tensor
 from .....language.inline_asm_ops import inline_asm_elementwise
 from .....language.memory_ops import load as language_load
@@ -66,6 +68,7 @@ from ....loop_dependency_checker import intra_loop_raw_reread_block_ids
 from ....loop_dependency_checker import memory_write_target
 from ....loop_dependency_checker import opaque_access_target
 from ....loop_dependency_checker import reaches_through_pointers
+from ....runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ....utils import compute_slice_size
 from ....utils import normalize_slice
@@ -126,6 +129,7 @@ from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
+from ...state import cute_env_state
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -216,6 +220,7 @@ from ...tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
 from ...tcgen05_constants import tcgen05_worklist_program_tile
 from ...thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ...thread_budget import tile_loop_thread_count
 from ...tile_packing import TILES_PER_BLOCK_CHOICES
 from ...transposed_stores import stride_one_dims
 from ...unpadded_rows import unpadded_row_layout
@@ -266,6 +271,8 @@ if TYPE_CHECKING:
     from .....autotuner.config_spec import MemoryOpFact
     from .....autotuner.config_spec import PointwiseElementwiseFact
     from .....autotuner.config_spec import ReductionLoopSpec
+    from .....runtime.kernel import BoundKernel
+    from ....ast_extension import ExtendedAST
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....device_ir import DeviceIR
     from ...cute_mma import Tcgen05GroupedWorklistAnalysis
@@ -2318,6 +2325,31 @@ def _memory_accesses(
                 yield None
                 continue
             yield fake, [idx for idx in index_list if idx is not None]
+
+
+def _sibling_packet_bases(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Prove the wrapper leaves the packet bases of every sibling intact."""
+    from ...promote_output_axis import preserved_host_allocations
+
+    # For x = base[3:], x.as_strided((n,), (1,), 5) starts at 5, not
+    # 3 + 5. The latter admits a misaligned four-float load or store.
+    # Even a clone's view can have a dynamic offset. Accept the factory
+    # result itself, never a view of it, and exclude host mutations like
+    # x.as_strided_(...) that move an argument without changing its name.
+    host = device_ir.host_function
+    if host is None:
+        return False
+    with host:
+        if preserved_host_allocations(host) is None:
+            return False
+        return all(
+            access is not None
+            and (
+                env.allocation_is_non_overlapping(access[0])
+                or env.tensor_input_source(access[0]) is not None
+            )
+            for access in _memory_accesses(device_ir)
+        )
 
 
 def _stride_one_accesses(
@@ -5937,6 +5969,8 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     threads along the reduced axis with a strided lane layout, the whole
     reduced extent per CTA, sinking on and the row lane loop unrolled.
     Sinking and the unroll depth become searchable knobs once seeded.
+    Sibling grids that together still leave SMs idle also get a scalar
+    layout: one output per CTA, no sinking, lane unroll one.
     """
 
     name = "cute_column_reduction"
@@ -6033,8 +6067,9 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         """The shared hook's facts and, for every kernel ``_match`` takes,
         the SM count.
 
-        The count adds the 16- and 8-byte tiles (``get_seed_configs``), and
-        ``CACHE_SPECIALIZATION_FACTS`` keys only a binding the heuristic
+        The count adds the 16- and 8-byte tiles and the one-output tile for
+        sibling grids (``get_seed_configs``). ``CACHE_SPECIALIZATION_FACTS``
+        keys only a binding the heuristic
         fired for.  Where none of the four measured shapes fits (a column
         block capped below their columns), the count decides whether the
         heuristic fires at all: 1920 bf16 columns under blocks of at most 8
@@ -6135,6 +6170,33 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                     **{CUTE_PDL_SPREAD_KEY: True},
                 )
             )
+            # Two grids of 32 sums with block_sizes=[2, 2048] launch only
+            # 32 CTAs. If even the half-packet tile leaves SMs idle, try
+            # the single grid's [1, 2048] layout: 64 CTAs, no vector loop
+            # to sink. The resident sequence itself needs a single grid.
+            # Keep its flat launch without PDL: the measured fold writes
+            # its output directly, with no zero fill to overlap.
+            grids = len(device_ir.grid_block_ids)
+            if (
+                grid_threads == 1
+                and grids > 1
+                and grid_fragment.low == 1
+                and num_sm is not None
+                and grids * -(-grid_hint // columns) < num_sm
+            ):
+                seeds.append(
+                    cls._seed(
+                        spec,
+                        grid_block_id,
+                        reduced_block_id,
+                        1,
+                        {reduced_block_id: rows, grid_block_id: 1},
+                        {reduced_block_id: row_threads, grid_block_id: 1},
+                        cute_vloop_sink=False,
+                        cute_lane_unroll=1,
+                        pid_type="flat",
+                    )
+                )
         return dedupe_configs(seeds)
 
 
@@ -6852,6 +6914,16 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     (trace timer, kernel alone), against 7.50 for its best past search
     config and 7.3-8.6 for the split column heuristic's shapes (the commit
     that added it has the other kernels).
+
+    A column tile of fewer than 8 packets holds none of that.  It takes
+    ``NARROW_THREADS`` threads over chunks of ``NARROW_ROWS`` rows instead, a
+    thread per packet of the columns and the rest along the rows, and combines
+    the carried sum once, after the row loop.  The per-head sums
+    ``(x * keep[:, :, None]).sum(0)`` over 131072 tokens in 64 splits (B200,
+    trace timer, cold L2, the first kernel alone, us; 16 row threads over 128
+    rows, then these): 8 heads of 16 fp32 42.6 and 15.7, 8 of 32 bf16 60.9 and
+    20.0, 16 of 16 bf16 20.1 and 17.8.  With 12 heads of 64 fp32, 16 packets,
+    the wide tile is the faster one, 65.9 against 69.9.
     """
 
     name = "cute_gathered_split_column"
@@ -6860,6 +6932,8 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     COLUMN_THREADS = 8
     ROW_THREADS = 16
     ROWS = 128
+    NARROW_THREADS = 256
+    NARROW_ROWS = 256
 
     @classmethod
     def _match(
@@ -6943,7 +7017,11 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         column_block_id, reduced_block_id, source = match
         vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
         sunk = flat_gather_lane.flat_gather_sink_vec_width(
-            env, device_ir, {column_block_id}, {reduced_block_id}
+            env,
+            device_ir,
+            {column_block_id},
+            {reduced_block_id},
+            lane_invariant_loads=True,
         )
         # The sink proves one packet width for every gather of the loop (16
         # bytes of the widest dtype): a seed of other packets would not sink.
@@ -6960,10 +7038,26 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         plan = cls._plan(env, device_ir)
         if plan is None:
             return []
+        spec = env.config_spec
+        column_block_id, reduced_block_id, source = plan
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        columns = max(1, block_specs[column_block_id].size_hint)
+        packets = columns // _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        if packets >= cls.COLUMN_THREADS:
+            return cls._shape_seeds(
+                spec, plan, ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),)
+            )
+        column_threads = prev_power_of_2(max(1, packets))
+        knobs: dict[str, object] = {}
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
         return cls._shape_seeds(
-            env.config_spec,
+            spec,
             plan,
-            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+            ((column_threads, cls.NARROW_THREADS // column_threads, cls.NARROW_ROWS),),
+            vec=None,
+            blocks=None,
+            **knobs,
         )
 
 
@@ -15844,6 +15938,10 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             # guard; no example size or new binding specialization is needed.
             enable_cute_proven_bounds(env.config_spec)
             enable_cute_packet_prefetch(env.config_spec)
+            # A wave is measured against the usable SM count. Key both
+            # sides of that decision, but no search or single-grid binding.
+            if cls._mixed_grid_default(env):
+                return frozenset({"config_num_sm"})
         return frozenset()
 
     @classmethod
@@ -17869,6 +17967,207 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                     if config not in seeds:
                         seeds.append(config)
         return seeds
+
+    @staticmethod
+    def _mixed_grid_default(env: CompileEnvironment) -> bool:
+        spec = env.config_spec
+        topology = spec.kernel_grid_fact
+        if topology is None or len(topology.roots) < 2:
+            return False
+        ranks = {len(root.block_ids) for root in topology.roots}
+        owner = cute_env_state(env).bound_kernel
+        bound = owner() if owner is not None else None
+        return (
+            min(ranks) == 1 < max(ranks)
+            and len(topology.graph_to_root) == len(topology.roots)
+            and spec.target_device_capability in ((10, 0), (10, 3))
+            and env.settings.static_shapes
+            and not env.settings.disable_autotuner_heuristics
+            and not env.settings.autotune_config_overrides
+            and env.process_group_name is None
+            and not spec.multi_phase
+            and bound is not None
+            # Even at effort="none", configs=[a, b] is a search.
+            and bound.kernel._fixed_config_kind() == "default"
+        )
+
+    @staticmethod
+    def _grid_extents(loop: ast.For) -> tuple[int, ...]:
+        # Only canonical origins reach here: hl.tile(end) and hl.tile(0, end)
+        # cover exactly `end`. Two loops sharing a registered block size
+        # can have different ends, and either can store only a prefix.
+        call = loop.iter
+        if not isinstance(call, ast.Call) or not call.args:
+            return ()
+        end = call.args[0]
+        if len(call.args) > 1 and not (
+            isinstance(call.args[1], ast.Constant) and call.args[1].value is None
+        ):
+            end = call.args[1]
+        info = cast("ExtendedAST", end)._type_info
+        if info is None or not info.is_literal():
+            return ()
+        value = info.as_literal()
+        sizes = value if isinstance(value, (list, tuple)) else (value,)
+        return tuple(n for n in sizes if type(n) is int and n > 0)
+
+    @classmethod
+    def _fills_packet_wave(
+        cls, env: CompileEnvironment, ir: DeviceIR, seed: Config
+    ) -> bool:
+        spec = env.config_spec
+        # With block=(16,16,1) the flat grid next to a matrix reads
+        # x[pid * 16 + tidx] once per tidy. The primary multi-root seed
+        # instead reads x[pid * 512 + tidx * 4 : ... + 4] on (128,1,1).
+        # Require direct, independent accesses, allowing a load to broadcast
+        # over outer axes. Compare allocation ids, not names of views.
+        graph = ir.tile_dependency_graph
+        if graph is None or graph.edges or graph.noncanonical_axes:
+            return False
+        loads: set[int] = set()
+        stores: set[int] = set()
+        for access in graph.accesses:
+            if (
+                access.has_explicit_mask
+                or access.is_atomic
+                or not access.layout_is_injective
+            ):
+                return False
+            if access.kind == "store":
+                if access.allocation_id in stores:
+                    return False
+                stores.add(access.allocation_id)
+            else:
+                loads.add(access.allocation_id)
+        if stores & loads or len(stores) != len(graph.task_families):
+            return False
+        for info in ir.graphs:
+            for node in info.graph.nodes:
+                if node.op != "call_function" or node.target in (
+                    _host_tensor,
+                    _get_symnode,
+                    language_load,
+                    language_store,
+                ):
+                    continue
+                if not (
+                    isinstance(node.target, torch._ops.OpOverload)
+                    and torch.Tag.pointwise in node.target.tags
+                    and torch.Tag.nondeterministic_seeded not in node.target.tags
+                    and not node.target._schema.is_mutable
+                ):
+                    return False
+        # The kernel-wide fact multiplies independent extents and even a
+        # block id can be shared by flat grids with different tails. Count
+        # useful packets once per root, not padded CTAs on short x axes.
+        topology = spec.kernel_grid_fact
+        assert topology is not None
+        grids = {r.root_graph_id: r.block_ids for r in topology.roots}
+        widths = cast("list[int]", seed.get("cute_vector_widths", []))
+        extents = {
+            gid: cls._grid_extents(loop)
+            for gid, loop in zip(ir.root_ids, ir.root_nodes, strict=False)
+        }
+        packets: dict[int, int] = {}
+        for op in spec.memory_op_facts:
+            grid = grids.get(op.graph_id, ())
+            if (
+                not 0 < op.ndim <= len(grid)
+                or op.subscript_block_ids != grid[-op.ndim :]
+                or op.subscript_strides[-1:] != (1,)
+            ):
+                return False
+            if op.kind == "store":
+                width = spec.cute_vector_widths.config_get(widths, grid[-1], 1)
+                threads = spec.num_threads.config_get(seed.num_threads, grid[-1], 0)
+                sizes = extents.get(op.graph_id, ())
+                if (
+                    op.ndim != len(grid)
+                    or len(sizes) != len(grid)
+                    or width < 2
+                    or not op.accessed_numel
+                    or not threads
+                    or spec.block_sizes.config_get(seed.block_sizes, grid[-1], 0)
+                    != threads * width
+                    or any(
+                        spec.block_sizes.config_get(seed.block_sizes, b, 0) != 1
+                        for b in grid[:-1]
+                    )
+                ):
+                    return False
+                x = sizes[-1]
+                packets[op.graph_id] = (
+                    math.prod(sizes[:-1]) * (x // width)
+                    if x >= WARP_THREADS * width
+                    else 0
+                )
+        wave = spec.num_sm * max(seed.num_threads, default=0)
+        if packets.keys() != grids.keys() or not sum(packets.values()) >= wave > 0:
+            return False
+
+        # A (1, 64) tile beside a flat grid can launch 128 threads per
+        # 64 elements where (16, 16) launched 256 per 256. Charge each
+        # grid the shared block, including those underfilled CTAs.
+        def launched(config: Config) -> int:
+            ctas = 0
+            for gid, grid in grids.items():
+                count = 1
+                for n, bid in zip(extents[gid], grid, strict=True):
+                    block = spec.block_sizes.config_get(config.block_sizes, bid, 1)
+                    count *= (n + block - 1) // block
+                ctas += count
+            return ctas * tile_loop_thread_count(env, ir, ir.graphs, config)
+
+        with env:
+            if not _sibling_packet_bases(env, ir):
+                return False
+            return launched(seed) < launched(spec.autotune_reference_config())
+
+    @classmethod
+    def promote_for_siblings(
+        cls, bound: BoundKernel[Any], args: tuple[object, ...]
+    ) -> None:
+        """Try the first packet seed on flat grids beside higher-rank grids."""
+        spec = bound.config_spec
+        if (
+            not spec.pointwise_facts
+            or not cls._mixed_grid_default(bound.env)
+            or spec.compiler_default_config is not None
+            or spec.autotuner_heuristics != [cls.name]
+            or not spec.compiler_seed_configs
+        ):
+            return
+        seed = spec.compiler_seed_configs[0]
+        assert bound.host_function is not None
+        if not cls._fills_packet_wave(bound.env, bound.host_function.device_ir, seed):
+            return
+        env = bound.env
+        saved = env.bound_runtime_input_specialization_results
+        try:
+            if not saved:
+                env.snapshot_runtime_input_specialization_results(
+                    dict(zip(bound.kernel.signature.parameters, args, strict=False))
+                )
+            # Different parameters can be views of one allocation even with
+            # distinct graph ids. CuTe keys stores into arguments on this
+            # matrix; reuse it rather than comparing the operands pairwise.
+            key = _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
+            if key in env.runtime_input_specializations:
+                apart = env.bound_runtime_input_specialization_results.get(key)
+                if not isinstance(apart, tuple) or not all(apart):
+                    return
+            # Check the merged default, including the thread budget repair.
+            # A singleton y tile and one vector per x thread give every
+            # sibling just the x lane loop, with no cross-lane carry.
+            spec.compiler_default_config = seed
+            default = spec.default_config()
+            if any(default.get(k) != v for k, v in seed.config.items()):
+                spec.compiler_default_config = None
+        except InvalidConfig:
+            spec.compiler_default_config = None
+            log.debug("Could not normalize the sibling packet seed", exc_info=True)
+        finally:
+            env.bound_runtime_input_specialization_results = saved
 
     @classmethod
     def _multi_root_seed_configs(cls, env: CompileEnvironment) -> list[Config]:

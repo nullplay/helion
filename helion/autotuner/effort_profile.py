@@ -327,7 +327,8 @@ class FinalSelectionConfig:
         ``top_k + 2 + twins + family_finalists + defending`` can reach the
         rounds whole; the estimate counts that upper bound. ``defending``
         counts a promoted default the backend has defend its title
-        (``Backend.default_defends_final_selection``).
+        (``Backend.default_defends_final_selection``) and the previous
+        winners a local cache miss added to the search.
         """
         return min(
             shortlist, self.top_k + 2 + twins + self.family_finalists + defending

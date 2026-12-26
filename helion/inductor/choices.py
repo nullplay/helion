@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 import copy
 import dataclasses
 import math
@@ -25,6 +26,7 @@ from torch._inductor.ir import MutableBox
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
+from torch._inductor.ir import Scatter
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
@@ -46,7 +48,10 @@ from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Identity
+from torch.utils._sympy.functions import ModularIndexing
 
+from .._compat import target_device_capability
+from .._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
 from .._compiler.backend import Backend
 from .._compiler.backend_registry import get_backend
 from .._compiler.inductor_matmul import MatmulFacts
@@ -64,9 +69,16 @@ from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
+from .codegen.kernel import partial_is_result
+from .codegen.tiling import PACKET_BYTES
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
+from .fusion_traffic import fusion_savings
+from .fusion_traffic import is_split
+from .fusion_traffic import lay_out
+from .fusion_traffic import needs
 from .support import MATMUL_DTYPES
+from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
@@ -75,6 +87,7 @@ from .support import native_matmul_enabled
 from .support import python_wrapper
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
 
@@ -82,6 +95,8 @@ if TYPE_CHECKING:
     from torch._inductor.ir import IRNode
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import Scheduler
+
+    from .codegen.scheduling import HelionScheduling
 
 
 # The reductions that keep Triton's rule for a persistent rdim
@@ -570,6 +585,437 @@ def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
     return False
 
 
+class PointwiseLoops:
+    """The pointwise loops and group before or after trying a split."""
+
+    def __init__(self, node: BaseSchedulerNode) -> None:
+        self.node = node
+        self.group = node.group
+        self.states = [
+            (sn, sn.snapshot_loop_state())
+            for sn in node.get_nodes()
+            if isinstance(sn, SchedulerNode)
+        ]
+
+    def install(self) -> None:
+        for sn, state in self.states:
+            sn.restore_loop_state(state)
+        if isinstance(self.node, FusedSchedulerNode):
+            self.node.group = self.group
+            refresh_group_node_dependencies(self.node)
+
+
+@dataclasses.dataclass
+class SplitReindex:
+    score: FusionScore
+    loops: PointwiseLoops
+    full_bytes: int = 0
+
+
+def split_backend(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> HelionScheduling | None:
+    if (
+        inductor_config.cuda_backend == "helion"
+        and not node1.is_reduction()
+        and node2.is_reduction()
+        and (device := node1.get_device()) is not None
+        and device.type == "cuda"
+    ):
+        return cast("HelionScheduling", scheduler.get_backend(device))
+    return None
+
+
+def compare_split(
+    scheduler: Scheduler,
+    backend: HelionScheduling,
+    pointwise: BaseSchedulerNode,
+    reduction: BaseSchedulerNode,
+) -> int:
+    """Whether a split should take stores that other nodes read as well: 1 if
+    it should, -1 if those should, 0 if none of them can. Compare the arrays
+    that the kernels of either plan load and store.
+
+    With y = x * w, return y, y.sum(-1), y - y.mean(0), the sum over r and the
+    split of y.mean(0) both read y. The last store waits for the mean, so it
+    never shares a kernel with y. The sum over r can go with it:
+        out0[tile_y, tile_r, tile_x] = tmp2
+        acc = acc + torch.sum(tmp2, -2)
+        ...
+        tmp0 = in0[tile_x, :]
+        out0[tile_x] = torch.sum(tmp0, -1)
+        out1[tile_x, :] = tmp0 - tmp1
+    Taking y and y.sum(-1) together leaves two more kernels that read y.
+
+    With t = x.relu(), y = t + u0 + ... + u9, return t, t.sum(0),
+    y.sum(-1). There are enough reads to realize y before fusion.
+    Taking t and y together can make the split materialize y:
+        out1[tile_y, tile_r, tile_x] = tmp3
+    Instead, let the split store t. The other kernel reads t but not y:
+        tmp0 = in0[tile_x, :]
+        out0[tile_x] = torch.sum(tmp0 + tmp1 + tmp2, -1)
+    A standalone y must join t first: the split can still take both.
+
+    With y = x - x.sum(-1, True), return y, (y * w).sum(-1), (y * x).sum(0),
+    (y * t).sum(0), the two sums over r save as much as the splits, and y
+    makes one kernel of them:
+        tmp1 = torch.sum(tmp0, -1)
+        tmp3 = tmp0 - tmp1.reshape([tile_x, 1])
+        out0[tile_x, :] = tmp3
+        out1[tile_x] = torch.sum(tmp3 * tmp4, -1)
+    """
+    total = pointwise.group[1][0]
+    stores = pointwise.get_nodes()
+    written = pointwise.get_buffer_names()
+    if not isinstance(total, sympy.Integer) or any(
+        not isinstance(sn, SchedulerNode)
+        or not isinstance(sn.node, ComputedBuffer)
+        or type(sn.node.data) is not Pointwise
+        for sn in stores
+    ):
+        return 0
+    # A split that waits for another full-size array has a producer of its own.
+    if any(
+        dep.name not in written and V.graph.get_numel(dep.name) == total
+        for dep in reduction.unmet_dependencies
+    ):
+        return 0
+    numel = int(total)
+    readers = full_readers(scheduler, backend)
+
+    def reading(nodes: Iterable[SchedulerNode]) -> set[SchedulerNode]:
+        return {
+            sn
+            for node in nodes
+            for array in node.get_buffer_names()
+            for sn in readers.get(array, ())
+        }
+
+    near = reading(cast("list[SchedulerNode]", stores)) | {
+        sn
+        for dep in pointwise.read_writes.reads
+        if isinstance(dep, MemoryDep) and dep.get_numel() == numel
+        for sn in readers.get(dep.name, ())
+    }
+    near |= reading(sn for sn in near if not sn.is_reduction())
+    # What this split's kernel can hold besides the stores: its siblings.
+    splits = {
+        sn
+        for sn in near
+        if sn.group == reduction.group
+        and sn.is_reduction()
+        and sn.get_name() not in pointwise.ancestors
+    }
+    near = {
+        sn
+        for sn in near - splits - set(stores)
+        if sympy_product(cast("tuple[sympy.Expr, ...]", sn.group[1])) == total
+        and not (is_split(sn) and sn.get_name() in pointwise.ancestors)
+    }
+    names = pointwise.get_operation_names()
+    taken = {sn.get_name() for sn in splits}
+    late = {sn for sn in near if not taken.isdisjoint(sn.ancestors)}
+    shared = next(iter(written & reduction.read_writes.buffer_names()), None)
+    inner_loop = (
+        shared_inner_loop(cast("list[SchedulerNode]", stores), shared)
+        if shared is not None
+        else None
+    )
+
+    def competes(sn: SchedulerNode) -> bool:
+        """Whether this neighbor can take the stores, but not go with them
+        into the split."""
+        if sn in late:
+            return not any(
+                split.get_name() in sn.ancestors and names & split.ancestors
+                for split in splits
+            )
+        return (
+            sn.is_reduction()
+            or shared is None
+            or inner_loop is None
+            or sn._sizes != cast("SchedulerNode", stores[0])._sizes
+            or transposes_onto(sn, shared, inner_loop)
+        )
+
+    if not any(map(competes, near)):
+        return 0
+    values = sorted(
+        (sn for sn in near if sn in late or not sn.is_reduction()),
+        key=lambda sn: sn.min_order,
+    )
+    groups: dict[tuple[sympy.Expr, sympy.Expr], set[SchedulerNode]] = {}
+    for sn in near.difference(values):
+        groups.setdefault(sn.group, set()).add(sn)
+    sums = list(groups.values())
+    # After y.sum(-1), (y * y.sum(-1, True)).sum(0) cannot share the kernel
+    # that stores y without that sum.
+    second = {
+        sn
+        for sn in splits
+        if any(needs([sn], [n]) and needs([n], stores) for n in near)
+    }
+    plan = lay_out([{*stores, *splits} - second, second, *sums], values, {0, 1}, numel)
+    others = [
+        lay_out(
+            [{*stores, *home}, splits, *(group for group in sums if group is not home)],
+            values,
+            {1},
+            numel,
+        )
+        for home in (*sums, set())
+    ]
+    # A sum over r and the splits may still mix in one kernel.
+    free = {
+        name
+        for name in taken
+        if not isinstance(
+            scheduler.get_fused_node(scheduler.name_to_node[name]),
+            FusedMixOrderReductions,
+        )
+    }
+    others += [
+        lay_out(
+            [
+                {*stores, *home, *splits},
+                *(group for group in sums if group is not home),
+            ],
+            values,
+            (),
+            numel,
+        )
+        for home in sums
+        if any(free & backend.mix_siblings.get(row, set()) for row in home)
+    ]
+    # Full-size arrays first, then launches. On a tie a store that waits for a
+    # sum over r stays with it, which saves storing that sum.
+    waits = any(sn.get_name() in pointwise.ancestors for group in sums for sn in group)
+    return -1 if (*plan, waits) > (*min(others), False) else 1
+
+
+def strands_value(split: BaseSchedulerNode, value: BaseSchedulerNode) -> bool:
+    """Whether a split's kernel would store a value that its readers can hold.
+
+    With v = x.float(), w = v - v.mean(), return w.mean(),
+    w - w.mean(1, True) * v, the split of w.mean() stores v. With w in it as
+    well, the sum over r would read w back:
+        out0[tile_x, tile_r] = tmp1
+        out1[tile_x, tile_r] = tmp3
+    With its two readers w stays in the tile:
+        tmp1 = tmp0 - in1[()]
+        tmp2 = torch.sum(tmp1, -1)
+        out0[tile_x, :] = tmp1 - tmp2 * tmp0
+    """
+    if not (
+        type(split) is FusedSchedulerNode
+        and any(
+            isinstance(sn, SchedulerNode) and is_split(sn) for sn in split.get_nodes()
+        )
+        and isinstance(value, SchedulerNode)
+        and isinstance(value.node, ComputedBuffer)
+        and type(value.node.data) is Pointwise
+    ):
+        return False
+    users = [user.node for output in value.get_outputs() for user in output.users]
+    sums = [
+        user
+        for user in users
+        if isinstance(user, SchedulerNode) and user.is_reduction()
+    ]
+    return bool(sums) and all(
+        isinstance(user, SchedulerNode)
+        and not is_split(user)
+        and (
+            user.group == sums[0].group and MixOrderReduction.is_contiguous_node(user)
+            if user.is_reduction()
+            else user._sizes == value._sizes
+        )
+        for user in users
+    )
+
+
+def joins_a_sum(
+    scheduler: Scheduler, backend: HelionScheduling, pointwise: BaseSchedulerNode
+) -> bool:
+    """Whether another reduction that is no split can still take these stores,
+    if only in the last round, in which Inductor reorders loops. A mixed
+    kernel, for one, takes no producer once it has formed."""
+    readers = full_readers(scheduler, backend)
+    loops = PointwiseLoops(pointwise)
+    for sums in {
+        scheduler.get_fused_node(sn)
+        for array in pointwise.read_writes.buffer_names()
+        for sn in readers.get(array, ())
+        if sn.is_reduction() and not is_split(sn)
+    }:
+        if isinstance(sums, FusedMixOrderReductions):
+            continue
+        try:
+            if scheduler.can_fuse(
+                pointwise, sums, can_reorder=True
+            ) or scheduler.can_fuse(sums, pointwise, can_reorder=True):
+                return True
+        finally:
+            loops.install()
+    return False
+
+
+def live_nodes(scheduler: Scheduler) -> Iterator[SchedulerNode]:
+    """The computed nodes that Inductor still generates. name_to_node keeps
+    those without a user as well."""
+    for name, node in scheduler.name_to_node.items():
+        if (
+            name not in V.graph.removed_operations
+            and isinstance(node, SchedulerNode)
+            and isinstance(node.node, ComputedBuffer)
+        ):
+            yield node
+
+
+def full_readers(
+    scheduler: Scheduler, backend: HelionScheduling
+) -> dict[str, list[SchedulerNode]]:
+    """The nodes that read each buffer in full, once per element."""
+    if backend.full_readers is None:
+        readers: dict[str, list[SchedulerNode]] = {}
+        for node in live_nodes(scheduler):
+            for read in node.read_writes.reads:
+                if isinstance(read, MemoryDep) and read.get_numel() == (
+                    V.graph.get_numel(read.name)
+                ):
+                    readers.setdefault(read.name, []).append(node)
+        backend.full_readers = readers
+    return backend.full_readers
+
+
+def split_readers(
+    scheduler: Scheduler, backend: HelionScheduling
+) -> dict[tuple[Any, MemoryDep], list[SchedulerNode]]:
+    """The first kernels of splits that read each input, by their loops."""
+    if backend.split_readers is None:
+        readers: dict[tuple[Any, MemoryDep], list[SchedulerNode]] = {}
+        for node in filter(is_split, live_nodes(scheduler)):
+            for read in node.read_writes.reads:
+                if isinstance(read, MemoryDep):
+                    readers.setdefault((node.group, read), []).append(node)
+        backend.split_readers = readers
+    return backend.split_readers
+
+
+def sibling_split_bytes(
+    scheduler: Scheduler,
+    backend: HelionScheduling,
+    pointwise: BaseSchedulerNode,
+    reduction: SchedulerNode,
+) -> int:
+    """Bytes that joining a compatible split saves beyond the output read.
+
+    For y = x * x.sum(-1, keepdim=True), return y, y.sum(0), x.sum(0),
+    attaching y to the first sum leaves two split kernels reading y and
+    x. Attaching y to its split can share the load of x with x.sum(0):
+        tmp0 = in0[tile_y, tile_r, tile_x]
+        acc = acc + torch.sum(tmp0, -2)
+        tmp2 = tmp0 * tmp1.reshape([tile_y, tile_r, 1])
+        out0[tile_y, tile_r, tile_x] = tmp2
+        acc1 = acc1 + torch.sum(tmp2, -2)
+    Count each such input once, in the reindexed layout. With no sibling
+    x.sum(0), the split would have to read x again to compute y. Without
+    a pending input, the same credit can decide which split takes the
+    producer. For y = x * w, a sibling x.sum(0) can share the load of x
+    in y.sum(0)'s tile even when both x and w are graph inputs.
+    """
+    names = pointwise.get_operation_names() | reduction.get_operation_names()
+    return sum(
+        scheduler.dep_size_hint(dep)
+        for dep in pointwise.read_writes.reads
+        if isinstance(dep, MemoryDep)
+        and dep not in reduction.read_writes.reads
+        and any(
+            (other := scheduler.get_fused_node(sn)).group == reduction.group
+            and dep in other.read_writes.reads
+            and not names & other.ancestors
+            and not other.get_operation_names() & reduction.ancestors
+            for sn in split_readers(scheduler, backend).get((reduction.group, dep), ())
+        )
+    )
+
+
+def reads_part_sectors(
+    scheduler: Scheduler,
+    backend: HelionScheduling,
+    pointwise: BaseSchedulerNode,
+    splits: BaseSchedulerNode,
+    x: sympy.Expr,
+) -> bool:
+    """Whether Triton's default for `splits`, over [y, r, x], reads inputs of
+    `pointwise` less than a 32-byte sector at a time.
+
+    On an H100 or B200 that default holds r and cuts [y, x] into at least 64
+    programs for each SM, as square as y allows. For t = a + b, fp32
+    [524288, 64], return t, t.sum(0), it has blocks [8, 1, 1024], one x:
+        tmp2 = in0[tile_y, tile_r, tile_x] + in1[tile_y, tile_r, tile_x]
+        out0[tile_y, tile_r, tile_x] = tmp2
+        acc = acc + torch.sum(tmp2, -2)
+    A pointwise kernel has [2, 1024]. With t in a kernel of its own the split
+    reads only t in such pieces: 250 us instead of 1,283 us (B200). A search
+    finds a wider x and fuses them.
+
+    Not if nobody else needs t, which would add its store. An input that a
+    split with these loops reads as well stays there either way, unless t
+    needs that split first: x in t = x - x.mean(0). Under a packet for each
+    thread of the GPU the launch costs more than it saves.
+    """
+    if config.backend != "triton" or config.autotune_effort != "none":
+        return False
+    device = pointwise.get_device()
+    capability = target_device_capability(device) if device is not None else None
+    if capability is None or ("cuda", "sm{}{}".format(*capability)) not in (
+        TritonReductionHeuristic.PROMOTE_TARGETS or ()
+    ):
+        return False
+    inside = splits.get_operation_names()
+    for out in pointwise.get_outputs():
+        users = [user for user in out.users if not user.is_weak]
+        if any(user.get_name() in inside for user in users) and all(
+            isinstance(user.node, SchedulerNode) and user.node.group == splits.group
+            for user in users
+        ):
+            return False
+    props = DeviceProperties.create(device)
+    threads = props.max_threads_per_multi_processor
+    total = pointwise.group[1][0]
+    yx = cast("sympy.Expr", splits.group[1][0])
+    if (
+        threads is None
+        or not isinstance(total, sympy.Integer)
+        or not isinstance(yx, sympy.Integer)
+        or not isinstance(x, sympy.Integer)
+    ):
+        return False
+    programs = 64 * props.multi_processor_count
+    y = int(yx) // int(x)
+    block = int(x) * min(y, math.sqrt(programs)) / programs
+    readers = split_readers(scheduler, backend)
+    size = 0
+    for dep in pointwise.read_writes.reads - splits.read_writes.reads:
+        itemsize = V.graph.get_dtype(dep.name).itemsize
+        if (
+            isinstance(dep, MemoryDep)
+            and dep.get_numel() == total
+            and V.graph.sizevars.statically_known_geq(
+                V.graph.get_numel(dep.name), total
+            )
+            and block * itemsize < 2 * PACKET_BYTES <= x * itemsize
+            and not any(
+                scheduler.get_fused_node(sn).group == splits.group
+                and sn.get_name() not in splits.ancestors
+                for sn in readers.get((splits.group, dep), ())
+            )
+        ):
+            size += itemsize
+    return int(total) * size >= PACKET_BYTES * threads * props.multi_processor_count
+
+
 def reindex_onto_reduction(
     scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> int:
@@ -577,43 +1023,35 @@ def reindex_onto_reduction(
     a reduction it shares a buffer with, when both access the buffer once per
     element in different orders, so that the two fuse; the bytes the fusion
     then saves (Scheduler.score_fusion_memory()), or 0 when it declines. The
-    scheduler asks can_fuse() of every candidate pair, and keeps the loops
-    of a pair it accepts whether or not it fuses it later: a pointwise node
-    that no reduction takes gets its own loops back before it is emitted
-    (restore_unfused_reindex()), where its kernel would otherwise walk the
-    reduction's order, the r of each split innermost.
+    scheduler needs the new loops for its dependency check. Restore the
+    original loops after that check (HelionScheduling.can_fuse_vertical()),
+    keeping the score and the new loops for this pair alone until fuse().
 
-    The first kernel of a split sum over r reads the [x, r] buffer a pointwise
-    node writes in an order of its own: the SiLU backward that writes the
-    channels-last [128, 64, 112, 112] output y of better-benchmark's
-    sum_4a4493837e6e, whose channel sums Inductor splits in 1024 chunks of
-    1568 elements along r for the 64 channels (c), writes y[p] over a flat p and reads
-    it back at 100352*y + c + 64*r. Inductor fuses a pointwise node into a
-    reduction only where their accesses already match (or match after a
-    permutation of the loops, or after a flat reindex, which keeps the
-    order), so it runs three kernels and reads y back:
+    For channels-last fp32 a and b of shape [32, 128, 64, 64], take
+    t = a + b and return t, t.sum((0, 2, 3)). The producer writes t in
+    flat order. The first kernel of the split sum reads it in [y, x, r]
+    order, at 16384*y + x + 128*r. A flat reindex preserves the order
+    and a permutation cannot split a single loop. Without this reindex:
 
-        for tile_x in hl.tile(102760448):                    # y = f(x0, x1)
-            out0[tile_x] = tmp8.to(torch.bfloat16)
-        for tile_y, tile_x in hl.tile([1024, 64]):           # partial sums
-            for tile_r in hl.tile(1568):
-                tmp0 = in0[tile_y, tile_r, tile_x].to(torch.float32)
+        for tile_x in hl.tile(16777216):
+            ...
+            out0[tile_x] = tmp2
+        for tile_y, tile_x in hl.tile([1024, 128]):
+            for tile_r in hl.tile(128):
+                tmp0 = in0[tile_y, tile_r, tile_x]
                 acc = acc + torch.sum(tmp0, -2)
 
-    The pointwise node's loops, reindexed to the buffer's dims in memory order
-    ([1024, 1568, 64]) and permuted to the reduction's ([1024, 64, 1568]),
-    write y where the reduction reads it, so the two become one kernel that
-    computes y, stores it and sums it:
+    Split the flat loop into [y, r, x] in memory order, then permute it
+    to [y, x, r]. The producer can now join the split sum. It still stores
+    t for the caller, but the sum no longer reads it back:
 
-        for tile_y, tile_x in hl.tile([1024, 64]):
-            for tile_r in hl.tile(1568):
-                tmp0 = in0[tile_y, tile_r, tile_x].to(torch.float32)
-                ...
-                out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
-                acc = acc + torch.sum(tmp8, -2)
-
-    which reads x0 and x1 and writes y once each, as the separate pointwise
-    kernel does, and no longer reads y.
+        for tile_y, tile_x in hl.tile([1024, 128]):
+            for tile_r in hl.tile(128):
+                tmp0 = in0[tile_y, tile_r, tile_x]
+                tmp1 = in1[tile_y, tile_r, tile_x]
+                tmp2 = tmp0 + tmp1
+                out0[tile_y, tile_r, tile_x] = tmp2
+                acc = acc + torch.sum(tmp2, -2)
 
     Declines unless the pointwise node (or every node of a fused one, all of
     one iteration) and the reduction, a node of its own, access one buffer as
@@ -621,16 +1059,56 @@ def reindex_onto_reduction(
     pointwise node that writes or reads the buffer once per element in some
     order of its loops, a reduction that reads it once per element. That is
     what makes the reindex a bijection between their iterations. A pointwise
-    node that mutates or aliases a buffer keeps its loops too."""
-    device = node1.get_device()
-    if not (
-        device is not None
-        and device.type == "cuda"
-        and inductor_config.cuda_backend == "helion"
-        and node1.is_reduction() != node2.is_reduction()
-    ):
+    node that mutates or aliases a buffer keeps its loops too, except for a
+    scatter update that reads and writes the very elements the reduction
+    reads."""
+    backend = split_backend(scheduler, node1, node2)
+    if backend is None:
         return 0
-    pointwise, reduction = (node2, node1) if node1.is_reduction() else (node1, node2)
+    pointwise, reduction = node1, node2
+    # For z = x * w + b, q = z * g, the splits of q.sum(0) and
+    # (q*x).sum(0) can join each other before either takes z. Retry
+    # using a split's loops, not its old score or its saved state:
+    #     tmp0 = in0[tile_y, :, tile_x]
+    #     tmp1 = tmp0 * w + b
+    # instead of storing z in a separate kernel and reading z and x.
+    # The scheduler still checks the producer against the whole group.
+    #
+    # A pending full-size input ties the producer to the node computing it.
+    # The mean in y = x - x.mean(0) does not: y waits for 64 numbers, and
+    # the splits of (y * y).sum(0) and (y * t).sum(0) can still take it.
+    if (
+        type(node2) is FusedSchedulerNode
+        and not any(
+            V.graph.get_numel(dep.name) == pointwise.group[1][0]
+            for dep in pointwise.unmet_dependencies
+        )
+        and all(
+            isinstance(pw, SchedulerNode)
+            and isinstance(pw.node, ComputedBuffer)
+            and type(pw.node.data) is Pointwise
+            and (
+                pw.get_name() in node2.ancestors
+                or not any(
+                    isinstance(user.node, BaseSchedulerNode)
+                    and user.node.get_name() not in pointwise.get_operation_names()
+                    for out in pw.get_outputs()
+                    for user in out.users
+                )
+            )
+            for pw in pointwise.get_nodes()
+        )
+    ):
+        reduction = next(
+            (
+                sn
+                for sn in node2.get_nodes()
+                if any(
+                    (pw, sn) in backend.split_reindexes for pw in pointwise.get_nodes()
+                )
+            ),
+            node2,
+        )
     if not isinstance(reduction, SchedulerNode) or reduction._body is None:
         return 0
     if not all(isinstance(sn, SchedulerNode) for sn in pointwise.get_nodes()):
@@ -643,24 +1121,32 @@ def reindex_onto_reduction(
     # reindex would be rolled back.
     if not pointwise.get_operation_names() & reduction.ancestors:
         return 0
-    # Only the first kernel of a split takes the pointwise node (Inductor
-    # marks it, _split_size, with config.triton.mix_order_reduction on, its
-    # default outside fbcode): its chunks give the fused kernel a tile_r loop
-    # and the grid of a pointwise kernel. A reduction over its whole rdim in
-    # one kernel keeps its producer apart, whatever reads its result: the GELU
-    # backward and sums over y of better-benchmark's sum_139a3020e8bf over
-    # [2048, 10240] fused into one persistent kernel that loads all of y for
-    # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
-    # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
-    # read its output back (GB300).
+    # For an ordinary pointwise producer, reindex only onto the first
+    # kernel of a split (Inductor marks it with _split_size). Its chunks
+    # give the fused kernel a tile_r loop and a pointwise grid. Without
+    # the split, fusing a GELU backward into a sum over y would load both
+    # inputs as in0[:, tile_x] and in1[:, tile_x] in one persistent tile,
+    # leaving less parallel work than a separate pointwise kernel.
+    #
+    # A disjoint add can forward its result into a whole reduction, as a
+    # full functional output or an update that reads its own store address.
+    # For bf16 x[0, z, y], a separate x[tile_x] = tmp and sum(x[:, tile_x], 0)
+    # took 27.36 us vs 22.90 us for the update and sum together (B200,
+    # Z=2048, Y=10240). Do not extend this to plain overwrites.
+    # Match the actual write below, not a shared input. memory_order()
+    # proves the store and the reduction read each visit every element once.
+    pointwise_store = (
+        isinstance(pointwise, SchedulerNode)
+        and isinstance(pointwise.node, ComputedBuffer)
+        and isinstance(pointwise.node.data, Scatter)
+        and pointwise.node.data.scatter_mode is None
+    )
     if not (
         isinstance(reduction.node, ComputedBuffer)
-        and reduction.node._split_size is not None
+        and (reduction.node._split_size is not None or pointwise_store)
     ):
         return 0
-    # The reindex sticks once the pair passes can_fuse(), which the scheduler
-    # asks of every candidate pair before it picks one: a pointwise node that
-    # reads another pointwise node's output, not yet fused with it, keeps its
+    # A pointwise node that reads another pointwise node's output keeps its
     # loops, which that fusion needs. Reindexed onto a split mean's first
     # kernel, the SiLU of a BatchNorm's output y = silu(bn(x)) (y read by the
     # mean) fused with the split instead of with bn, and bn's fp32 output was
@@ -669,28 +1155,31 @@ def reindex_onto_reduction(
     # takes both, when their loops have one size: with
     # config.loop_ordering_after_fusion off, Inductor fuses pointwise nodes
     # of one numel that keep loops of different sizes, and such a group keeps
-    # its kernel.
+    # its kernel. A smaller output, 0.1 * x.mean(0), fuses with neither.
     for dep in pointwise.unmet_dependencies:
         # A buffer's defining op is the node that wrote it, never a fused group.
         producer = scheduler.name_to_buf[dep.name].defining_op
-        if isinstance(producer, SchedulerNode) and not producer.is_reduction():
+        if (
+            isinstance(producer, SchedulerNode)
+            and not producer.is_reduction()
+            and V.graph.get_numel(dep.name) == pointwise.group[1][0]
+        ):
             return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
-    if pointwise.has_aliasing_or_mutation() or any(
+    if (pointwise.has_aliasing_or_mutation() and not pointwise_store) or any(
         sn._sizes != snodes[0]._sizes for sn in snodes
     ):
         return 0
-    # A pointwise node that loads under a mask (a cat's inputs, a pad's
-    # source: the masked subblocks of its body) keeps its loops. The q, k and
-    # v that sum_6d68a671ec4a concatenates and permutes before its sums
-    # come from three inputs, each under a mask of the reindexed loops,
-    #     tmp0 = 128*tile_y.index + (tile_r.index + 128*tile_z.index) // 197
-    #     tmp5 = hl.load(in0, [...], extra_mask=tmp0 < 128)
-    # which the CuTe reduction kernel evaluates and loads one element at a
-    # time: 23.5 us fused, against 5.6 us for the pointwise kernel, which
-    # loads its flat tiles in packets, and 3.0 us for the split's first
-    # kernel (GB300). A pad's source in sum_30fd5c612a69 lost 6-19% the
-    # same way.
+    # Keep a masked producer's loops. For t = torch.cat([a, b], 1) with
+    # bf16 inputs [32, 64, 64, 128], reindexing for t.sum((0, 1, 2))
+    # moves the choice of input into the reduction loop (reshapes omitted):
+    #     tmp0 = 4 * tile_y.index + tile_r.index // 64
+    #     tmp4 = tmp0 < 64
+    #     tmp5 = hl.load(in0, [...], extra_mask=tmp4)
+    # CuTe can lose its packet loads there. The separate pointwise kernel
+    # keeps the choice independent of tile_x and can load a whole packet:
+    #     tmp5 = in0[tile_z, tile_y, tile_x].to(torch.float32)
+    # A pad's masked input has the same risk.
     if any(masked_loads(sn) for sn in pointwise.get_nodes()):
         return 0
     body = reduction._body
@@ -712,7 +1201,20 @@ def reindex_onto_reduction(
     )
     plan = None
     for name in common:
-        red_indices = body_indices(reduction, name, stores=False)
+        if pointwise_store and name not in pointwise.get_buffer_names():
+            continue
+        # After x.index_put_(), the dependence is on the mutation buffer
+        # but the loop body still loads x by its original name.
+        read = scheduler.mutation_real_name.get(name, name) if pointwise_store else name
+        if pointwise_store and read != name:
+            # An in-place update reads the very element it writes. Keep the
+            # old schedule for a plain overwrite, or a read at another index.
+            assert isinstance(pointwise, SchedulerNode)
+            reads = body_indices(pointwise, read, stores=False)
+            write = pointwise._body.get_write_expr(name)
+            if not reads or any(index != write for index in reads):
+                continue
+        red_indices = body_indices(reduction, read, stores=False)
         if not red_indices or any(i != red_indices[0] for i in red_indices):
             continue
         red_order = memory_order(red_indices[0], red_vars, red_ranges)
@@ -732,15 +1234,10 @@ def reindex_onto_reduction(
     if plan is None:
         return 0
     shared, red_order, pw_vars, pw_order = plan
-    states = [(sn, sn.snapshot_loop_state()) for sn in snodes]
-    group = pointwise.group
+    original = PointwiseLoops(pointwise)
 
     def restore() -> int:
-        for sn, state in states:
-            sn.restore_loop_state(state)
-        if isinstance(pointwise, FusedSchedulerNode):
-            pointwise.group = group
-            refresh_group_node_dependencies(pointwise)
+        original.install()
         return 0
 
     # 1. The pointwise loops in the shared buffer's memory order (loops of one
@@ -779,12 +1276,84 @@ def reindex_onto_reduction(
     score = scheduler.score_fusion_memory(node1, node2)
     if score <= 0:
         return restore()
-    names = frozenset(pointwise.get_operation_names())
-    for sn, state in states:
-        # The loops before the first reindex of the node, kept until a
-        # reduction takes it or its kernel is emitted
-        # (restore_unfused_reindex()).
-        _UNFUSED_REINDEX.setdefault(sn, (names, state))
+    ranking = cast("FusionScore", InductorChoices.score_fusion(scheduler, node1, node2))
+    sibling = (
+        sibling_split_bytes(scheduler, backend, pointwise, reduction)
+        if reduction is node2
+        else 0
+    )
+    # For t = x.transpose(1, 2).contiguous() with x of [64, 4, 512, 64], the
+    # split of t.sum((0, 1)) cuts the 512 into tiles of 128 rows. With t in it
+    # no tile covers what it reads of x:
+    #     tmp0 = in0[tile_x.index + 64*((tile_r.index + 128*tile_z.index) % 512)]
+    # If it reads nothing else of that size, CuTe goes one element at a time
+    # without a search. Let the copy keep its kernel. The split then reads t
+    # in packets:
+    #     acc = acc + torch.sum(in0[tile_y, tile_r, tile_x], -2)
+    # Keep a group of sums together: a sibling x.sum(0) can share the
+    # load of x and would otherwise need its own kernel.
+    if (
+        config.backend == "cute"
+        and config.autotune_effort == "none"
+        and reduction is node2
+        and not sibling
+        and red_order[-1] in body.iter_vars
+        and reduction.node.get_reduction_type() == "sum"
+        and body.op_counts.keys()
+        <= {"load", "to_dtype", "reduction", "store_reduction", "output"}
+        and all(
+            any(
+                isinstance(term.args[0], sympy.Add)
+                for term in sn._body.indexing_exprs[entry.index_name].atoms(
+                    ModularIndexing
+                )
+            )
+            for sn in snodes
+            for entry in sn._body.memory_usage[MemoryUsageType.LOAD]
+            if V.graph.get_numel(entry.buffer_name) == total
+        )
+    ):
+        return restore()
+    saved = (
+        fusion_savings(pointwise, node2, total) + sibling
+        if isinstance(total, sympy.Integer)
+        else 0
+    )
+    if red_order[-1] in body.iter_vars and reads_part_sectors(
+        scheduler,
+        backend,
+        pointwise,
+        node2,
+        cast("sympy.Expr", red_ranges[red_order[-1]]),
+    ):
+        return restore()
+    # A first trial only ranks the pair. By now the splits have joined each
+    # other, or the stores have, so the ranking has done its part.
+    if reduction is not node2 or isinstance(pointwise, FusedSchedulerNode):
+        trial = PointwiseLoops(pointwise)
+        original.install()
+        if compare_split(scheduler, backend, pointwise, node2) < 0 and joins_a_sum(
+            scheduler, backend, pointwise
+        ):
+            return 0
+        trial.install()
+    backend.split_reindexes[node1, node2] = SplitReindex(
+        dataclasses.replace(
+            ranking,
+            memory_score=ranking.memory_score + sibling,
+            node_type_score=1
+            if sibling
+            and pointwise.unmet_dependencies
+            and all(
+                not isinstance(user.node, BaseSchedulerNode) or user.node is reduction
+                for output in pointwise.get_outputs()
+                for user in output.users
+            )
+            else ranking.node_type_score,
+        ),
+        original,
+        saved,
+    )
     return score
 
 
@@ -823,6 +1392,230 @@ def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
         refresh_group_node_dependencies(node)
 
 
+# Inductor's own mix test can call back into this backend. When comparing
+# producer placement we need the answer *before* that same preference,
+# for the pair being priced only. Real fusion must always see the veto.
+mix_input_probe: ContextVar[tuple[BaseSchedulerNode, BaseSchedulerNode] | None] = (
+    ContextVar("mix_input_probe", default=None)
+)
+
+
+def strands_mix_producer(
+    inner: BaseSchedulerNode, split: BaseSchedulerNode, numel: sympy.Expr
+) -> bool:
+    """Would taking the sums now leave more [x, r] traffic than taking a
+    pointwise input of the sum over r? Inductor will not add a preceding
+    producer to an existing mix. For u = (a + b) * (c + d), v = u * w,
+    reducing u and u * z over x, v and v * z over r can give
+        out0[tile_y, tile_x] = tmp6 * tmp7
+    and then, in the mixed loop, a load of v and a second computation of u.
+    Leave v for the sum over r first. The pair can then form with
+        tmp8 = tmp6 * tmp7
+        tmp9 = torch.sum(tmp8, -1)
+        part1 = part1 + torch.sum(tmp6, 1)
+    or stay separate if the producer doesn't fit. Unlike score_fusion's
+    preference for individual nodes, this check sees the groups at the
+    time the scheduler is about to join the sums.
+    """
+    scheduler = inner.scheduler
+    # can_take_terms() probes individual sums. Count the inputs and users
+    # of the current groups, not just those of the two subnodes.
+    inner = scheduler.get_fused_node(inner)
+    split = scheduler.get_fused_node(split)
+
+    def pointwise(sn: BaseSchedulerNode) -> bool:
+        return (
+            isinstance(sn, SchedulerNode)
+            and isinstance(sn.node, ComputedBuffer)
+            and isinstance(sn.node.data, Pointwise)
+            and sn.node.get_numel() == numel
+        )
+
+    producers = {
+        scheduler.get_fused_node(sn)
+        for dep in inner.unmet_dependencies
+        if (sn := scheduler.name_to_buf[dep.name].defining_op) is not None
+        and pointwise(sn)
+    }
+    if not producers or inner.get_buffer_names() & V.graph.no_fuse_buffer_names:
+        return False
+
+    def can_join(producer: BaseSchedulerNode, consumer: BaseSchedulerNode) -> bool:
+        # Don't price a load we cannot eliminate. A read v[i, r - 1 - j]
+        # cannot consume v[i, j] in the producer's tile. A permutation of
+        # the loops, however, can line up the accesses on the reorder pass.
+        # Scheduler.can_fuse can *apply* that reorder to a pair we haven't
+        # chosen yet. Check the limits for this shared edge directly (node
+        # count, peak memory and I/O buffers), then the dependencies.
+        if not InductorChoices.can_fuse(scheduler, producer, consumer, int(numel)):
+            return False
+        if scheduler.will_fusion_create_cycle(producer, consumer):
+            return False
+        if scheduler.can_fuse_vertical(producer, consumer):
+            return True
+        if not inductor_config.loop_ordering_after_fusion:
+            return False
+        # Discount just the dependencies that line up after reordering.
+        # An unmatched read or an intervening node must still veto fusion.
+        writes = {dep.name: dep for dep in producer.read_writes.writes}
+        trial = copy.copy(consumer)
+        trial.unmet_dependencies = OrderedSet(
+            dep
+            for dep in consumer.unmet_dependencies
+            if dep.name not in writes
+            or not scheduler.deps_match_normalized(dep, writes[dep.name])
+        )
+        return scheduler.can_fuse_vertical(producer, trial)
+
+    def reads(group: BaseSchedulerNode) -> set[str]:
+        return {
+            dep.name
+            for dep in group.read_writes.reads
+            if isinstance(dep, MemoryDep) and V.graph.get_numel(dep.name) == numel
+        }
+
+    a, b = reads(inner), reads(split)
+    # v can feed both the sum and its immediate epilogue, e.g.
+    #     tmp10 = tmp8 - tmp9.reshape([tile_y, tile_x, 1])
+    # Count that private edge even if the epilogue has not joined yet.
+    # We can look one step ahead if either end of the edge is ready:
+    # the producer has no dependencies or outputs for the split, or the
+    # sum is waiting only for this producer's private outputs. In the
+    # latter case the split may still need a different output of the
+    # producer, e.g. the unweighted derivative rather than tmp8. A
+    # shared, returned input can also stay outside the tile: no need
+    # to fuse its producer to avoid the store (preserve_mix_input()).
+    epilogue = {
+        user.node.get_name(): consumer
+        for out in inner.get_outputs()
+        for user in out.users
+        if isinstance(user.node, SchedulerNode)
+        and pointwise(user.node)
+        and (consumer := scheduler.get_fused_node(user.node)) is not inner
+        and not consumer.get_buffer_names() & V.graph.no_fuse_buffer_names
+        and can_join(inner, consumer)
+    }
+    pending = {dep.name for dep in inner.unmet_dependencies}
+    returned = {
+        name
+        for name in pending & a & b
+        if any(
+            isinstance(user.node, OutputNode)
+            for user in scheduler.name_to_buf[name].users
+        )
+    }
+    for pw in producers:
+        if pw.is_reduction() or pw.get_buffer_names() & V.graph.no_fuse_buffer_names:
+            continue
+        writes = set(pw.get_buffer_names())
+        private = writes & (a - b)
+        ready = (
+            pending <= private
+            or (not pw.unmet_dependencies and not writes & b)
+            or returned & reads(pw)
+        )
+        # For t = sin(a), y = t * t.sum(-1, True), returning t along
+        # with both sums of y requires the store of t, not the reload:
+        #     out0[tile_x] = torch.sin(tmp0)
+        #     ...
+        #     tmp0 = in0[tile_y, tile_x, :]
+        # When the split takes an inner result and all their shared
+        # loads come from this ready producer, let it join first. Both
+        # sums can then take tmp1 = torch.sin(tmp0) from the same tile.
+        shared = returned & writes
+        keep = (
+            shared
+            and not pw.unmet_dependencies
+            and (a & b) <= writes
+            and inner.get_operation_names() & split.ancestors
+            and MixOrderReduction.is_contiguous_node(pw)
+        )
+        take_input = fusion_savings(
+            pw,
+            inner,
+            numel,
+            by_name=True,
+            extra_users=epilogue if ready else (),
+            forward=private | shared if keep else private,
+            private_only=not keep,
+        )
+        mix = fusion_savings(
+            inner, split, numel, by_name=True, common=(a & b) - writes, forward=()
+        )
+        # A producer and an epilogue can share a load not used by the
+        # sum itself. With u = (b + w * x - mean) * inv and an epilogue
+        # multiplying the gradient by w, mixing the sums first can leave
+        #     out1[tile_y, tile_x] = tmp10  # u in a separate kernel
+        # Taking u first can keep it in the tile and use w twice:
+        #     tmp3 = tmp2 * tmp0   # w * x
+        #     tmp21 = tmp20 * tmp2  # gradient * w
+        # Count the best single epilogue, not all possible consumers.
+        if (
+            epilogue
+            and writes & a & b
+            and not pw.unmet_dependencies
+            and not whole_mix_order_splits(inner)
+        ):
+            common = reads(pw) - a
+            take_input += max(
+                fusion_savings(pw, consumer, numel, common=common, forward=())
+                for consumer in set(epilogue.values())
+            )
+        if take_input > mix and can_join(pw, inner):
+            return True
+    return False
+
+
+def whole_mix_order_splits(contiguous: BaseSchedulerNode) -> bool:
+    xnumel, _ = MixOrderReduction.get_numel_rnumel(contiguous)
+    device = contiguous.get_device()
+    assert device is not None
+    return int(xnumel) % mix_order_split(int(xnumel), device) == 0
+
+
+def supports_mix_order_tail(
+    contiguous: BaseSchedulerNode, *groups: BaseSchedulerNode
+) -> bool:
+    """Does a mix with a short last split pay, and take these operations?
+
+    Leave divisible splits alone. Otherwise Triton needs a search: at its
+    default config, the sums of a bf16 [8191, 8191] over x and over r take
+    64.7 us apart and 93.1 us in a mix on a B200. It also needs a kernel for
+    the fold, as
+        buf3 = workspace_0[...].view(774, 1024).sum(dim=0)
+    costs more than the second stage of an ordinary split sum. On CuTe, the
+    kernel of the full splits relies on sums in registers across tile_x.
+    Require sums in both directions and restrict their results and all
+    floating reads to fp16, bf16 and fp32. A product carry, an atomic
+    update such as
+        hl.atomic_add(out0, [indices], tmp0)
+    or a load of an fp8 fragment prevents that schedule. Keep separate
+    kernels rather than reread the inputs in the full kernel's loop.
+    """
+    if whole_mix_order_splits(contiguous):
+        return True
+    if config.backend != "cute":
+        return MIX_ORDER_FINISHES and config.autotune_effort != "none"
+    dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    for group in groups:
+        nodes = group.get_nodes()
+        if group.scheduler._any_atomic_add(nodes):
+            return False
+        for sn in nodes:
+            if sn.is_reduction() and not (
+                isinstance(sn.node, ComputedBuffer)
+                and sn.node.get_reduction_type() == "sum"
+                and sn.node.get_dtype() in dtypes
+            ):
+                return False
+            for read in sn.read_writes.reads:
+                if isinstance(read, MemoryDep):
+                    dtype = V.graph.get_dtype(read.name)
+                    if dtype.is_floating_point and dtype not in dtypes:
+                        return False
+    return True
+
+
 def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
     """Whether `groups` hold a pointwise node one of their reductions reads, a
     producer fused before it (reindex_onto_reduction()): Inductor's
@@ -833,6 +1626,20 @@ def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
     nodes = [sn for group in groups for sn in group.get_nodes()]
     pointwise = OrderedSet(sn.get_name() for sn in nodes if not sn.is_reduction())
     return any(sn.is_reduction() and pointwise & sn.ancestors for sn in nodes)
+
+
+def orders_partials(node: BaseSchedulerNode) -> bool:
+    """Whether the wrapper can put the values of `node`'s reductions over x in
+    their places, as the partials of a mix-order pair. PyTorch 2.16 reduces the
+    partials itself, and only gives the result the shape of its buffer
+    (kernel.in_buffer_order())."""
+    return MIX_ORDER_FINISHES or all(
+        isinstance(term.node, ComputedBuffer)
+        and static_layout(term.node)
+        and partial_is_result(term)
+        for term in node.get_nodes()
+        if isinstance(term, SchedulerNode) and term.is_reduction()
+    )
 
 
 def static_layout(node: IRNode) -> bool:
@@ -2840,8 +3647,10 @@ class HelionChoices(InductorChoices):
         node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         """Whether, with cuda_backend "helion" before PyTorch 2.17,
-        helion.inductor fuses node1 and node2 itself: they reduce one [x, r]
-        array along both dims, over r at each x and over x at each r, which
+        helion.inductor fuses node1 and node2 itself. grouped_pair() checks
+        a sum over x keeping [y, r] paired with an inner sum over r at each
+        [x, y], which Inductor's check cannot represent. Otherwise they
+        reduce one [x, r] array over r at each x and over x at each r, which
         HelionScheduling fuses into one kernel that reads the array once
         (codegen_mix_order_reduction()). RMSNorm's backward reads grad and x
         in its reduction over r, sum(grad * w * x, -1), and in its weight's
@@ -2853,25 +3662,33 @@ class HelionChoices(InductorChoices):
         other a sum or product in a float dtype, over enough data that the
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions (takes_mix_order_pair()): an rdim a factory names
-        (factory_names_rdim()) and a split of x that divides it
-        (mix_order_split()). Neither node may already be in a mix-order
-        kernel, nor may the node that is not contiguous
+        conditions (takes_mix_order_pair()): static, positive x and a static
+        rdim a factory names (factory_names_rdim()). Neither node may be in
+        a mix-order kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
-        (holds_reduction_prologue()). can_fuse() checks the latter condition
-        again when extending a pair. helion.inductor takes such a pair in
-        can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
-        can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
-        own fusion hooks take it, as they take Triton's (SIMDScheduling's
-        can_fuse(), InductorChoices' can_fuse_horizontal() and score_fusion(),
-        Scheduler.score_fusion_memory(), BaseScheduling.fuse()): its check
-        reads a feature that HelionScheduling declares and ends by asking the
-        scheduling for Helion's conditions (can_fuse_mix_order()), and this is
-        False."""
+        (holds_reduction_prologue()). A short last split on CuTe requires
+        sums, no atomic adds and only fp16, bf16 or fp32 floating reads
+        and reduction results (supports_mix_order_tail()). A pending
+        pointwise input of the contiguous side can take precedence when
+        taking it first saves more bytes (strands_mix_producer()). For
+        both Triton and CuTe a short split must save full-size traffic
+        against competing pointwise fusions (short_mix_pays()). can_fuse()
+        checks the prologue and tail conditions again when extending a
+        pair. Before BackendFeature.MIX_ORDER_REDUCTION, helion.inductor
+        takes such a pair in can_fuse(), can_fuse_horizontal(), score_fusion()
+        and HelionScheduling's can_fuse_horizontal() and fuse(). With the
+        feature, Inductor's own check ends by asking HelionScheduling for
+        Helion's conditions (can_fuse_mix_order()), and this is False.
+        plain_pair() uses the appropriate check for either API when building
+        a HelionMix that can take further sums of tile values."""
         if MIX_ORDER_REDUCTION is not None:
             return False
         if not HelionChoices.mix_order_candidates(node1, node2):
             return False
+        from .mix_order import grouped_pair
+
+        if grouped_pair(node1, node2):
+            return True
         # Inductor's check before that, whose gate on the Triton backend
         # (_is_gpu_triton_backend()) is all that keeps it from Helion's
         # kernels.
@@ -2909,17 +3726,37 @@ class HelionChoices(InductorChoices):
         """Helion's conditions on a pair of candidates
         (mix_order_candidates()) that passes Inductor's check, as
         mix_order_reductions() lists them."""
-        device = node1.get_device()
-        assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
-        if holds_reduction_prologue(node2 if contiguous is node1 else node1):
+        split = node2 if contiguous is node1 else node1
+        if holds_reduction_prologue(split):
             return False
         xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
-        return (
+        if not (
             isinstance(xnumel, sympy.Integer)
             and isinstance(rnumel, sympy.Integer)
+            and int(xnumel) > 0
             and factory_names_rdim(int(rnumel))
-            and mix_order_split(int(xnumel), device) is not None
+            and supports_mix_order_tail(contiguous, node1, node2)
+            and orders_partials(split)
+        ):
+            return False
+        from .mix_order import default_mix_pays
+        from .mix_order import short_mix_pays
+
+        if mix_input_probe.get() == (contiguous, split):
+            return default_mix_pays(contiguous, split)
+        # Even if the pair itself would spill an epilogue, remember the
+        # competing split. Otherwise it can take the shared producer and
+        # its stores before the sum over r can reuse the same loads.
+        if isinstance(contiguous, SchedulerNode) and isinstance(split, SchedulerNode):
+            device = contiguous.get_device()
+            assert device is not None
+            backend = cast("HelionScheduling", contiguous.scheduler.get_backend(device))
+            backend.remember_mix_sibling(contiguous, split)
+        return (
+            default_mix_pays(contiguous, split)
+            and not strands_mix_producer(contiguous, split, xnumel * rnumel)
+            and short_mix_pays(contiguous, split)
         )
 
     @staticmethod
@@ -2942,7 +3779,9 @@ class HelionChoices(InductorChoices):
         reduction stays out of a BatchNorm over a cat kept as one kernel
         (reduction_beside_parts_kept_whole()). A mix-order pair's
         non-contiguous side takes no extension that would schedule a
-        pointwise producer after its reduction (holds_reduction_prologue()). A dot
+        pointwise producer after its reduction (holds_reduction_prologue()).
+        The contiguous side scores a pointwise epilogue by the full-size
+        accesses that match after merging loops (fusion_savings()). A dot
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
         The projected producer may only fuse into its consumer. A terminal
@@ -2960,6 +3799,32 @@ class HelionChoices(InductorChoices):
             and (device := node1.get_device()) is not None
             and device.type == "cuda"
         ):
+            # table[bucketize(x, edges)].sum(-1) can fuse as
+            #     i = binary_search(x[tile_x], ...)
+            #     out[tile_x] = torch.sum(table[i, :], -1)
+            # CuTe's default can run the same search in all 32 lanes of r.
+            # Store i once per x instead. Tuning can use fewer lanes and
+            # wider loads. A search over x*r or after the sum stays eligible.
+            # With bounds checks, keep the search's range in the kernel:
+            # table[indices[tile_x], :] instead loses the proof 0 <= i <=
+            # len(edges) and fails to compile with Unsupported: check_bounds.
+            if (
+                config.autotune_effort == "none"
+                and not inductor_config.assert_indirect_indexing
+                and node2.is_reduction()
+                and not node1.is_reduction()
+                and any(
+                    reduction.is_reduction()
+                    and search.group[1][0] == reduction.group[1][0]
+                    and search.get_name() in reduction.ancestors
+                    for search in node1.get_nodes()
+                    if isinstance(search, SchedulerNode)
+                    and search._body is not None
+                    and search._body.op_counts["bucketize"]
+                    for reduction in node2.get_nodes()
+                )
+            ):
+                return False
             if projected_operand(node2):
                 return False
             if projected_operand(node1):
@@ -2987,8 +3852,9 @@ class HelionChoices(InductorChoices):
         ):
             return False
         # FusedMixOrderReductions also asks can_fuse() about extending
-        # either side of an existing pair. Apply takes_mix_order_pair()'s
-        # prologue check to the combined non-contiguous side then too.
+        # either side of an existing pair. Check the extension for tail
+        # support, and the combined non-contiguous side as
+        # takes_mix_order_pair() does.
         # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
         # makes the wrapper read y before its allocation (UnboundLocalError):
         #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
@@ -3002,18 +3868,60 @@ class HelionChoices(InductorChoices):
             and isinstance(
                 pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
             )
-            and node1 is pair.node2
-            and holds_reduction_prologue(node1, node2)
         ):
-            return False
+            if node1 is pair.node2 and (
+                holds_reduction_prologue(node1, node2) or not orders_partials(node2)
+            ):
+                return False
+            if not supports_mix_order_tail(pair.node1, node2):
+                return False
+            from .mix_order import mixed_epilogue_pays
+
+            # The nested check on a mixed pair does not try loop reordering.
+            # A sum over r reads a[x, r], but its epilogue can read the same
+            # a[(z * Y + y), r]. Without a score it runs separately:
+            #     out0[tile_y, tile_x] = torch.sum(tmp0, -1)
+            #     ...  # another kernel reads a and the statistic back
+            # Count normalized full-size accesses without changing any loops.
+            # The usual vertical check must still match the statistic. For
+            # (a * a.sum(-1, True)).view_as(skip) + skip we can then emit
+            #     tmp1 = torch.sum(tmp0, -1).reshape([tile_y, tile_x, 1])
+            #     out0[tile_y, tile_x, :] = tmp0 * tmp1 + tmp2
+            if (
+                shared_data_score == 0
+                and node1 is pair.node1
+                and mixed_epilogue_pays(node1, node2)
+            ):
+                total = sympy_product(MixOrderReduction.get_numel_rnumel(node1))
+                if node2.group[1][0] == total:
+                    shared_data_score = fusion_savings(node1, node2, total)
+        if backend := split_backend(scheduler, node1, node2):
+            # After discovery Inductor checks the surviving groups again.
+            # This time the loops may already match without a reindex.
+            backend.split_reindexes.pop((node1, node2), None)
         if HelionChoices.mix_order_reductions(node1, node2):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
-        elif shared_data_score == 0:
-            shared_data_score = reindex_onto_reduction(
-                scheduler, node1, node2
-            ) or HelionChoices.align_matmul_reduction(node1, node2)
+        elif shared_data_score == 0 or (
+            # For v = g * s, return v.sum(), v.mean(), (v * g).sum(): the
+            # split of v.sum() may compute v itself. It joins the others,
+            # and then has the scalar s in common with v, 4 bytes. That is
+            # no reason to store v and read it back:
+            #     tmp0 = in0[tile_x, tile_r]  # v
+            backend is not None
+            and isinstance(total := node1.group[1][0], sympy.Integer)
+            and shared_data_score < total
+        ):
+            shared_data_score = (
+                reindex_onto_reduction(scheduler, node1, node2)
+                or shared_data_score
+                or HelionChoices.align_matmul_reduction(node1, node2)
+            )
+        if inductor_config.cuda_backend == "helion" and (
+            strands_value(node1, node2) or strands_value(node2, node1)
+        ):
+            return False
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -3048,11 +3956,72 @@ class HelionChoices(InductorChoices):
         terminal sum or maximum, prefer the dot and pointwise pair on a
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
-        score only (reduce_matmul_side_output())."""
+        score only (reduce_matmul_side_output()). A split alone receives the
+        score of its reindexed trial, including loads that a sibling split
+        can share (sibling_split_bytes()). If a pending epilogue feeds
+        only this split and possibly the graph output, sharing a sibling
+        load raises its trial to the rank of same-kind pairs (type 1).
+        Prefer a ready producer with a competing reduction reader when
+        the split saves at least as much full-size traffic (compare_split,
+        type 2), unless a mixed pair can share the whole tile."""
+        if backend := split_backend(scheduler, node1, node2):
+            if trial := backend.split_reindexes.get((node1, node2)):
+                # Preserve an opportunity to share the entire tile. Otherwise
+                # prefer the split before sibling sums join one another and
+                # use proximity, not broadcasts, to order tied siblings.
+                if (
+                    trial.full_bytes
+                    and node2.get_name() not in backend.mix_splits
+                    and isinstance(node1, SchedulerNode)
+                    and compare_split(scheduler, backend, node1, node2) > 0
+                ):
+                    return dataclasses.replace(
+                        trial.score, node_type_score=2, memory_score=trial.full_bytes
+                    )
+                return trial.score
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
         )
+        # A mix-order kernel never accepts an earlier producer. With
+        # t = x.sigmoid(); return t, t.sum(0), t.sum(1), taking the sums
+        # first leaves a separate sigmoid kernel:
+        #     out0[tile_x] = torch.sigmoid(tmp0)
+        #     ...
+        #     tmp0 = in0[tile_y, tile_x, :]
+        # A later y = x + x.sum(-1, True) can likewise be taken by the
+        # split of y.sum(0) before it joins the tile that computes y.
+        # Score the [x, r] computation ahead of either pair, unless it
+        # needs every potential partner's finished sum over x. For groups
+        # formed after this ranking see strands_mix_producer().
+        pw, inner = (node2, node1) if node1.is_reduction() else (node1, node2)
+        if (
+            isinstance(inner, SchedulerNode)
+            and isinstance(pw, SchedulerNode)
+            and (backend := split_backend(scheduler, pw, inner)) is not None
+            and (partners := backend.mix_siblings.get(inner))
+            and partners - pw.ancestors
+            and isinstance(pw.node, ComputedBuffer)
+            and isinstance(pw.node.data, Pointwise)
+            and pw.group[1][0] == MixOrderReduction.get_numel(inner)
+            and backend.prefers_mix_tile(pw, inner)
+        ):
+            # A view can make the same read look different in the two
+            # loops: x[i, j, k] and x[i, j * K + k]. Counting just a
+            # common scale[i] loses even the node-type preference to
+            # the much larger score of the two sums, leaving a separate
+            # pointwise kernel to load x again. Count the common reads
+            # after merging contiguous dimensions, as can_take_terms does.
+            # A strided weight w[2 * k] would make the reduction group
+            # non-contiguous, so the sums could no longer mix. Don't
+            # give that pair any extra credit for the shared x.
+            memory = score.memory_score
+            numel = pw.group[1][0]
+            if isinstance(
+                numel, sympy.Integer
+            ) and MixOrderReduction.is_contiguous_node(pw):
+                memory = max(memory, fusion_savings(pw, inner, numel, forward=()))
+            return dataclasses.replace(score, node_type_score=2, memory_score=memory)
         # For y = a @ b, return y.sum(-1), y.relu(), a tie by memory
         # can put the two readers together first. Attach the pointwise
         # to the dot first so its tile can also supply the partial sums.
@@ -3083,6 +4052,29 @@ class HelionChoices(InductorChoices):
             # Rank adjacent to the consumer, keeping Inductor's node-type,
             # memory and buffer-overlap preferences ahead of this tie break.
             return dataclasses.replace(score, proximity_score=0)
+        # y = x - x.sum(-1, True) joins that sum above so that the two mix
+        # with x.sum(0). They cannot once x.sum(0) shares a kernel with
+        # (y * x).sum(0), which needs the first sum. Mix the pair first: its
+        # tile then has y for the other split as well. On Triton the two ATen
+        # folds of the mix cost more than that saves for bf16 [8192, 768].
+        if (
+            inductor_config.cuda_backend == "helion"
+            and config.backend == "cute"
+            and node1.is_reduction()
+            and node2.is_reduction()
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+            and any(
+                partners & a.get_operation_names()
+                and row.get_name() in b.ancestors
+                and row.get_name() not in a.ancestors
+                for row, partners in cast(
+                    "HelionScheduling", scheduler.get_backend(device)
+                ).mix_siblings.items()
+                for a, b in ((node1, node2), (node2, node1))
+            )
+        ):
+            return dataclasses.replace(score, node_type_score=0)
         return score
 
     def reduction_split_factor(
