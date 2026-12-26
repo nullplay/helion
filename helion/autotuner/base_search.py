@@ -2428,6 +2428,9 @@ class PopulationBasedSearch(BaseSearch):
     # learned in ``_settle_benchmarked_members``, by such a search alone).
     _defending_default: Config | None = None
     _defending_source: str | None = None
+    # As for the default, remember the code of each previous winner when a
+    # search times that code under only one of several equivalent configs.
+    _defending_winners: ConfigCache[str | None] | None = None
 
     # ``Backend.autotune_short_kernel_below_us`` of the kernel's backend, read
     # at construction: a search whose initial population's best config reads
@@ -2548,17 +2551,42 @@ class PopulationBasedSearch(BaseSearch):
     def _defending_finalists(self) -> int:
         """Finalists that run the final selection's rounds whatever their
         rank, beyond the best pinned seed and the incumbent
-        (``FinalSelectionConfig.finalists``): the one finalist that stands
-        for a defending default's kernel (``_run_final_selection`` takes the
-        best ranked)."""
-        return 0 if self._defending_default is None else 1
+        (``FinalSelectionConfig.finalists``): at most one for a defending
+        default and one per previous winner the cache supplied."""
+        return int(self._defending_default is not None) + len(
+            self._defending_winners or ()
+        )
+
+    def _previous_winner_indices(
+        self, finalists: Sequence[PopulationMember], ranked: Sequence[int]
+    ) -> list[int]:
+        """One live representative of each previous winner, in screen order."""
+        winners = self._defending_winners
+        if not winners:
+            return []
+        configs = ConfigSet(c for c, source in winners.items() if source is None)
+        sources = {source for source in winners.values() if source is not None}
+        representatives = []
+        for index in ranked:
+            member = finalists[index]
+            if member.config in configs:
+                configs.remove(member.config)
+            elif sources:
+                source = self.config_spec.backend.generated_source_hash(member.fn)
+                if source is None or source not in sources:
+                    continue
+                sources.remove(source)
+            else:
+                continue
+            representatives.append(index)
+        return representatives
 
     def _resolve_defending_default(self) -> Config | None:
         """The config the kernel runs without autotuning, in the normalized
-        form the population builders benchmark, where a compiler seed was
-        promoted to it and the backend has it defend its title in the final
-        selection (``Backend.default_defends_final_selection``); else
-        ``None``.
+        form the population builders benchmark, where it is a compiler seed
+        (``ConfigSpec.compiler_default_config`` or ``untuned_seed``) and the
+        backend has it defend its title in the final selection
+        (``Backend.default_defends_final_selection``); else ``None``.
 
         The promoted default is transferred by the transfer of the compiler
         seed it is (``ConfigGeneration.transfer_seed``), under this search's
@@ -2569,7 +2597,10 @@ class PopulationBasedSearch(BaseSearch):
         hold under another config (``_stands_for_defending_default``)."""
         if not self._default_defends_final_selection():
             return None
-        promoted = self.config_spec.compiler_default_config
+        spec = self.config_spec
+        promoted = spec.compiler_default_config
+        if promoted is None:
+            promoted = spec.untuned_seed
         if promoted is None:
             return None
         pair = self.config_gen.transfer_seed(promoted)
@@ -2885,35 +2916,53 @@ class PopulationBasedSearch(BaseSearch):
             return 0.0
         sizing = self._final_selection_sizing_policy()
         smallest = sizing.budget_ladder()[-1]
+        # Defending previous winners is optional when the alternative is
+        # to skip final selection. Do not inflate the minimum for them.
         return smallest.estimated_seconds(
             self._final_selection_shortlist_estimate(),
-            self._defending_finalists(),
+            int(self._defending_default is not None),
             twins=self._twin_survivors(),
             tiebreak_window_s=self._final_selection_tiebreak_window_s(sizing),
         )
 
-    def _final_selection_plan(self, shortlist: int) -> FinalSelectionConfig | None:
-        """The policy sized to the budget left when the phase starts.
+    def _final_selection_plan(
+        self, finalists: Sequence[PopulationMember]
+    ) -> tuple[FinalSelectionConfig | None, int | None]:
+        """The policy and the limit on extra slots for previous winners.
 
         Without a budget the profile's policy runs as is. Rank 0's plan is
-        used on every rank so the ranks take the same windows together.
+        used on every rank; distributed searches take no previous winners.
         """
         policy = self.final_selection
         assert policy is not None
+        winner_slots = None
         budget = self.settings.autotune_budget_seconds
         if budget is not None and self._autotune_budget_start is not None:
             remaining = budget - (time.perf_counter() - self._autotune_budget_start)
             sizing = self._final_selection_sizing_policy()
-            defending = self._defending_finalists()
+            shortlist = len(finalists)
             twins = self._twin_survivors()
             tb_window_s = self._final_selection_tiebreak_window_s(sizing)
-            plan = sizing.fit_to_seconds(
-                remaining,
-                shortlist,
-                defending,
-                twins=twins,
-                tiebreak_window_s=tb_window_s,
-            )
+            # Five extra winners can take the minimum plan from 17 to 32 s.
+            # Count only shortlisted kernels, and before skipping selection
+            # let the ranking decide which of them get the remaining slots.
+            live = len(self._previous_winner_indices(finalists, range(shortlist)))
+            for winner_slots in range(live, -1, -1):
+                defending = int(self._defending_default is not None) + winner_slots
+                plan = sizing.fit_to_seconds(
+                    remaining,
+                    shortlist,
+                    defending,
+                    twins=twins,
+                    tiebreak_window_s=tb_window_s,
+                )
+                if plan is not None:
+                    if winner_slots < live:
+                        self.log(
+                            f"Final selection budget allows {winner_slots} extra "
+                            f"slots for {live} previous winners"
+                        )
+                    break
             if plan is None:
                 smallest = sizing.budget_ladder()[-1].estimated_seconds(
                     shortlist,
@@ -2952,8 +3001,9 @@ class PopulationBasedSearch(BaseSearch):
             # else the whole plan fits: the profile's policy runs as is (any
             # second column the sizing left out cannot run in this regime or
             # bank mode anyway)
-        return sync_object(
-            policy, process_group_name=self.kernel.env.process_group_name
+        return (
+            sync_object(policy, process_group_name=self.kernel.env.process_group_name),
+            winner_slots,
         )
 
     def _warn_ignored_final_rebenchmark_envs(self) -> None:
@@ -3138,6 +3188,13 @@ class PopulationBasedSearch(BaseSearch):
                 source = self.config_spec.backend.generated_source_hash(member.fn)
                 if source is not None:
                     self._defending_source = source
+        winners = self._defending_winners
+        if collapse and winners:
+            for member in members:
+                if member.config in winners:
+                    source = self.config_spec.backend.generated_source_hash(member.fn)
+                    if source is not None:
+                        winners[member.config] = source
         aliases = []
         for member in members:
             if self._retire_if_faulted(member):
@@ -5920,7 +5977,7 @@ class PopulationBasedSearch(BaseSearch):
 
         if use_final_selection:
             self._warn_ignored_final_rebenchmark_envs()
-            plan = self._final_selection_plan(len(finalists))
+            plan, winner_slots = self._final_selection_plan(finalists)
             if plan is None:
                 return fallback
             seed_spread = self._final_selection_seed_spread()
@@ -5967,6 +6024,7 @@ class PopulationBasedSearch(BaseSearch):
                 before if incumbent is None else incumbent,
                 plan,
                 twins=twins,
+                winner_slots=winner_slots,
                 # (how the shortlist the table reports was cut; the table is
                 # written also where no finalist is left to return)
                 seed_cut=None
@@ -6400,6 +6458,7 @@ class PopulationBasedSearch(BaseSearch):
         policy: FinalSelectionConfig,
         twins: Sequence[PopulationMember] = (),
         *,
+        winner_slots: int | None = None,
         seed_cut: Mapping[str, object] | None = None,
     ) -> PopulationMember:
         """Pick the returned config with interleaved harness-grade windows.
@@ -6412,6 +6471,8 @@ class PopulationBasedSearch(BaseSearch):
         across rounds decides (see ``FinalSelectionConfig``). The kernel of
         a promoted default runs the rounds too, where the backend asks and
         a live finalist stands for it (``_stands_for_defending_default``).
+        A live finalist for each cached winner runs those same rounds,
+        subject to ``winner_slots`` when a budget limits extra finalists.
         When the selection's L2 regime calls for a second one
         (``final_selection_second_regime``), the finalists tied within
         ``policy.tie_tolerance`` of the best median (every complete finalist
@@ -6706,6 +6767,15 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 if defender is not None and defender not in survivors:
                     survivors.append(defender)
+                # With A -> B replaced by A' -> B, the winner for B can
+                # screen behind another pin but beat it over the rounds.
+                # Defend each previous winner, not just the best of the pins.
+                extra = [
+                    index
+                    for index in self._previous_winner_indices(finalists, ranked)
+                    if index not in survivors
+                ]
+                survivors.extend(extra[:winner_slots])
                 # So does a releasing twin (``_releasing_twins``): it is there
                 # for the preference band, which reads it in the rounds.
                 for twin in twins:

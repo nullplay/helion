@@ -856,7 +856,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             config = self._get_heuristic_config(self.args)
         if config is not None:
             return self._usable_or_default(config)
-        return self.autotuner.config_spec.default_config()
+        return self.autotuner.config_spec.untuned_config()
 
     def _warn_missing_heuristic(self) -> None:
         if exc.NoAOTHeuristicWarning in self.autotuner.settings.ignore_warnings:
@@ -913,7 +913,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
         spec = self.autotuner.config_spec
         fallback = spec.backend.aot_fallback_config(spec, config)
         if not self._tuner_may_apply(fallback):
-            fallback = spec.default_config()
+            fallback = spec.untuned_config()
         return fallback
 
     def _binds_here(self, config: Config) -> bool:

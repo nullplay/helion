@@ -1662,7 +1662,7 @@ def _bound_test_config(bound: BoundKernel, **kwargs: object) -> Config:
     elif len(bound.kernel.configs) == 1:
         config = bound.kernel.configs[0]
     else:
-        config = bound.config_spec.default_config()
+        config = bound.config_spec.untuned_config()
     # Strip config keys not supported by the current backend so that
     # tests with Triton-specific keys (num_warps, num_stages, indexing, etc.)
     # can run on other backends like Pallas/TPU.

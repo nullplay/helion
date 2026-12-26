@@ -1137,7 +1137,8 @@ class HeuristicSearch(PopulationBasedSearch):
             return iter([self.config_gen.default_flat()]), 1, 0
         # The config the kernel runs with untuned first where the backend
         # promoted a seed to it: that is the compiler's own pick.
-        promoted = self.config_gen.transfer_seed(self.config_spec.default_config())
+        spec = self.config_spec
+        promoted = self.config_gen.transfer_seed(spec.untuned_config())
         head = 0
         if promoted is not None:
             position = _position(compiler, promoted[0])
@@ -1146,7 +1147,10 @@ class HeuristicSearch(PopulationBasedSearch):
                 # A seed that is the reference config, with nothing promoted
                 # to it, is no pick of the compiler's: it goes first only
                 # where no lead seed does.
-                head = int(self.config_spec.compiler_default_config is not None)
+                head = int(
+                    spec.compiler_default_config is not None
+                    or spec.untuned_seed is not None
+                )
         # Then the seeds the compiler ranks first, in its order: the rest
         # spread out from all of them.
         for config in self.config_spec.autotuner_lead_seeds:
@@ -1163,7 +1167,7 @@ class HeuristicSearch(PopulationBasedSearch):
 
     def _untuned_flat(self) -> FlatConfig:
         """The config the kernel runs with when it is not tuned."""
-        untuned = self.config_gen.transfer_seed(self.config_spec.default_config())
+        untuned = self.config_gen.transfer_seed(self.config_spec.untuned_config())
         return untuned[0] if untuned is not None else self.config_gen.default_flat()
 
     def _run_seeds(self) -> None:

@@ -6538,7 +6538,7 @@ def _analysis_config(bound: BoundKernel, analysis_bound: BoundKernel) -> Config:
             for spec in kernel_bound.env.config_spec.block_sizes
         ]
 
-    default = analysis_bound.env.config_spec.default_config()
+    default = analysis_bound.env.config_spec.untuned_config()
     if bound._config is None or structure(bound) != structure(analysis_bound):
         return default
     return Config.from_dict(

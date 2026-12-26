@@ -817,6 +817,16 @@ class Backend(abc.ABC):
         """
         return False
 
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        """What to run instead of searching, before the user's overrides.
+
+        For example ``out[t] = table[ids[t]]`` can run with a packet per
+        thread instead of an element. Promoting that packet to the spec's
+        default instead would also change the search's accuracy baseline.
+        Leave that to ``ConfigSpec.default_config``.
+        """
+        return bound.config_spec.untuned_config()
+
     @property
     def falls_back_from_refused_default(self) -> bool:
         """Whether a kernel that does not autotune runs the autotuning
@@ -1195,7 +1205,7 @@ class Backend(abc.ABC):
 
     def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
         """Choose a usable program when an AOT winner needs an unavailable dependency."""
-        return spec.default_config()
+        return spec.untuned_config()
 
     def config_is_left_to_the_caller(
         self, config_spec: ConfigSpec, config: Config
@@ -4145,8 +4155,8 @@ class Backend(abc.ABC):
         multi = isinstance(args, _MultiShapeAutotuneArgs)
 
         if multi and bound_kernel.kernel._fixed_config_kind(force=force) == "default":
-            # The default as the spec builds it.
-            return bound_kernel.config_spec.default_config()
+            # What the anchor runs untuned, as the spec builds it.
+            return bound_kernel.config_spec.untuned_config()
         # A default the overrides change is reported, as the selections below.
         config = bound_kernel._fixed_config(force=force, report=True)
         if config is not None:

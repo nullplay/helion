@@ -40,10 +40,9 @@ def bind_on_cpu(
 
 
 def default_code(backend: str, bound: BoundKernel) -> str:
-    """The code that ``backend`` generates for ``bound`` at its default
-    config."""
+    """The code that ``backend`` generates for ``bound`` without tuning."""
     with cpu_render_target() if backend == "cute" else nullcontext():
-        return bound.to_code(bound.config_spec.default_config())
+        return bound.to_code(bound.config_spec.untuned_config())
 
 
 _DEFAULT_CODE: dict[tuple[str, Callable[..., object]], str] = {}

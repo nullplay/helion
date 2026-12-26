@@ -152,7 +152,7 @@ class _ExternalKernelAdapter(_AutotunableKernel):
         allow_print: bool = True,
     ) -> Callable[..., Any]:
         if config is None:
-            config = self.config_spec.default_config()
+            config = self.config_spec.untuned_config()
         if not isinstance(config, Config):
             config = Config.from_dict(config)
 
