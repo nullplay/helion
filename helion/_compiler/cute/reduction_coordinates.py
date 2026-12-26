@@ -32,6 +32,7 @@ from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import ReductionLowering
+from .analysis.broadcast_axis import explicitly_replicated_axis
 from .matmul_utils import SHAPE_QUERY_TARGETS
 
 if TYPE_CHECKING:
@@ -64,6 +65,30 @@ def _full_reductions(
                 and env.block_sizes[lowering.block_index].reduction
             ):
                 yield info, node, lowering
+
+
+def broadcast_reduction_axes(
+    env: CompileEnvironment, graphs: list[GraphInfo], axes: dict[int, int]
+) -> set[int]:
+    """Physical axes of reductions over explicitly replicated values."""
+    result: set[int] = set()
+    for _, node, lowering in _full_reductions(env, graphs):
+        axis = axes.get(lowering.block_index)
+        if axis is None or axis in result:
+            continue
+        # In a rolled sum, the input here may be just a placeholder for
+        # the expanded value. Follow the same original reduction as codegen.
+        original = node.meta.get("orig_node", node)
+        source = original.args[0]
+        if not isinstance(source, Node):
+            continue
+        value = source.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            continue
+        dims = lowering._get_reduction_dims(original, value)
+        if len(dims) == 1 and explicitly_replicated_axis(source, dims[0]):
+            result.add(axis)
+    return result
 
 
 def independent_reduction_coordinates(
