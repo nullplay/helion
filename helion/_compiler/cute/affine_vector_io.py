@@ -3663,7 +3663,7 @@ class _Vectorizer:
         return result
 
 
-def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
+def chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
     """``(E, V, S, base)`` of a persistent reduction's lane loop over several
     vectors (``reduction_emitter``'s chunked lanes): ``for L in
     cutlass.range_constexpr(E)`` whose first statement is ``index = base +
@@ -3696,7 +3696,7 @@ def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
 
 
 def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
-    """Split each chunked lane loop of ``body`` (``_chunked_lane_mapping``) in
+    """Split each chunked lane loop of ``body`` (``chunked_lane_mapping``) in
     place into a loop over its vectors around a vector loop of V lanes::
 
         for L_chunk in cutlass.range_constexpr(E // V):
@@ -3728,7 +3728,7 @@ def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
         for index, stmt in enumerate(stmts):
             if not isinstance(stmt, ast.For):
                 continue
-            mapping = _chunked_lane_mapping(stmt)
+            mapping = chunked_lane_mapping(stmt)
             if mapping is None:
                 continue
             extent, width, step, base = mapping
