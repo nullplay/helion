@@ -20,6 +20,7 @@ from ._ast_pass_utils import scalar_index_cast_arg
 from ._ast_pass_utils import scalar_index_offsets
 from ._ast_pass_utils import scalar_index_ptr
 from ._ast_pass_utils import scalar_tensor_access
+from .atomic_ops import _leader_test
 
 if TYPE_CHECKING:
     from .analysis.indexed_row_epilogue import RowEpilogue
@@ -107,11 +108,31 @@ def _arithmetic(expr: ast.expr, available: set[str]) -> bool:
     return False
 
 
-def _slice(consumer: ast.For, p: RowEpilogue) -> _Slice | None:
+def _slice(
+    consumer: ast.For, p: RowEpilogue, block: tuple[int, int, int]
+) -> _Slice | None:
     if not consumer.body or not isinstance(guard := consumer.body[-1], ast.If):
         return None
     if any(not isinstance(n, ast.Pass) for n in guard.orelse):
         return None
+    if guard.body and isinstance(owner := guard.body[-1], ast.If):
+        # A scalar phase beside a (4, 32, 1) projection now ends in
+        #   if thread_idx()[0] == 0 and thread_idx()[1] == 0:
+        #       (activation.iterator + offset).store(v)
+        # The recipe needs the store, not the old writer: _append uses
+        # the producer's owners. Ignore only this exact leader test, on
+        # a copy so a failed fusion leaves the single writer intact.
+        axes = frozenset(i for i, size in enumerate(block) if size > 1)
+        if (
+            not axes
+            or len(owner.body) != 1
+            or any(not isinstance(n, ast.Pass) for n in owner.orelse)
+            or not same_expr(owner.test, _leader_test(axes))
+        ):
+            return None
+        consumer = deep_clone(consumer)
+        guard = cast("ast.If", consumer.body[-1])
+        guard.body[-1] = owner.body[0]
     ordinary_calls = {
         "range",
         "cutlass.Int32",
@@ -342,6 +363,7 @@ def fuse_row_epilogue(
     consumer: ast.For,
     staged: ast.If,
     p: RowEpilogue,
+    block: tuple[int, int, int],
 ) -> bool:
     """Rewrite both address branches or neither, then remove one whole join."""
     pi, ci = definition.body.index(producer), definition.body.index(consumer)
@@ -362,7 +384,7 @@ def fuse_row_epilogue(
             for n in ast.walk(definition)
             if isinstance(n, ast.Name)
         )
-        or (s := _slice(consumer, p)) is None
+        or (s := _slice(consumer, p, block)) is None
     ):
         return False
     copy = deep_clone(staged)

@@ -3,7 +3,9 @@
 ``markers`` holds the loop forms and the ``_helion_lane_reduce`` marker
 protocol, ``owner_guards`` the thread-axis ownership proofs, ``split`` the
 lane-split / interchange / sink passes and ``root_passes`` the ordered
-root-exit pipeline ``CuteBackend.lower_owned_lane_loop`` runs.  The lane-loop
+root-exit pipeline ``CuteBackend.lower_owned_lane_loop`` runs. The earlier
+``sibling_stores`` grid finalizer guards ordinary tensor stores on unused
+sibling axes after lane wrapping, before PID dispatch. The lane-loop
 distribution of a body is ``statements`` (the per-statement analysis),
 ``placement`` (``distribute_lane_loops`` and the exactness checks) and
 ``barriers`` (``add_thread_barriers``); ``nest_check`` runs them on a device
