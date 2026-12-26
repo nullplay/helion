@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
@@ -144,12 +145,71 @@ def factory_names_rdim(size: int) -> bool:
     return size >= 16 or size == next_power_of_2(size)
 
 
+# Inductor operations tested in CuTe's staged reduction sweeps. An ordinary
+# mixed pair can fall back to scalar code. A carry that uses the result of
+# a sum over r cannot: interchanging the loops would use a lane's partial
+# sum instead of the completed sum. See test_dependent_mix_default.
+STAGED_MIX_OPS = frozenset(
+    {
+        "abs",
+        "add",
+        "bitwise_or",
+        "constant",
+        "copysign",
+        "cos",
+        "eq",
+        "erf",
+        "erfc",
+        "exp",
+        "expm1",
+        "fma",
+        "ge",
+        "gt",
+        "indirect_indexing",
+        "isnan",
+        "load",
+        "log",
+        "log1p",
+        "logical_and",
+        "logical_not",
+        "lt",
+        "maximum",
+        "minimum",
+        "mul",
+        "ne",
+        "neg",
+        "output",
+        "partial_accumulate",
+        "reciprocal",
+        "reduction",
+        "relu",
+        "rsqrt",
+        "sigmoid",
+        "sign",
+        "sin",
+        "sqrt",
+        "store",
+        "store_reduction",
+        "sub",
+        "tanh",
+        "to_dtype",
+        "truediv",
+        "where",
+    }
+)
+
+
 # The feature Inductor's mix-order check reads from PyTorch 2.17 on
 # (https://github.com/pytorch/pytorch/pull/207497); None in the releases
 # whose check asks for the Triton backend by name.
 MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
     BackendFeature, "MIX_ORDER_REDUCTION", None
 )
+# Without this hook Inductor folds exactly ceil(x / split) partials.
+MIX_ORDER_FINISHES = hasattr(SIMDKernel, "mix_order_partial_finishes")
+# Helion can choose different fold views per term only when it both
+# plans the pair itself and supplies the expressions to the wrapper.
+GROUPED_MIX_ORDER = MIX_ORDER_REDUCTION is None and MIX_ORDER_FINISHES
 # The features with which CSEProxy propagates the dtypes and shapes of op
 # results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
 # backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);
@@ -165,21 +225,31 @@ UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32"
 ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
 
 
-def mix_order_split(xnumel: int, device: torch.device) -> int | None:
-    """The x indices of each split of a mix-order reduction over `xnumel` of
-    them (HelionScheduling.codegen_mix_order_reduction()), whose kernel tiles
-    the splits and loops over the x indices of each: a power of two from 16 to
-    128 that divides xnumel, the largest of those that leaves 8 splits per SM
-    if one does, as Inductor's Triton kernel picks; None if no such power
-    divides it. A split that divides xnumel gives the kernel a [splits, split,
-    r] view of each [x, r] tensor, in0[tile_y, tile_x, :]."""
-    splits = DeviceProperties.create(device).multi_processor_count * 8
-    split = min(max(last_power_of_2(xnumel // splits), 16), 128)
+def mix_order_split(
+    xnumel: int, device: torch.device, *, grouped_rdim: int | None = None
+) -> int:
+    """A power of two from 16 to 128. Target 8 splits per SM as in
+    Inductor, or more for narrow grouped sums. Prefer a divisor so that
+    the whole kernel uses one [splits, split, r] view, in0[tile_y, tile_x, :].
+    If none divides x, keep the original target and give the last split
+    its own view (HelionKernel.split_x())."""
+    props = DeviceProperties.create(device)
+    per_sm = 8
+    if grouped_rdim and props.max_threads_per_multi_processor:
+        # In a grouped sum, successive x's in the loop are groups apart:
+        #     tmp0 = in0[groups * tile_x.index + group, :]
+        # Only r is contiguous. For a short rdim, eight partials per SM
+        # leave few packets in flight. Aim for one 16-byte packet of the
+        # fp32 partial per hardware thread across the grid.
+        per_sm = max(per_sm, props.max_threads_per_multi_processor * 4 // grouped_rdim)
+    splits = props.multi_processor_count * per_sm
+    target = min(max(last_power_of_2(xnumel // splits), 16), 128)
+    split = target
     while split >= 16:
         if xnumel % split == 0:
             return split
         split //= 2
-    return None
+    return min(target, xnumel)
 
 
 def reduced_precision_reductions() -> dict[torch.dtype, tuple[bool, bool]]:

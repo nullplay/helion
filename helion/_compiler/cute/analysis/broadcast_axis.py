@@ -2,55 +2,77 @@
 
 from __future__ import annotations
 
+import operator
+
 import torch
 from torch.fx import Node
 
 from ....language._tracing_ops import _mask_to
+from ....language._tracing_ops import _phi
+from ....language.creation_ops import full
 from ....language.view_ops import subscript
+from ...indexing_strategy import _captured_value
+from ...indexing_strategy import _is_control
+from ...indexing_strategy import _merged_source
 from ...utils import is_full_slice
 
 
 def explicitly_replicated_axis(node: Node, dim: int) -> bool:
-    """Whether ``dim`` comes from an explicit singleton expansion.
+    """Whether ``dim`` comes from a singleton expansion or a scalar fill.
 
-    Only coordinate-preserving pointwise operations and singleton-only views
-    are transparent. In particular, a reshape of distributed source axes is
-    not a replication proof, nor is an unrelated reduction with the same size.
+    Copies, permutations, pointwise operations and singleton-only views can
+    preserve the proof. Follow captures and control-flow results to their
+    sources: both sides of a merge must agree, including the initial value
+    and the update for a loop carry. A reshape of distributed source axes
+    is not a replication proof, nor is an unrelated reduction of the same size.
     """
 
-    # Postorder over the FX DAG keeps both work and Python stack depth bounded.
-    # Shared predecessors are proved once per axis.
-    root = (node, dim)
-    proofs: dict[tuple[Node, int], bool] = {}
-    dependencies: dict[tuple[Node, int], tuple[tuple[Node, int], ...]] = {}
-    worklist = [(root, False)]
+    # Every dependency must hold. Check each once, including both the
+    # initial value and update of a loop carry. Revisiting the carry from
+    # its update uses the induction hypothesis; a single varying operand
+    # anywhere in the cycle still disproves replication.
+    seen: set[tuple[Node, int]] = set()
+    worklist = [(node, dim)]
     while worklist:
-        key, finish = worklist.pop()
-        if key in proofs:
+        key = worklist.pop()
+        if key in seen:
             continue
-        if finish:
-            proofs[key] = all(proofs[source] for source in dependencies.pop(key))
-            continue
+        seen.add(key)
         result = _replicated_axis(*key)
-        if isinstance(result, bool):
-            proofs[key] = result
-            continue
-        dependencies[key] = result
-        worklist.append((key, True))
-        worklist.extend((source, False) for source in result if source not in proofs)
-    return proofs[root]
+        if result is False:
+            return False
+        if result is not True:
+            worklist.extend(result)
+    return True
 
 
 def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...]:
     """A terminal proof result or the predecessor proofs it requires."""
     value = node.meta.get("val")
-    if (
-        not isinstance(value, torch.Tensor)
-        or value.ndim == 0
-        or node.op != "call_function"
-    ):
+    if not isinstance(value, torch.Tensor) or value.ndim == 0:
         return False
     dim %= value.ndim
+    if (capture := _captured_value(node)) is not None:
+        initial, update = capture
+        if update is None:
+            return ((initial, dim),)
+        if not isinstance(update, Node):
+            return False
+        return ((initial, dim), (update, dim))
+    if node.op != "call_function":
+        return False
+    if node.target is _phi:
+        left, right = node.args
+        if not isinstance(left, Node) or not isinstance(right, Node):
+            return False
+        return ((left, dim), (right, dim))
+    if node.target is operator.getitem and _is_control(node.args[0]):
+        result = _merged_source(node)
+        return ((result, dim),) if isinstance(result, Node) else False
+    if node.target in (torch.ops.aten.full.default, full):
+        # full([i, 8], x[0]) emits one scalar load, just as a literal fill
+        # emits one constant. Neither indexes the eight copies.
+        return True
     if not node.args or not isinstance(node.args[0], Node):
         return False
     source = node.args[0]
@@ -59,6 +81,24 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         return False
     if node.target is _mask_to:
         return ((source, dim),)
+    # A permutation moves the broadcast dim, not the scalar it holds.
+    # expand(m, 8).permute(1, 0).sum(0) still needs eight lanes per m.
+    if node.target is torch.ops.aten.permute.default:
+        order = node.args[1]
+        if not isinstance(order, (list, tuple)):
+            return False
+        axis = order[dim]
+        if not isinstance(axis, int):
+            return False
+        return ((source, axis % value.ndim),)
+    if node.target is torch.ops.aten.transpose.int:
+        left, right = node.args[1:]
+        if not isinstance(left, int) or not isinstance(right, int):
+            return False
+        left, right = left % value.ndim, right % value.ndim
+        return ((source, {left: right, right: left}.get(dim, dim)),)
+    if node.target is torch.ops.aten.t.default:
+        return ((source, value.ndim - 1 - dim),)
     if node.target is subscript:
         indices = node.args[1]
         if not isinstance(indices, (list, tuple)) or not all(
@@ -95,11 +135,18 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         torch.Tag.pointwise not in node.target.tags
     ):
         return False
-    inputs = [
-        arg
-        for arg in node.all_input_nodes
-        if isinstance(arg.meta.get("val"), torch.Tensor)
-    ]
-    if not inputs or any(arg.meta["val"].shape != value.shape for arg in inputs):
-        return False
-    return tuple((arg, dim) for arg in inputs)
+    # In x[:, None].expand(m, 8) + y[:, None], the add broadcasts y
+    # implicitly. Neither load indexes the eight lanes, but the generated
+    # warp_reduction_sum(..., threads_in_group=8) still consumes all eight.
+    inputs: list[tuple[Node, int]] = []
+    for arg in node.all_input_nodes:
+        tensor = arg.meta.get("val")
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        axis = dim - (value.ndim - tensor.ndim)
+        if axis < 0 or tensor.shape[axis] == 1:
+            continue
+        if tensor.shape[axis] != value.shape[dim]:
+            return False
+        inputs.append((arg, axis))
+    return tuple(inputs) if inputs else False

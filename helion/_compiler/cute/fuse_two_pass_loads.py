@@ -57,6 +57,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import functools
 import itertools
+import os
 import re
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -80,9 +81,11 @@ from ._ast_pass_utils import names_read
 from ._ast_pass_utils import substitute_names
 from ._ast_pass_utils import tensor_roots_may_alias
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .packet_access import SWEEP_LIST_PREFIX
 from .packet_access import call_write_roots
 from .packet_access import is_store_call as _is_store_call  # noqa: F401
 from .packet_access import match_packet_access
+from .persistent_branch_vec import _freeze_definition
 from .persistent_branch_vec import _lane_scale_value
 from .sweep_values import MIN_SAVED_COST
 from .sweep_values import Cut
@@ -146,7 +149,9 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
     by ``cute.make_rmem_tensor`` (a shared-memory cache is no register
     fragment), and every other use of the name subscripts it at an index of
     names, constants and arithmetic, so the fragment never escapes into a
-    call, an alias or an attribute.  ``vectorize_affine_tile_lanes`` then
+    call, an alias or an attribute.  So does the list of an unrolled sweep's
+    values (``carry_unrolled_sweeps``), bound to ``[]`` and filled by its
+    ``append``.  ``vectorize_affine_tile_lanes`` then
     loads and stores a sweep's elements as packets beside the cache's
     slots."""
     allocations: Counter[str] = Counter()
@@ -171,7 +176,9 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
         )
 
     def visit(node: ast.AST, parent: ast.AST | None) -> None:
-        if isinstance(node, ast.Name) and node.id.startswith(FUSE_CACHE_PREFIX):
+        if isinstance(node, ast.Name) and node.id.startswith(
+            (FUSE_CACHE_PREFIX, SWEEP_LIST_PREFIX)
+        ):
             if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
@@ -185,11 +192,15 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
                 isinstance(parent, ast.Assign)
                 and len(parent.targets) == 1
                 and parent.targets[0] is node
-                and isinstance(parent.value, ast.Call)
-                and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+                and (
+                    isinstance(parent.value, ast.Call)
+                    and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+                    or isinstance(parent.value, ast.List)
+                    and not parent.value.elts
+                )
             ):
                 allocations[node.id] += 1
-            else:
+            elif not (isinstance(parent, ast.Attribute) and parent.attr == "append"):
                 escaped.add(node.id)
         for child in ast.iter_child_nodes(node):
             visit(child, node)
@@ -338,8 +349,12 @@ class _AnalysisCache:
             tuple[int, int], tuple[frozenset[str], dict[str, ast.expr]]
         ] = OrderedDict()
         self._aliases: dict[ast.For, dict[str, str]] = {}
+        self._bound: dict[ast.stmt, frozenset[str]] = {}
+        self._element_stores: dict[ast.stmt, bool] = {}
 
     def clear(self) -> None:
+        self._bound.clear()
+        self._element_stores.clear()
         self._effects.clear()
         self._scopes.clear()
         self._prefixes.clear()
@@ -394,6 +409,30 @@ class _AnalysisCache:
         }
         definitions.update(local)
         return definitions
+
+    def bound(self, *statements: ast.stmt) -> frozenset[str]:
+        """The canonical names ``statements`` may bind."""
+        names: set[str] = set()
+        for stmt in statements:
+            found = self._bound.get(stmt)
+            if found is None:
+                found = frozenset(map(self._canonical, bound_names(stmt)))
+                if len(self._bound) < self._CAPACITY:
+                    self._bound[stmt] = found
+            names |= found
+        return frozenset(names)
+
+    def stores_elements(self, *statements: ast.stmt) -> bool:
+        """``_stores_elements`` of ``statements``."""
+        for stmt in statements:
+            found = self._element_stores.get(stmt)
+            if found is None:
+                found = _stores_elements(stmt)
+                if len(self._element_stores) < self._CAPACITY:
+                    self._element_stores[stmt] = found
+            if found:
+                return True
+        return False
 
     def loop_aliases(self, loop: ast.For) -> dict[str, str]:
         aliases = self._aliases.get(loop)
@@ -778,6 +817,11 @@ def _unmasked_load_tensor_dtype(
 
 
 _LOAD_TOKEN = "__fused_load__"
+# Unlike snapshots of every assignment, these keys describe complete loads.
+# E.g. table[min(bucketize(x, edges), last), r] can use the index in both
+# a bounds check and the pointer. Keep caching such loads across sweeps
+# even when expanding them takes more than one definition's node budget.
+_LOAD_KEY_BUDGET = 64 * 1024
 
 
 def _load_token(key: str) -> ast.expr:
@@ -887,6 +931,9 @@ class _LexicalMemoryOrder(ast.NodeVisitor):
         self.stores: list[tuple[int, frozenset[str] | None]] = []
         # ``id`` of each store call -> its position.
         self.store_positions: dict[int, int] = {}
+        # Each asked statement's writes (``has_aliasing_store_in``).
+        self._stores_in: dict[ast.AST, list[tuple[ast.Call, frozenset[str] | None]]]
+        self._stores_in = {}
         for stmt in body:
             self.visit(stmt)
 
@@ -951,12 +998,18 @@ class _LexicalMemoryOrder(ast.NodeVisitor):
         forwarded store ``producer``, whose iterations each write an element
         of their own (``_stores_distinct_elements``)."""
         skip = producer.value if isinstance(producer, ast.Expr) else None
+        stores = self._stores_in.get(node)
+        if stores is None:
+            stores = self._stores_in[node] = [
+                (child, roots)
+                for child in ast.walk(node)
+                if isinstance(child, ast.Call)
+                and (roots := _store_tensor_roots(child, self._tensor_names))
+                != frozenset()
+            ]
         return any(
-            isinstance(child, ast.Call)
-            and child is not skip
-            and (roots := _store_tensor_roots(child, self._tensor_names)) != frozenset()
-            and self._may_alias(roots, load_roots)
-            for child in ast.walk(node)
+            child is not skip and self._may_alias(roots, load_roots)
+            for child, roots in stores
         )
 
 
@@ -1200,43 +1253,37 @@ def _apart_across_threads(
 
 
 def _canonical_load_text(
-    node: ast.AST,
+    node: ast.expr,
     lane_var_alias: dict[str, str],
     definitions: dict[str, ast.expr] | None = None,
     *,
     tensor_dtypes: dict[str, str],
-) -> str:
+) -> str | None:
     """Stringify a load node with ``definitions`` inlined and the later
     sweep's lane variable spelled as the first sweep's (``lane_var_alias``).
 
     Each sweep binds names of its own (``reduction_lane_base_1`` in the
     reduce sweep, ``reduction_lane_base_2`` in the consume sweep), which the
     inlined definitions spell out, so loads of the same element compare
-    equal; only the ``vec_lane_<N>`` loop variable is renamed.
+    equal; only the ``vec_lane_<N>`` loop variable is renamed. Return None
+    if the address is too large to compare.
     """
     if definitions:
-
-        class _InlineDefinitions(ast.NodeTransformer):
-            def __init__(self) -> None:
-                super().__init__()
-                self.expanding: set[str] = set()
-
-            def visit_Name(self, node: ast.Name) -> ast.AST:
-                if not isinstance(node.ctx, ast.Load):
-                    return node
-                value = definitions.get(node.id)
-                if value is None or node.id in self.expanding:
-                    return node
-                self.expanding.add(node.id)
-                replacement = self.visit(
-                    ast.parse(ast.unparse(value), mode="eval").body
-                )
-                self.expanding.remove(node.id)
-                return ast.copy_location(replacement, node)
-
-        node = _InlineDefinitions().visit(
-            ast.parse(ast.unparse(node), mode="eval").body
+        # In table[bucketize(x, edges), r], both lo and hi use the same
+        # mid = (lo + hi) >> 1 at every step. Spelling the index as a tree
+        # grows exponentially. Reload instead of matching on a partial key:
+        # an omitted definition could hide a lane or a changing address.
+        # Count what the literals quote as well (see below): thousands of
+        # copies of one long key would take hundreds of megabytes to spell.
+        expanded = _freeze_definition(
+            node,
+            definitions,
+            max_nodes=_LOAD_KEY_BUDGET,
+            max_quoted=_LOAD_KEY_BUDGET,
         )
+        if expanded is None:
+            return None
+        node = expanded
 
     # Per-load-site eviction hints differ between sweeps and must not
     # defeat matching (see _normalized_load_text).
@@ -1245,7 +1292,10 @@ def _canonical_load_text(
         # Word-boundary replacement so suffixed vars don't pick up matches
         # for shorter prefixes.
         text = re.sub(rf"\b{re.escape(old)}\b", new, text)
-    return text
+    # A gather can quote an earlier key as a single string literal in a
+    # _load_token. Bound the text too so a chain of gathers cannot double
+    # it again at each load.
+    return text if len(text) <= _LOAD_KEY_BUDGET else None
 
 
 def _nested_lane_loop(loop: ast.For) -> ast.For | None:
@@ -1319,6 +1369,28 @@ def _subscript_reads(node: ast.AST) -> set[str]:
         for each in ast.walk(node)
         if isinstance(each, ast.Subscript) and isinstance(each.value, ast.Name)
     }
+
+
+def reduction_block_id(loop: ast.For) -> int | None:
+    if not isinstance(loop.target, ast.Name):
+        return None
+    match = re.match(
+        r"(?:roffset|synthetic_lane|reduction_lane)_(\d+)",
+        loop.target.id,
+    )
+    return int(match.group(1)) if match is not None else None
+
+
+def held_in_registers(loop: ast.For, reload_modes: Mapping[int, str]) -> bool:
+    """Whether ``cute_reduction_reloads`` keeps the values of the reduction
+    sweep ``loop`` in registers for the later sweeps.  ``HELION_FUSER_MODE``
+    overrides it, as it does in the fuser."""
+    block_id = reduction_block_id(loop)
+    mode = "auto" if block_id is None else reload_modes.get(block_id, "auto")
+    return block_id is not None and os.environ.get("HELION_FUSER_MODE", mode) in (
+        "register",
+        "register_prefetch",
+    )
 
 
 def _stores_elements(*nodes: ast.AST) -> bool:
@@ -1579,6 +1651,7 @@ class _CuteFuseTwoPassLoads:
         loop: ast.For,
         between: list[ast.stmt],
         alias: dict[str, str],
+        analysis: _AnalysisCache,
     ) -> set[str]:
         """Names a load key of the later sweep ``loop`` may not read to match
         a first-sweep load, spelled as the first sweep spells them (``alias``):
@@ -1602,17 +1675,7 @@ class _CuteFuseTwoPassLoads:
         }
         indices = first_indices & later_indices
         later = {self._canonical(alias.get(name, name)) for name in bound_names(loop)}
-        return (self._bound(first_loop, *between) | later) - indices
-
-    @staticmethod
-    def _reduction_block_id(loop: ast.For) -> int | None:
-        if not isinstance(loop.target, ast.Name):
-            return None
-        match = re.match(
-            r"(?:roffset|synthetic_lane|reduction_lane)_(\d+)",
-            loop.target.id,
-        )
-        return int(match.group(1)) if match is not None else None
+        return {*analysis.bound(first_loop, *between), *later} - indices
 
     def _stores_distinct_elements(
         self,
@@ -1919,7 +1982,7 @@ class _CuteFuseTwoPassLoads:
             definitions,
             tensor_dtypes=self._tensor_dtypes,
         )
-        return not _key_names(text).isdisjoint(first_lanes)
+        return text is None or not _key_names(text).isdisjoint(first_lanes)
 
     def _packet_lane_matches(
         self,
@@ -2047,7 +2110,8 @@ class _CuteFuseTwoPassLoads:
                     definitions,
                     tensor_dtypes=self._tensor_dtypes,
                 )
-                result.append((cast("ast.Assign", inner), key, lane, width))
+                if key is not None:
+                    result.append((cast("ast.Assign", inner), key, lane, width))
         return result
 
     def _new_cache_name(self) -> str:
@@ -2835,19 +2899,15 @@ class _CuteFuseTwoPassLoads:
                 # trip counts name (a constexpr ``K`` rebound between the
                 # sweeps runs another lane count over the slots).
                 if {
-                    name
+                    self._canonical(name)
                     for lane in map(_nested_lane_loop, (first_loop, loop_k))
                     if lane is not None
                     for name in names_read(lane.iter)
-                } & {
-                    name
-                    for statement in new_body[first_loop_index : body_idx + 1]
-                    for name in ReadWrites.from_ast(statement).writes
-                }:
+                } & analysis.bound(*new_body[first_loop_index : body_idx + 1]):
                     continue
                 # A range bound read from a fragment element may change
                 # through another name for the fragment.
-                if _subscript_reads(loop_k.iter) and _stores_elements(
+                if _subscript_reads(loop_k.iter) and analysis.stores_elements(
                     *new_body[first_loop_index : body_idx + 1]
                 ):
                     continue
@@ -2856,7 +2916,7 @@ class _CuteFuseTwoPassLoads:
                 # sweep too: its cache index reads them in every iteration.
                 if {
                     self._canonical(name) for name in names_read(loop_k.iter)
-                } & self._bound(*new_body[first_loop_index : body_idx + 1]):
+                } & analysis.bound(*new_body[first_loop_index : body_idx + 1]):
                     continue
                 alias_k = self._canonical_aliases(
                     self._build_second_alias(first_loop, loop_k, analysis=analysis)
@@ -2912,8 +2972,6 @@ class _CuteFuseTwoPassLoads:
             #   HELION_FUSER_MODE=smem — force SMEM-backed cache up to
             #     cache_size=1024.  Requires ``thread_count`` to be
             #     plumbed correctly from the dispatch layer.
-            import os
-
             # Effective per-thread cache footprint in ELEMENTS: for vec
             # loads each cache slot fans out into V scalar lanes, so the
             # raw slot count understates the register cost by V.
@@ -2921,7 +2979,7 @@ class _CuteFuseTwoPassLoads:
             cache_elems = cache_size * (int(_vec_m.group(1)) if _vec_m else 1)
             # Both rolled and persistent reduction sweeps have a reload-mode
             # knob; tile loops retain the automatic policy.
-            block_id = self._reduction_block_id(first_loop)
+            block_id = reduction_block_id(first_loop)
             is_reduction_sweep = block_id is not None
             _fuser_mode = os.environ.get("HELION_FUSER_MODE")
             if _fuser_mode is None:
@@ -3030,7 +3088,7 @@ class _CuteFuseTwoPassLoads:
                         tensor_dtypes=self._tensor_dtypes,
                     )
                     # As for a scalar store, and for each of its lanes.
-                    if not self._stores_distinct_elements(
+                    if key is None or not self._stores_distinct_elements(
                         key,
                         first_loop,
                         step,
@@ -3066,7 +3124,7 @@ class _CuteFuseTwoPassLoads:
                         first_definitions,
                         tensor_dtypes=self._tensor_dtypes,
                     )
-                    if not self._stores_distinct_elements(
+                    if key is None or not self._stores_distinct_elements(
                         key, first_loop, step, trip, cache_size
                     ):
                         continue
@@ -3114,6 +3172,8 @@ class _CuteFuseTwoPassLoads:
                         },
                         tensor_dtypes=self._tensor_dtypes,
                     )
+                    if key is None:
+                        continue
                     tracked[key] = (
                         j,
                         s.targets[0].id,
@@ -3236,11 +3296,12 @@ class _CuteFuseTwoPassLoads:
                     loop_k,
                     new_body[first_loop_index + 1 : body_idx],
                     alias_k,
+                    analysis,
                 )
                 # A store into an element, through any name, may change the
                 # element a key reads from a fragment (``q = offs`` and
                 # ``q[0] = 8`` change ``offs[0]``).
-                stores_elements = _stores_elements(
+                stores_elements = analysis.stores_elements(
                     *new_body[first_loop_index : body_idx + 1]
                 )
                 # The matched loads' names, read in later keys as their tokens.
@@ -3280,7 +3341,7 @@ class _CuteFuseTwoPassLoads:
                             {**definitions_at_load, **later_tokens},
                             tensor_dtypes=self._tensor_dtypes,
                         )
-                        if self._key_reads(key) & unstable:
+                        if key is None or self._key_reads(key) & unstable:
                             continue
                         if stores_elements and _subscript_reads(
                             ast.parse(key, mode="eval")
@@ -3441,7 +3502,7 @@ class _CuteFuseTwoPassLoads:
                         ),
                         tensor_dtypes=self._tensor_dtypes,
                     )
-                    if key not in invariant_keys:
+                    if key is None or key not in invariant_keys:
                         continue
                     # The same element, and unchanged: the names the key
                     # reads keep their values, no store into an element in
@@ -3451,8 +3512,8 @@ class _CuteFuseTwoPassLoads:
                     load_roots = tracked_tensor_roots.get(key)
                     if not (
                         self._key_reads(key)
-                        & self._bound(*new_body[first_loop_index + 1 : index])
-                        or _stores_elements(*new_body[first_loop_index:index])
+                        & analysis.bound(*new_body[first_loop_index + 1 : index])
+                        or analysis.stores_elements(*new_body[first_loop_index:index])
                         and _subscript_reads(ast.parse(key, mode="eval"))
                         or memory_order.has_aliasing_store_in(first_loop, load_roots)
                         or memory_order.has_aliasing_store_between(
