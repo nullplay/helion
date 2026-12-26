@@ -21,6 +21,13 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+class _Registers(list[object]):
+    """A register tensor (``cute.make_rmem_tensor``): a list of its elements."""
+
+    def fill(self, value: object) -> None:
+        self[:] = [value] * len(self)
+
+
 def execute_pointwise_thread_program(
     source: str,
     inputs: Sequence[object],
@@ -241,7 +248,9 @@ def execute_pointwise_thread_program(
                 int(coordinate) * int(stride)
                 for coordinate, stride in zip(coordinates, layout.stride, strict=True)
             ),
-            make_rmem_tensor=lambda shape, dtype: [dtype(0)] * math.prod(shape),
+            make_rmem_tensor=lambda shape, dtype: _Registers(
+                [dtype(0)] * math.prod(shape)
+            ),
         ),
         "_default_cute_launcher": launcher,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),

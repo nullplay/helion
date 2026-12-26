@@ -32,6 +32,11 @@ class Buffer:
     def iterator(self) -> Pointer:
         return Pointer(self, 0)
 
+    @property
+    def element_type(self) -> np.dtype:
+        """What a register array that keeps an element is made of."""
+        return self.values.dtype
+
 
 class Pointer:
     def __init__(self, buffer: Buffer, offset: int) -> None:
@@ -40,6 +45,11 @@ class Pointer:
 
     def __add__(self, offset: int) -> Pointer:
         return Pointer(self.buffer, self.offset + offset)
+
+    @property
+    def llvm_ptr(self) -> Pointer:
+        """The address as an atomic takes it."""
+        return self
 
     def load(self) -> float:
         self.buffer.loads += 1

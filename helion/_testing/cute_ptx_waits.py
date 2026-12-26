@@ -112,7 +112,10 @@ def _lines(ptx: str) -> list[str]:
 
 def _entry(lines: list[str]) -> tuple[int, list[tuple[int, str]]]:
     """Where the body of the PTX module's kernel entry starts, the line
-    behind its opening brace, and the entry's parameters by position."""
+    behind its opening brace, and the entry's parameters by position. The
+    parameters are those declared as a launch declares them, ``.param .u64
+    kernel_param_0``; an offline compile declares structs,
+    ``.param .align 8 .b8 kernel_param_0[8]``, and gives none."""
     entries = [
         index
         for index, line in enumerate(lines)
@@ -129,7 +132,7 @@ def _entry(lines: list[str]) -> tuple[int, list[tuple[int, str]]]:
         if lines[index].strip() == "{":
             body = index + 1
             break
-    assert body is not None and parameters
+    assert body is not None
     return body, parameters
 
 
@@ -257,6 +260,7 @@ def global_accesses_ahead_of_a_wait(
     """
     lines = _lines(ptx)
     body, parameters = _entry(lines)
+    assert parameters
     _last, mode_name = max(parameters)
     mode_registers = set()
     for line in lines[body:]:

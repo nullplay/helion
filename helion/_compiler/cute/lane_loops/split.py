@@ -55,6 +55,7 @@ from .._ast_pass_utils import is_name_assign
 from .._ast_pass_utils import names_written
 from .._ast_pass_utils import resolve_alias
 from .._ast_pass_utils import tensor_roots_may_alias
+from ..dtypes import CUTLASS_DTYPE_NAME
 from ..packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from ..packet_access import is_store_call
 from ..packet_access import match_packet_access
@@ -1340,7 +1341,7 @@ def _split_one_lane_loop(
         and not _markers_feed_cross_lane_carry(body, lane_var, markers)
     ):
         stashed = _split_lane_loop_with_register_stash(
-            loop, lane_var, markers, rename_groups
+            loop, lane_var, markers, rename_groups, proven_disjoint_tensor_pairs
         )
         if stashed is not None:
             _validate_owned_lane_carry_schedule(
@@ -3505,38 +3506,145 @@ def _stashed_collective_dtype(value: ast.AST, before: Sequence[ast.AST]) -> str 
     return None
 
 
-def _stash_dtype_for_value(
-    value_name: str, body: list[ast.AST], markers: list[tuple[int, _LaneReduceMarker]]
-) -> str:
-    """Pick a CuTe scalar dtype constructor for a stashed lane value.
+def _own_dtype(value: ast.AST, before: Sequence[ast.AST]) -> str | None:
+    """The DSL type that ``value`` shows for itself, behind the statements
+    ``before`` of the lane body, or None:
 
-    Prefer the accumulator dtype of a marker whose input transitively reads the
-    stashed value (matmul outputs feed an fp32 ``sum``), then any cast that
-    wraps the value's defining assignment, then ``cutlass.Float32``.
+        cutlass.Int64(v)                              # cutlass.Int64
+        (x.iterator + i).load()                       # x.element_type
+        cute.arch.load(p, cutlass.Float16)            # cutlass.Float16
+        ... if mask else cutlass.Float16(0)           # cutlass.Float16
+        (x.iterator + i).load() != cutlass.Uint8(0)   # cutlass.Boolean
+        cute.arch.atomic_add(p, val=cutlass.Int32(v)) # its old value: cutlass.Int32
+        v                                             # that of its last assignment
+
+    and for a reduction across threads the type of its identity
+    (``_stashed_collective_dtype``).
     """
-    from ...ast_read_writes import ReadWrites
+    from ..fuse_two_pass_loads import _tensor_arg_roots
 
+    if isinstance(value, ast.Name):
+        return _dtype_behind({value.id}, before)
+    if isinstance(value, ast.IfExp):
+        return _own_dtype(value.orelse, before) or _own_dtype(value.body, before)
+    if isinstance(value, ast.Compare):
+        return "cutlass.Boolean"
+    if not isinstance(value, ast.Call):
+        return None
+    name = call_path_str(value.func) or ""
+    if name in CUTLASS_DTYPE_NAME.values():
+        return name
+    if name.startswith("cute.arch.warp_reduction_") and value.args:
+        return _own_dtype(value.args[0], before)
+    if (ctor := _stashed_collective_dtype(value, before)) is not None:
+        return ctor
+    if name == PERSISTENT_BRANCH_VEC_LOAD:
+        return _own_dtype(value.args[-1], before)
+    if _is_atomic_call(value):
+        # The operands of ``atomic_cas(p, cmp=..., val=...)`` have one type.
+        operands = [*value.args, *(keyword.value for keyword in value.keywords)]
+        types = (_own_dtype(operand, before) for operand in operands)
+        return next((ctor for ctor in types if ctor is not None), None)
+    access = match_packet_access(value)
+    if access is not None and access.kind == "load":
+        roots = _tensor_arg_roots(access.pointer, _iterated_tensors([value]))
+        if roots is None or len(roots) != 1:
+            return None
+        # The slot is declared ahead of the loop, where a name that the body
+        # gives the tensor (``view = x``) does not exist.
+        root = min(roots)
+        for stmt in reversed(before):
+            if root in names_written(stmt):
+                bound = _value_given(stmt, {root})
+                if not isinstance(bound, ast.Name):
+                    return None
+                root = bound.id
+        return f"{root}.element_type"
+    if name.startswith("_cute_element_") or (
+        access is not None and access.kind == "arch_load"
+    ):
+        named = [ast.unparse(arg) for arg in value.args]
+        return next((n for n in named if n in CUTLASS_DTYPE_NAME.values()), None)
+    return None
+
+
+def _value_given(stmt: ast.AST, names: Collection[str]) -> ast.expr | None:
+    """``v`` where ``stmt`` is ``x = v`` or ``x, y = v, w`` and ``x`` is one of
+    ``names``, else None."""
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    target, value = stmt.targets[0], stmt.value
+    pairs = [(target, value)]
+    if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
+        if len(target.elts) != len(value.elts):
+            return None
+        pairs = [*zip(target.elts, value.elts, strict=True)]
+    given = [v for x, v in pairs if isinstance(x, ast.Name) and x.id in names]
+    return given[-1] if given else None
+
+
+def _dtype_behind(
+    names: Collection[str], block: Sequence[ast.AST], before: Sequence[ast.AST] = ()
+) -> str | None:
+    """The DSL type that a variable shows behind ``block``, which runs behind
+    ``before``; ``names`` are its names ahead of the rename pass.  It is that of
+    the last assignment.  One in a loop or a branch may not have run, but the
+    DSL gives the variable one type on every path."""
+    for index in reversed(range(len(block))):
+        stmt = block[index]
+        ahead = [*before, *block[:index]]
+        if isinstance(stmt, ast.Assign):
+            if not names_written(stmt).isdisjoint(names):
+                value = _value_given(stmt, names)
+                return None if value is None else _own_dtype(value, ahead)
+        elif isinstance(stmt, (ast.For, ast.If, ast.While)):
+            for arm in (stmt.orelse, stmt.body):
+                if (ctor := _dtype_behind(names, arm, ahead)) is not None:
+                    return ctor
+    return None
+
+
+def _kept_dtype(
+    value: _KeptValue, body: Sequence[ast.AST], renames: Mapping[str, str]
+) -> str | None:
+    """The CuTe scalar dtype constructor that a kept value shows for itself, or
+    None: a reduction across threads names it in its identity, a conversion in
+    its constructor, an atomic in the value it takes, a load in its tensor.  A
+    matrix product's is that of the accumulator it starts from.
+
+    ``o[i] = t[i, :].amin(-1).float()`` of fp64 rows, beside an atomic add of
+    ``t[i, :].sum(0)``, with one thread for the tile's 4 rows:
+
+        _lane_stash_0_amin = cute.make_rmem_tensor(4, cutlass.Float64)
+        for lane_0 in range(4):
+            amin = _cute_grouped_reduce_shared_two_stage(
+                cutlass.Float64(v), 'min', cutlass.Float64(float('inf')), ...)
+            _lane_stash_0_amin[lane_0] = amin
+
+    The store casts to fp32 behind the stash.  A stash of ``cutlass.Float32``
+    does not compile: "Type mismatch, store Float64 (-> Float64) to Tensor with
+    element type Float32".
+    """
+    group = {
+        name
+        for name in [value.name, *renames]
+        if renames.get(name, name) == renames.get(value.name, value.name)
+    }
+    return _dtype_behind(group, body[: value.index + 1])
+
+
+def _marker_dtype(
+    name: str, body: list[ast.AST], markers: list[tuple[int, _LaneReduceMarker]]
+) -> str:
+    """The type of a slot whose value shows none: the accumulator dtype of a
+    marker whose input transitively reads ``name`` (matmul outputs feed an fp32
+    ``sum``), else ``cutlass.Float32``."""
     for _idx, m in markers:
         slice_indices, _ = _backward_slice(body, {m.input_name})
-        reads_value = any(
-            value_name in ReadWrites.from_ast(body[i]).reads for i in slice_indices
-        )
-        if reads_value:
+        if any(name in ReadWrites.from_ast(body[i]).reads for i in slice_indices):
             ctor = _dtype_ctor_from_identity(m.identity_expr)
             if ctor is not None:
                 return ctor
-    for stmt in body:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-            and stmt.targets[0].id == value_name
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Attribute)
-            and isinstance(stmt.value.func.value, ast.Name)
-            and stmt.value.func.value.id == "cutlass"
-        ):
-            return f"cutlass.{stmt.value.func.attr}"
     return "cutlass.Float32"
 
 
@@ -3806,11 +3914,175 @@ def _forward_taint_excluding_markers(
     return tainted
 
 
+class _KeptValue(NamedTuple):
+    """The value that ``name`` has behind statement ``index`` of a compute
+    region, which the passes behind the region read from a register slot."""
+
+    name: str
+    index: int
+
+
+def _runs_once(stmt: ast.AST) -> bool:
+    """Whether a pass behind the compute region must not run ``stmt`` again:
+    it exchanges values between threads, or it writes memory (``old =
+    cute.arch.atomic_add(...)`` adds to the buffer each time).  A write into a
+    register array, ``fragment[0] = v``, gives the same registers again."""
+    return (
+        _contains_unduplicatable_op(stmt)
+        or bool(_memory_write_calls(stmt))
+        or _has_impure_inline_asm(stmt)
+    )
+
+
+def _written_pointer(store: ast.Call) -> ast.AST | None:
+    """The address that a store or an atomic writes, None where the call hides
+    it."""
+    if (access := match_packet_access(store)) is not None:
+        return access.pointer
+    if not _is_atomic_call(store):
+        return None
+    func = store.func
+    if isinstance(func, ast.Attribute) and call_path_str(func.value) != "cute.arch":
+        return func.value
+    pointer = store.args[0]
+    raw = isinstance(pointer, ast.Attribute) and pointer.attr == "llvm_ptr"
+    return pointer.value if raw else pointer
+
+
+def _loads_overwritten(
+    region: list[ast.AST], proven_disjoint_tensor_pairs: Collection[frozenset[str]]
+) -> dict[int, bool]:
+    """The statements of ``region`` that load from a tensor which it may write
+    behind them, each with whether a store has the very address of a load. A pass
+    behind the region would load the new value:
+
+        before = (buf.iterator + ...).load()
+        (buf.iterator + ...).store(row - amax)
+    """
+    from ..fuse_two_pass_loads import _tensor_arg_roots
+    from ..persistent_branch_vec import _memory_load_calls
+
+    tensor_names = _iterated_tensors(region)
+    writes = _memory_writes(region, tensor_names)
+    result: dict[int, bool] = {}
+    for index, stmt in enumerate(region) if writes else ():
+        for call in _memory_load_calls(stmt):
+            pointer = _loaded_pointer(call)
+            loaded = (
+                None if pointer is None else _tensor_arg_roots(pointer, tensor_names)
+            )
+            for written, store, roots in writes:
+                if written >= index and tensor_roots_may_alias(
+                    roots, loaded, proven_disjoint_tensor_pairs
+                ):
+                    target = _written_pointer(store)
+                    same = (
+                        pointer is not None
+                        and target is not None
+                        and ast.dump(pointer) == ast.dump(target)
+                        and not any(
+                            names_written(between)
+                            & set(ReadWrites.from_ast(pointer).reads)
+                            for between in region[index:written]
+                        )
+                    )
+                    result[index] = result.get(index, False) or same
+    return result
+
+
+def _sets(stmt: ast.AST, name: str, renames: Mapping[str, str]) -> bool:
+    """Whether ``stmt`` gives ``name`` a value: it writes the name, or one that
+    the rename pass makes the same, as the K loop over ``acc`` writes ``acc_1``."""
+    writes = ReadWrites.from_ast(stmt).writes
+    return renames.get(name, name) in {renames.get(write, write) for write in writes}
+
+
+def _replayed_region(
+    region: list[ast.AST],
+    kept_indices: Collection[int],
+    reads: set[str],
+    renames: Mapping[str, str],
+) -> list[ast.AST | _KeptValue]:
+    """What a pass behind the compute region runs of it to have the values of
+    ``reads``: its cheap statements, and a kept value in place of each statement
+    of ``kept_indices``.
+
+    The order is the region's, since a name can stand for two values.  With
+    ``start`` read behind the product and a thread that holds four columns,
+
+        acc = b[tile_m, tile_n]
+        start = acc * 2
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        w = acc - start
+        out[tile_m, tile_n] = w - w.sum(1, keepdim=True)
+
+    the pass of the sum is
+
+        for lane_0 in range(4):
+            acc = (b.iterator + ...).load()
+            v_1 = acc * 2
+            acc = _lane_stash_0_acc[lane_0]
+            sum_1_lane_acc = sum_1_lane_acc + (acc - v_1)
+
+    where ``acc`` is ``b``'s element ahead of ``v_1`` and the finished product
+    behind it.  Reading ``acc`` from its slot at the top of the pass would
+    compute ``v_1`` from the product.  A value that only a cheap statement reads
+    is kept too, as ``amax`` in the sum along the tile of ``row - row.amax(-1,
+    True)``: without its slot the pass reads the first loop's name, a NameError
+    in a device loop, and in ``cutlass.range_constexpr`` (``cute_lane_unroll``)
+    the last row's maximum for every row.
+
+    A kept value is read as late as the statements allow: behind the cheap
+    statements that have nothing to do with it.
+    """
+
+    def canonical(names: Iterable[str]) -> set[str]:
+        return {renames.get(name, name) for name in names}
+
+    needed = set(reads)
+    backward: list[ast.AST | _KeptValue] = []
+    for index in reversed(range(len(region))):
+        stmt = region[index]
+        rw = ReadWrites.from_ast(stmt)
+        written = canonical(rw.writes)
+        if index in kept_indices:
+            values = {name for name in needed if _sets(stmt, name, renames)}
+            backward.extend(_KeptValue(name, index) for name in values)
+            needed -= values
+        elif written & canonical(needed):
+            backward.append(stmt)
+            if isinstance(stmt, ast.Assign):
+                # What the name held before is not read behind the assignment.
+                # A loop or a branch may leave it as it was.
+                needed = {
+                    name for name in needed if renames.get(name, name) not in written
+                }
+            needed |= set(rw.reads)
+
+    result: list[ast.AST | _KeptValue] = []
+    waiting: list[_KeptValue] = []
+    for entry in reversed(backward):
+        if isinstance(entry, _KeptValue):
+            if entry not in result and entry not in waiting:
+                waiting.append(entry)
+            continue
+        rw = ReadWrites.from_ast(entry)
+        touched = canonical([*rw.reads, *rw.writes])
+        due = [v for v in waiting if renames.get(v.name, v.name) in touched]
+        result.extend(sorted(due))
+        waiting = [value for value in waiting if value not in due]
+        result.append(entry)
+    result.extend(sorted(waiting))
+    return result
+
+
 def _split_lane_loop_with_register_stash(
     loop: ast.For,
     lane_var: str,
     markers: list[tuple[int, _LaneReduceMarker]],
     rename_groups: Mapping[str, str] | None = None,
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
 ) -> list[ast.AST] | None:
     """Lower a lane loop whose reduction inputs depend on an unduplicatable op.
 
@@ -3841,12 +4113,21 @@ def _split_lane_loop_with_register_stash(
     ]
     if not undup_indices:
         return None
-    region_end = max(undup_indices)
+    # An atomic whose old value a reduction reads runs once as well: behind the
+    # region, the reduction's pass and the consume pass would both run it.
+    once_producers = [
+        index
+        for marker_index, m in markers
+        for index in _backward_slice(
+            body[:marker_index], {m.input_name}, rename_groups
+        )[0]
+        if _runs_once(body[index])
+    ]
+    region_end = max([*undup_indices, *once_producers])
     region = body[: region_end + 1]
     tail = body[region_end + 1 :]
     tail_offset = region_end + 1
-    if any(_contains_unduplicatable_op(s) for s in tail):
-        return None
+    once_indices = [i for i, stmt in enumerate(region) if _runs_once(stmt)]
     # A marker inside the compute region cannot be re-derived from the stash
     # (its reduction would have to run before the matmul finishes).
     if any(i <= region_end for i in marker_indices):
@@ -3860,6 +4141,12 @@ def _split_lane_loop_with_register_stash(
     tail_reads: set[str] = set()
     for stmt in tail:
         tail_reads |= set(ReadWrites.from_ast(stmt).reads)
+    # With an atomic behind the last unduplicatable statement, the tail and what
+    # lies between the two.
+    after_exchange = body[undup_indices[-1] + 1 :]
+    reads_after = {
+        name for stmt in after_exchange for name in ReadWrites.from_ast(stmt).reads
+    }
 
     # Identify the loop-carried accumulators produced by the unduplicatable
     # statements — values whose post-region magnitude depends on the matmul and
@@ -3887,28 +4174,61 @@ def _split_lane_loop_with_register_stash(
     # matmul transforms the accumulator, and below we require the re-deriving
     # statement to be lane-varying so a genuinely lane-invariant accumulator is
     # left alone.
-    candidate_carried = seed_writes & tail_reads
-    carried: set[str] = set()
-    for name in candidate_carried:
-        for i in undup_indices:
-            if not _undup_stmt_rederives(body[i], name):
-                continue
-            stmt_reads = set(ReadWrites.from_ast(body[i]).reads)
-            if lane_var in stmt_reads or bool(stmt_reads & lane_varying):
-                carried.add(name)
-                break
     # Also stash any value DIRECTLY produced by an unduplicatable statement that
     # is read by the tail (e.g. a matmul whose output is a fresh name rather than
     # an accumulator phi).
-    undup_writes: set[str] = set()
+    once_writes: set[str] = set()
     for i in undup_indices:
-        undup_writes |= set(ReadWrites.from_ast(body[i]).writes)
-    direct = undup_writes & lane_varying & tail_reads
-    stash_names = sorted(carried | direct)
-    if not stash_names:
+        once_writes |= set(ReadWrites.from_ast(body[i]).writes)
+    # Or the old value of an atomic, which differs by lane as its address does.
+    for i in once_indices:
+        for name in names_written(body[i]):
+            value = _value_given(body[i], {name})
+            if value is not None and _memory_write_calls(value):
+                once_writes.add(name)
+
+    def accumulates(name: str) -> bool:
+        return any(
+            _undup_stmt_rederives(body[i], name)
+            and not lane_names.isdisjoint(ReadWrites.from_ast(body[i]).reads)
+            for i in undup_indices
+        )
+
+    lane_names = {lane_var, *lane_varying}
+    carried = {name for name in seed_writes & reads_after if accumulates(name)}
+    stash_outputs = once_writes & lane_varying & reads_after | carried
+    if not stash_outputs:
         return None
 
-    stash_set = set(stash_names)
+    # Without the groups of the rename pass, the suffixes tell what a K loop
+    # carries.
+    renames = rename_groups or {
+        name: _strip_ssa_suffix(name)
+        for name in once_writes
+        if _strip_ssa_suffix(name) in carried
+    }
+    loads = _loads_overwritten(region, proven_disjoint_tensor_pairs)
+    while True:
+        replayed = _replayed_region(
+            region, {*once_indices, *loads}, tail_reads, renames
+        )
+        dtypes = {
+            entry: _kept_dtype(entry, body, renames)
+            for entry in replayed
+            if isinstance(entry, _KeptValue)
+        }
+        # A slot needs the type of the loaded value.  Where the loop does not
+        # show it, the load runs again, unless its element is overwritten.
+        untyped = {
+            value.index
+            for value, dtype in dtypes.items()
+            if dtype is None and value.index in loads.keys() - {*once_indices}
+        }
+        if any(loads[index] for index in untyped):
+            return None
+        if not untyped:
+            break
+        loads = {index: same for index, same in loads.items() if index not in untyped}
 
     # Correctness gate: the register-stash lowering reduces each marker OVER THE
     # LANE axis (stash per lane, then sum lanes + warp-reduce).  That is only
@@ -3929,35 +4249,15 @@ def _split_lane_loop_with_register_stash(
     # per-lane stash output) means the lane axis was wrongly collapsed.
     marker_result_names = {m.result_var for _, m in markers}
     if _lane_axis_wrongly_collapsed(
-        tail, lane_var, lane_varying, stash_set, marker_result_names
+        after_exchange, lane_var, lane_varying, stash_outputs, marker_result_names
     ):
         return None
-    # Region statements that are *duplicatable* and can be recomputed cheaply in
-    # the later passes (e.g. ``indices_2 = thread_idx[0] + lane * 4``).  Drop the
-    # unduplicatable statements and any statement that produces a stashed name.
-    recompute: list[ast.AST] = []
-    for i, stmt in enumerate(region):
-        if i in undup_indices:
-            continue
-        writes = set(ReadWrites.from_ast(stmt).writes)
-        if writes & stash_set:
-            continue
-        recompute.append(stmt)
-    # Keep only the recompute statements that (transitively) feed the tail.
-    recompute_keep_idx, _ = _backward_slice(recompute, tail_reads, rename_groups)
-    recompute_kept = [recompute[i] for i in recompute_keep_idx]
-    # The recompute slice must not pull in an unduplicatable op or reference a
-    # stashed name (which is only available from the fragment, not recomputable).
-    for s in recompute_kept:
-        if _contains_unduplicatable_op(s):
-            return None
-
     # The stash is decided: every gate that hands the loop to another path has
     # passed.  Each stashed value takes one register slot per lane, so it has
     # to be one scalar.  The fragment of a universal MMA is not: the K loop
     # writes it and the tail copies it to shared memory, so it is a live-out
     # value of the compute region like the accumulator's scalar.
-    for name in stash_names:
+    for name in sorted({value.name for value in dtypes}):
         kind = _non_scalar_lane_value(name, body)
         if kind is not None:
             raise exc.BackendUnsupported(
@@ -3972,30 +4272,44 @@ def _split_lane_loop_with_register_stash(
                 "hl.tile loop",
             )
 
-    # Allocate one register fragment per stashed value.
+    # Allocate one register fragment per kept value.  Where a name has a value
+    # behind two statements of the region and both are read, the earlier one
+    # takes a fragment and a store of its own, right behind its statement.
     uid = _next_lane_stash_uid()
-    frag_by_name: dict[str, str] = {}
     decls: list[ast.AST] = []
-    for name in stash_names:
-        frag = f"_lane_stash_{uid}_{name}"
-        frag_by_name[name] = frag
-        dtype = _stash_dtype_for_value(name, body, markers)
+    fragments: dict[_KeptValue, str] = {}
+    at_statement: dict[int, list[ast.AST]] = {}
+    at_the_end: list[ast.AST] = []
+    for value, dtype in sorted(dtypes.items()):
+        set_again = any(
+            _sets(stmt, value.name, renames) for stmt in region[value.index + 1 :]
+        )
+        place = f"at{value.index}_" if set_again else ""
+        frag = fragments[value] = f"_lane_stash_{uid}_{place}{value.name}"
+        dtype = dtype or _marker_dtype(value.name, body, markers)
         decls.append(
             statement_from_string(f"{frag} = cute.make_rmem_tensor({extent}, {dtype})")
         )
+        store = statement_from_string(f"{frag}[{lane_var}] = {value.name}")
+        (at_statement.setdefault(value.index, []) if set_again else at_the_end).append(
+            store
+        )
 
-    def read_stash_stmts() -> list[ast.AST]:
+    def replay() -> list[ast.AST]:
+        """A copy of what a pass behind the region runs of it."""
         return [
-            statement_from_string(f"{name} = {frag_by_name[name]}[{lane_var}]")
-            for name in stash_names
+            statement_from_string(f"{entry.name} = {fragments[entry]}[{lane_var}]")
+            if isinstance(entry, _KeptValue)
+            else _rerun_copy(entry)
+            for entry in replayed
         ]
 
     # Phase 0: run the compute region once and stash the live-out values.
-    phase0_body: list[ast.AST] = list(region)
-    for name in stash_names:
-        phase0_body.append(
-            statement_from_string(f"{frag_by_name[name]}[{lane_var}] = {name}")
-        )
+    phase0_body: list[ast.AST] = []
+    for index, stmt in enumerate(region):
+        phase0_body.append(stmt)
+        phase0_body.extend(at_statement.get(index, ()))
+    phase0_body.extend(at_the_end)
 
     # The marker assignments within the tail produce already-finalized scalars
     # (computed once after each reduction pass), so they must NOT be re-run as
@@ -4014,8 +4328,8 @@ def _split_lane_loop_with_register_stash(
     for marker_index, m in markers:
         acc_var = f"{m.result_var}_lane_acc"
         result.append(statement_from_string(f"{acc_var} = {m.identity_expr}"))
-        # Accumulate pass: recompute cheap region producers, read the stash,
-        # then re-derive this marker's input and fold it into the accumulator.
+        # Accumulate pass: replay the region, then re-derive this marker's
+        # input and fold it into the accumulator.
         # The slice runs over the re-derivable tail before the marker only;
         # references to other markers' results stop at those finalized scalars.
         rederivable_before = [
@@ -4031,9 +4345,7 @@ def _split_lane_loop_with_register_stash(
             for i in input_slice_idx
             if not _assigns_simple_name(rederivable_before[i], marker_result_vars)
         ]
-        acc_body: list[ast.AST] = []
-        acc_body.extend(_rerun_copy(s) for s in recompute_kept)
-        acc_body.extend(read_stash_stmts())
+        acc_body = replay()
         acc_body.extend(_rerun_copy(s) for s in input_stmts)
         acc_body.append(
             statement_from_string(f"{acc_var} = {m.accumulate_expr(acc_var)}")
@@ -4051,9 +4363,7 @@ def _split_lane_loop_with_register_stash(
     keep_idx = _live_phase2_indices(consume_candidates)
     consume_kept = [s for i, s in enumerate(consume_candidates) if i in keep_idx]
     if consume_kept:
-        consume_body: list[ast.AST] = []
-        consume_body.extend(_rerun_copy(s) for s in recompute_kept)
-        consume_body.extend(read_stash_stmts())
+        consume_body = replay()
         consume_body.extend(deep_clone(s) for s in consume_kept)
         result.append(_clone_lane_loop_with_body(loop, consume_body))
     return result
@@ -4861,6 +5171,56 @@ def _is_fold_dot_assignment(stmt: ast.AST) -> bool:
     )
 
 
+def _iterated_tensors(body: list[ast.AST]) -> set[str]:
+    """The tensors whose ``iterator`` the statements of ``body`` address."""
+    return {
+        node.value.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "iterator"
+        and isinstance(node.value, ast.Name)
+    }
+
+
+def _memory_writes(
+    body: list[ast.AST], tensor_names: set[str]
+) -> list[tuple[int, ast.Call, frozenset[str] | None]]:
+    """The stores and atomics of ``body``: the statement, the call and the
+    tensors it may write (None: unknown)."""
+    from ..fuse_two_pass_loads import _is_store_call
+    from ..fuse_two_pass_loads import _store_tensor_roots
+
+    return [
+        (index, node, _store_tensor_roots(node, tensor_names))
+        for index, stmt in enumerate(body)
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call) and _is_store_call(node)
+    ]
+
+
+def _loaded_pointer(load_call: ast.Call) -> ast.AST | None:
+    """The address that ``load_call`` reads, None where the call hides it."""
+    from ..fuse_two_pass_loads import _contains_arch_attribute
+    from ..persistent_branch_vec import _generated_access_pointer
+
+    func = load_call.func
+    if (
+        isinstance(func, ast.Name)
+        and func.id == "_helion_persistent_branch_vec_load"
+        and len(load_call.args) == 6
+    ):
+        return load_call.args[4]
+    access = _generated_access_pointer(load_call)
+    if access is not None:
+        return access[0]
+    if isinstance(func, ast.Attribute) and not (
+        load_call.args and _contains_arch_attribute(func.value)
+    ):
+        return func.value
+    return None
+
+
 def _lane_split_reorders_aliasing_memory(
     body: list[ast.AST],
     markers: list[tuple[int, _LaneReduceMarker]],
@@ -4885,32 +5245,14 @@ def _lane_split_reorders_aliasing_memory(
     arguments may be the same tensor or overlapping views.
     """
     from ...ast_read_writes import ReadWrites
-    from ..fuse_two_pass_loads import _contains_arch_attribute
-    from ..fuse_two_pass_loads import _is_store_call
-    from ..fuse_two_pass_loads import _store_tensor_roots
     from ..fuse_two_pass_loads import _tensor_arg_roots
     from ..persistent_branch_vec import _definition_snapshots
     from ..persistent_branch_vec import _generated_access_pointer
     from ..persistent_branch_vec import _lane_accesses_are_iteration_independent
     from ..persistent_branch_vec import _memory_load_calls
 
-    tensor_names = {
-        node.value.id
-        for stmt in body
-        for node in ast.walk(stmt)
-        if isinstance(node, ast.Attribute)
-        and node.attr == "iterator"
-        and isinstance(node.value, ast.Name)
-    }
-
-    writes: list[tuple[int, ast.Call, frozenset[str] | None]] = []
-    for write_index, stmt in enumerate(body):
-        for call in (
-            node
-            for node in ast.walk(stmt)
-            if isinstance(node, ast.Call) and _is_store_call(node)
-        ):
-            writes.append((write_index, call, _store_tensor_roots(call, tensor_names)))
+    tensor_names = _iterated_tensors(body)
+    writes = _memory_writes(body, tensor_names)
     if not writes:
         # Without a write in the body the split has nothing to reorder, so a
         # load whose address is not visible below is no reason to refuse it.
@@ -4936,26 +5278,11 @@ def _lane_split_reorders_aliasing_memory(
         )
         for load_index in stage_indices:
             for load_call in _memory_load_calls(body[load_index]):
-                load_marker = (
-                    isinstance(load_call.func, ast.Name)
-                    and load_call.func.id == "_helion_persistent_branch_vec_load"
-                    and len(load_call.args) == 6
-                )
-                if load_marker:
-                    pointer = load_call.args[4]
-                else:
-                    load_access = _generated_access_pointer(load_call)
-                    func = load_call.func
-                    if load_access is not None:
-                        pointer = load_access[0]
-                    elif isinstance(func, ast.Attribute) and not (
-                        load_call.args and _contains_arch_attribute(func.value)
-                    ):
-                        pointer = func.value
-                    else:
-                        # A byte-packed word load or an unknown helper: the
-                        # element count is not visible, so no reordering.
-                        return True
+                pointer = _loaded_pointer(load_call)
+                if pointer is None:
+                    # A byte-packed word load or an unknown helper: the
+                    # element count is not visible, so no reordering.
+                    return True
                 load_roots = _tensor_arg_roots(pointer, tensor_names)
                 for write_index, store_call, write_roots in writes:
                     if not tensor_roots_may_alias(
