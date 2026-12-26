@@ -527,9 +527,9 @@ def _padded_iota_dims(
     """Per-dim lengths of the padded iotas ``node`` is computed lane-wise from.
 
     A static non-power-of-2 ``hl.arange`` is emitted as a power-of-2 range, and
-    ``[:, None]`` subscripts, views in its own shape (``LANE_PRESERVING_OPS``)
-    and pointwise ops (``rows[:, None] * 9 + cols``) keep its padding lanes in
-    place, as does a Philox word drawn at each lane's offset
+    broadcasts, permutations, views that only insert or remove singleton
+    dims, and pointwise ops (``rows[:, None] * 9 + cols``) carry its padding
+    lanes along, as does a Philox word drawn at each lane's offset
     (``random_ops._philox_word``); with ``through_loads``, so does a load
     indexed by such a range (``_padded_load_dims``).  Entry ``d`` is the iota
     length behind dim ``d``, or None where no padded iota feeds that dim.
@@ -577,22 +577,54 @@ def _padded_iota_dims(
         return (length if padded else None,)
     if through_loads and node.target is memory_ops.load:
         return _padded_load_dims(node, memo)
-    if node.target in LANE_PRESERVING_OPS:
+    if node.target is torch.ops.aten.permute.default:
+        base = _padded_iota_dims_once(node.args[0], through_loads, memo)
+        order = node.args[1]
+        if base is None or not isinstance(order, (list, tuple)):
+            return None
+        permutation = [d for d in order if isinstance(d, int)]
+        if len(permutation) != len(base) or len(permutation) != len(order):
+            return None
+        return tuple(base[d] for d in permutation)
+    if node.target is torch.ops.aten.expand.default:
+        # expand right-aligns the operand, just like an implicit broadcast.
+        base = _padded_iota_dims_once(node.args[0], through_loads, memo)
+        val = node.meta.get("val")
+        if base is None or not isinstance(val, torch.Tensor):
+            return None
+        return (None,) * (val.ndim - len(base)) + base
+    if (
+        node.target in LANE_PRESERVING_OPS
+        or node.target is torch.ops.aten.unsqueeze.default
+    ):
+        # ids[hl.arange(48)].unsqueeze(0) and .view(1, -1) carry the same
+        # padded lanes as ids[hl.arange(48)][None, :]. Without them the
+        # next gather becomes tl.load(x + ..., None): 16 copies of x[base]
+        # on the lanes where the load of ids filled in a zero.
         base_node = node.args[0]
         val = node.meta.get("val")
         base_val = (
             base_node.meta.get("val") if isinstance(base_node, torch.fx.Node) else None
         )
-        # ``known_equal``: comparing the symbolic sizes would add guards.
+        if not isinstance(val, torch.Tensor) or not isinstance(base_val, torch.Tensor):
+            return None
+        # Inserting or removing singleton dims preserves every lane. A
+        # reshape that merges or splits dims can put padding inside a dim.
         env = CompileEnvironment.current()
-        if (
-            not isinstance(val, torch.Tensor)
-            or not isinstance(base_val, torch.Tensor)
-            or val.ndim != base_val.ndim
-            or not all(map(env.known_equal, val.shape, base_val.shape))
+        kept = [d for d, s in enumerate(base_val.shape) if not env.known_equal(s, 1)]
+        placed = [d for d, s in enumerate(val.shape) if not env.known_equal(s, 1)]
+        if len(kept) != len(placed) or not all(
+            env.known_equal(base_val.size(i), val.size(j))
+            for i, j in zip(kept, placed, strict=True)
         ):
             return None
-        return _padded_iota_dims_once(base_node, through_loads, memo)
+        base = _padded_iota_dims_once(base_node, through_loads, memo)
+        if base is None or len(base) != base_val.ndim:
+            return None
+        result: list[int | None] = [None] * val.ndim
+        for i, j in zip(kept, placed, strict=True):
+            result[j] = base[i]
+        return tuple(result)
     if node.target is view_ops.subscript:
         base = _padded_iota_dims_once(node.args[0], through_loads, memo)
         index = node.args[1]
