@@ -99,7 +99,9 @@ def radix_packet_base_is_aligned(env: CompileEnvironment, tensor: torch.Tensor) 
             and type(residue) is int
             and (residue + offset_bytes) % 32 == 0
         )
-    if env.tensor_storage_is_compiler_allocated(tensor):
+    if env.tensor_storage_is_compiler_allocated(
+        tensor
+    ) and env.traced_base_offset_holds(tensor):
         offset = tensor.storage_offset()
         return type(offset) is int and offset * tensor.element_size() % 32 == 0
     return False

@@ -77,6 +77,7 @@ from .fragment_call import guard_fragment_call_input
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
+from .host_placement import own_offset_read
 from .symbolic_method_checks import checked_first
 from .tensor_utils import host_dispatch_mode
 from .tensor_utils import host_modes_trusted
@@ -669,7 +670,10 @@ def _held_symbols(
     held: set[sympy.Symbol] = set()
     for leaf in tree_leaves(value):
         if isinstance(leaf, holders):
-            held |= free_symbols(leaf)
+            # It reads the storage offset too, for the compiler and not for the
+            # host code (``host_placement``).
+            with torch._C.DisableTorchFunction():
+                held |= free_symbols(leaf)
         elif dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
             fields = dataclasses.fields(leaf)
             held |= _held_symbols(
@@ -1264,7 +1268,9 @@ class TensorType(TypeInfo):
     def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
         assert origin.key == attr
         if attr in {"dtype", "device", "ndim", "shape", "T"}:
-            return TypeInfo.from_example(getattr(self.fake_value, attr), origin)
+            with _track_host_storage_effects(self.fake_value, origin):
+                value = getattr(self.fake_value, attr)
+            return TypeInfo.from_example(value, origin)
         return TensorAttributeType(origin, self)
 
     def _device_indexing_size(self, key: TypeInfo) -> list[int | torch.SymInt]:
@@ -1534,16 +1540,17 @@ class TensorType(TypeInfo):
                             # (Older PyTorch raises
                             # ``GuardOnDataDependentSymNode`` for it, above.)
                             raise unknown()
-                        geometry = host_subscript_geometry(self.fake_value, index)
-                        if geometry is not None:
-                            with torch.no_grad():
-                                result = torch.as_strided(result, *geometry)
-                        # Advanced indexing can allocate instead of sharing the
-                        # source storage, so its result needs the same provenance.
-                        env.propagate_runtime_tensor_layout(
-                            (self.fake_value, index), result
-                        )
-                        return TypeInfo.from_example(result, origin)
+                    geometry = host_subscript_geometry(self.fake_value, index)
+                    if geometry is not None:
+                        with torch.no_grad():
+                            result = torch.as_strided(result, *geometry)
+                        env.register_relative_view((self.fake_value,), result)
+                    # Advanced indexing can allocate instead of sharing the
+                    # source storage, so its result needs the same provenance.
+                    env.propagate_runtime_tensor_layout(
+                        (self.fake_value, index), result
+                    )
+                    return TypeInfo.from_example(result, origin)
             except NotImplementedError:
                 raise exc.TypeInferenceError(
                     f"Subscript not supported on {self!s} with key={key!s}"
@@ -1780,6 +1787,7 @@ class TensorAttributeType(TypeInfo):
 
         proxy_args = [x.tree_map(_to_proxy) for x in args]
         proxy_kwargs = {k: v.tree_map(_to_proxy) for k, v in kwargs.items()}
+        placement_read = CompileEnvironment.current().host_reads_placement
         try:
             fn = getattr(self.tensor.fake_value, attr)
             with (
@@ -1811,6 +1819,18 @@ class TensorAttributeType(TypeInfo):
                     result,
                 )
                 _register_native_host_allocation(fn, proxy_args, proxy_kwargs, result)
+                env = CompileEnvironment.current()
+                *outer, call = ExtendedAST.current()
+                if attr == "storage_offset" and any(
+                    own_offset_read(cast("ast.AST", node)) is call for node in outer
+                ):
+                    # x.as_strided(size, stride, x.storage_offset()): the number
+                    # goes nowhere else.
+                    env.host_reads_placement = placement_read
+                elif attr == "as_strided" and own_offset_read(cast("ast.AST", call)):
+                    env.register_relative_view(
+                        (self.tensor.fake_value,), cast("torch.Tensor", result)
+                    )
             output_type = TypeInfo.from_example(result, origin)
         except exc.Base:
             raise

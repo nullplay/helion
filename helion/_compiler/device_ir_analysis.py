@@ -1171,7 +1171,9 @@ def _base_is_aligned(fake: torch.Tensor, env: CompileEnvironment) -> bool:
     owner = env.tensor_alignment_owner(fake)
     if owner is not None:
         return owner[1] % 16 == 0
-    if not env.tensor_storage_is_compiler_allocated(fake):
+    if not env.tensor_storage_is_compiler_allocated(
+        fake
+    ) or not env.traced_base_offset_holds(fake):
         return False
     offset = fake.storage_offset()
     if isinstance(offset, torch.SymInt) and free_unbacked_symbols(offset):

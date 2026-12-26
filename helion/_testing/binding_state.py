@@ -2,9 +2,10 @@
 
 The readers of a binding's layout facts (``keyed_hint``,
 ``live_example_input``, ``input_residues_hold_modulo``,
-``traced_strides_hold`` and the proofs built on them) consult state the
-binding records.  A unit test's stand-in that takes that state and the real
-readers from here keeps working as the readers gain checks.
+``traced_strides_hold``, ``traced_base_offset_holds`` and the proofs built on
+them) consult state the binding records.  A unit test's stand-in that takes
+that state and the real readers from here keeps working as the readers gain
+checks.
 """
 
 from __future__ import annotations
@@ -26,21 +27,30 @@ _READERS = (
     "live_example_input",
     "input_residues_hold_modulo",
     "traced_strides_hold",
+    "traced_base_offset_holds",
+    "_host_placed",
+    "tensor_layout_alternatives",
 )
 
 
 def with_binding_state(env: _Env) -> _Env:
     """Give ``env`` the state of a bound kernel's own launches, which a test
     changes afterwards where it needs to: dispatch guards and guard facts
-    enforced, no input
-    bound from an outer trace's FakeTensor, the inputs' bound base residues
-    held to the signature's modulus, and no input at symbolic strides.
+    enforced, no input bound from an outer trace's FakeTensor, the inputs'
+    bound base residues held to the signature's modulus, no input at symbolic
+    strides, and no tensor that host code made.
 
     A ``CompileEnvironment`` made without ``__init__`` (``object.__new__``)
     gets the private fields its properties read; any other stand-in gets
     plain attributes and the real readers, bound to it."""
     stub = cast("Any", env)
     stub.guard_facts_enforced = True
+    stub._host_tensors = {}
+    stub._joined_tensor_storage_origins = {}
+    stub.placed_tensors = {}
+    stub._allocation_names = {}
+    stub._moved_tensors = set()
+    stub.host_reads_placement = False
     if isinstance(env, CompileEnvironment):
         stub._dispatch_guards_enforced = contextvars.ContextVar(
             f"stub_dispatch_guards_enforced_{id(env)}", default=True

@@ -415,11 +415,9 @@ def _row_packet_elements(
     tensors' bases, unless the seed requires the full packet at the base
     (``require_aligned_base``). Codegen proves each base where it loads the packet
     (``cute_tensor_base_is_aligned``) and loads elements where it cannot, as
-    for the warp rows of the same plan.  That proof can misplace a view
-    that the wrapper takes of an argument (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in), and this seed is
-    the first with packets for most of its kernels, timed right after the
-    default.  So a kernel that loads from such a view or stores to one,
+    for the warp rows of the same plan. This lead seed counts on a packet
+    and requires a base of the tensor's own. A kernel that loads from a
+    wrapper view of an argument or stores to one,
     whatever the dtype and the index (the row, a slice swept beside it,
     ``slice_packet_entries``, an ``hl.arange`` of a block's extent, a bool
     store's bytes), gets no packet here (``_reads_own_base``), as for the

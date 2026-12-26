@@ -3510,12 +3510,31 @@ def _stash_dtype_for_value(
 ) -> str:
     """Pick a CuTe scalar dtype constructor for a stashed lane value.
 
-    Prefer the accumulator dtype of a marker whose input transitively reads the
-    stashed value (matmul outputs feed an fp32 ``sum``), then any cast that
-    wraps the value's defining assignment, then ``cutlass.Float32``.
+    A reduction across threads names its own dtype in its identity. For any
+    other value, prefer the accumulator dtype of a marker whose input
+    transitively reads the stashed value (matmul outputs feed an fp32 ``sum``),
+    then any cast that wraps the value's defining assignment, then
+    ``cutlass.Float32``.
     """
     from ...ast_read_writes import ReadWrites
 
+    # ``o[i] = t[i, :].amin(-1).float()`` of fp64 rows, beside an atomic add
+    # of ``t[i, :].sum(0)``, with one thread for the tile's 4 rows:
+    #
+    #     _lane_stash_0_amin = cute.make_rmem_tensor(4, cutlass.Float64)
+    #     for lane_0 in range(4):
+    #         amin = _cute_grouped_reduce_shared_two_stage(
+    #             cutlass.Float64(v), 'min', cutlass.Float64(float('inf')), ...)
+    #         _lane_stash_0_amin[lane_0] = amin
+    #
+    # The store casts to fp32 behind the stash. A stash of ``cutlass.Float32``
+    # does not compile: "Type mismatch, store Float64 (-> Float64) to Tensor
+    # with element type Float32".
+    for index, stmt in enumerate(body):
+        if isinstance(stmt, ast.Assign) and assigned_name(stmt) == value_name:
+            ctor = _stashed_collective_dtype(stmt.value, body[:index])
+            if ctor is not None:
+                return ctor
     for _idx, m in markers:
         slice_indices, _ = _backward_slice(body, {m.input_name})
         reads_value = any(
@@ -3887,28 +3906,73 @@ def _split_lane_loop_with_register_stash(
     # matmul transforms the accumulator, and below we require the re-deriving
     # statement to be lane-varying so a genuinely lane-invariant accumulator is
     # left alone.
-    candidate_carried = seed_writes & tail_reads
-    carried: set[str] = set()
-    for name in candidate_carried:
-        for i in undup_indices:
-            if not _undup_stmt_rederives(body[i], name):
-                continue
-            stmt_reads = set(ReadWrites.from_ast(body[i]).reads)
-            if lane_var in stmt_reads or bool(stmt_reads & lane_varying):
-                carried.add(name)
-                break
     # Also stash any value DIRECTLY produced by an unduplicatable statement that
     # is read by the tail (e.g. a matmul whose output is a fresh name rather than
     # an accumulator phi).
     undup_writes: set[str] = set()
     for i in undup_indices:
         undup_writes |= set(ReadWrites.from_ast(body[i]).writes)
-    direct = undup_writes & lane_varying & tail_reads
-    stash_names = sorted(carried | direct)
-    if not stash_names:
+
+    def values_to_keep(reads: set[str]) -> set[str]:
+        """What a pass that reads ``reads`` needs from the unduplicatable
+        statements: both kinds of values above."""
+        carried: set[str] = set()
+        for name in seed_writes & reads:
+            for i in undup_indices:
+                if not _undup_stmt_rederives(body[i], name):
+                    continue
+                stmt_reads = set(ReadWrites.from_ast(body[i]).reads)
+                if lane_var in stmt_reads or bool(stmt_reads & lane_varying):
+                    carried.add(name)
+                    break
+        return carried | (undup_writes & lane_varying & reads)
+
+    stash_set = values_to_keep(tail_reads)
+    if not stash_set:
         return None
 
-    stash_set = set(stash_names)
+    # Region statements that are *duplicatable* and can be recomputed cheaply in
+    # the later passes (e.g. ``indices_2 = thread_idx[0] + lane * 4``).  Drop the
+    # unduplicatable statements and any statement that produces a stashed name,
+    # and keep only those that (transitively) feed the tail.
+    #
+    # A recomputed statement reads values of its own, so what it needs from an
+    # unduplicatable statement is stashed as well.  One thread holds four rows
+    # here, and ``w = v - v.amax(-1, True)`` has a sum along the rows and one
+    # along the tile:
+    #
+    #     for lane_0 in range(4):                      # the compute region
+    #         amax = _cute_grouped_reduce_shared_two_stage(v, 'max', ...)
+    #         sum_1 = _cute_grouped_reduce_shared_two_stage(v - amax, ...)
+    #         _lane_stash_0_amax[lane_0] = amax
+    #         _lane_stash_0_sum_1[lane_0] = sum_1
+    #     for lane_0 in range(4):                      # the sum along the tile
+    #         amax = _lane_stash_0_amax[lane_0]
+    #         sum_2 = sum_2 + (v - amax)
+    #
+    # The tail reads ``v - amax`` and not ``amax``.  With ``sum_1`` alone in the
+    # stash, the second loop reads the ``amax`` of the first: a NameError in a
+    # device loop, and in ``cutlass.range_constexpr`` (``cute_lane_unroll``) the
+    # last row's maximum, silently, for every row.  With a matmul's ``acc`` in
+    # place of ``amax`` the later loops run ``acc = cutlass.Float32(0.0)`` again
+    # and go on with zeros.
+    while True:
+        recompute = [
+            stmt
+            for i, stmt in enumerate(region)
+            if i not in undup_indices
+            and not set(ReadWrites.from_ast(stmt).writes) & stash_set
+        ]
+        recompute_keep_idx, _ = _backward_slice(recompute, tail_reads, rename_groups)
+        recompute_kept = [recompute[i] for i in recompute_keep_idx]
+        reads = tail_reads.union(
+            *(ReadWrites.from_ast(stmt).reads for stmt in recompute_kept)
+        )
+        needed = values_to_keep(reads)
+        if needed <= stash_set:
+            break
+        stash_set |= needed
+    stash_names = sorted(stash_set)
 
     # Correctness gate: the register-stash lowering reduces each marker OVER THE
     # LANE axis (stash per lane, then sum lanes + warp-reduce).  That is only
@@ -3932,22 +3996,7 @@ def _split_lane_loop_with_register_stash(
         tail, lane_var, lane_varying, stash_set, marker_result_names
     ):
         return None
-    # Region statements that are *duplicatable* and can be recomputed cheaply in
-    # the later passes (e.g. ``indices_2 = thread_idx[0] + lane * 4``).  Drop the
-    # unduplicatable statements and any statement that produces a stashed name.
-    recompute: list[ast.AST] = []
-    for i, stmt in enumerate(region):
-        if i in undup_indices:
-            continue
-        writes = set(ReadWrites.from_ast(stmt).writes)
-        if writes & stash_set:
-            continue
-        recompute.append(stmt)
-    # Keep only the recompute statements that (transitively) feed the tail.
-    recompute_keep_idx, _ = _backward_slice(recompute, tail_reads, rename_groups)
-    recompute_kept = [recompute[i] for i in recompute_keep_idx]
-    # The recompute slice must not pull in an unduplicatable op or reference a
-    # stashed name (which is only available from the fragment, not recomputable).
+    # The recompute slice must not pull in an unduplicatable op.
     for s in recompute_kept:
         if _contains_unduplicatable_op(s):
             return None
@@ -4014,8 +4063,9 @@ def _split_lane_loop_with_register_stash(
     for marker_index, m in markers:
         acc_var = f"{m.result_var}_lane_acc"
         result.append(statement_from_string(f"{acc_var} = {m.identity_expr}"))
-        # Accumulate pass: recompute cheap region producers, read the stash,
-        # then re-derive this marker's input and fold it into the accumulator.
+        # Accumulate pass: read the stash, recompute cheap region producers
+        # (which may read a stashed value themselves), then re-derive this
+        # marker's input and fold it into the accumulator.
         # The slice runs over the re-derivable tail before the marker only;
         # references to other markers' results stop at those finalized scalars.
         rederivable_before = [
@@ -4032,8 +4082,8 @@ def _split_lane_loop_with_register_stash(
             if not _assigns_simple_name(rederivable_before[i], marker_result_vars)
         ]
         acc_body: list[ast.AST] = []
-        acc_body.extend(_rerun_copy(s) for s in recompute_kept)
         acc_body.extend(read_stash_stmts())
+        acc_body.extend(_rerun_copy(s) for s in recompute_kept)
         acc_body.extend(_rerun_copy(s) for s in input_stmts)
         acc_body.append(
             statement_from_string(f"{acc_var} = {m.accumulate_expr(acc_var)}")
@@ -4052,8 +4102,8 @@ def _split_lane_loop_with_register_stash(
     consume_kept = [s for i, s in enumerate(consume_candidates) if i in keep_idx]
     if consume_kept:
         consume_body: list[ast.AST] = []
-        consume_body.extend(_rerun_copy(s) for s in recompute_kept)
         consume_body.extend(read_stash_stmts())
+        consume_body.extend(_rerun_copy(s) for s in recompute_kept)
         consume_body.extend(deep_clone(s) for s in consume_kept)
         result.append(_clone_lane_loop_with_body(loop, consume_body))
     return result

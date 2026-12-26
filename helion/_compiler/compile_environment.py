@@ -62,6 +62,7 @@ from .variable_origin import AttributeOrigin
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import GridOrigin
+from .variable_origin import NameOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
 
@@ -1181,6 +1182,13 @@ class CompileEnvironment:
         # kept, or one held by a callable that it is given (a bound method,
         # ``functools.partial``).
         self._host_tensors: dict[torch.Tensor, None] = {}
+        # What ``host_placement`` records for ``traced_base_offset_holds``.
+        # By each allocation and each view that the wrapper's steps place: the
+        # argument that the view was taken of, None for an allocation.
+        self.placed_tensors: dict[torch.Tensor, torch.Tensor | None] = {}
+        self._allocation_names: dict[torch.Tensor, tuple[str, ...]] = {}
+        self._moved_tensors: set[torch.Tensor] = set()
+        self.host_reads_placement = False
         # Whether the trace holds a selection: a tensor that is one of
         # several tensors at a launch (``register_tensor_storage_join``).
         self._host_selected_tensor = False
@@ -2254,6 +2262,83 @@ class CompileEnvironment:
             return None
         return source
 
+    def traced_base_offset_holds(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` starts as far past the argument it is a view of,
+        or into its own allocation, as in the trace.
+
+        ``host_placement`` records what the wrapper does.  An argument and an
+        allocation start where they are; a view does by its position in the
+        tensor it is taken of, unless its operator is given a storage offset
+        of its own (``x.as_strided((n,), (1,), 5)``).
+
+        Once the wrapper has read where a tensor starts, which is 0 in the
+        trace, a view is not known: the number can be the bound of any slice
+        (``y[x.storage_offset():]``).  Nor is an allocation, where the number
+        can choose what a name stands for (``out = a if x.storage_offset()
+        else b``): the launch takes ``out`` as the wrapper left it.  What
+        holds is an argument, which the launch takes from its own parameter,
+        and an allocation that the launch takes by a name of its own
+        (``_launches_as_itself``).
+
+        A tensor that no host code holds is the compiler's: a buffer of its
+        own, or a view it takes by position (``x.flatten(1, 2)`` for a
+        reduction over both dims), which holds where all that the host code
+        has of the storage does."""
+        if tensor in self.input_sources:
+            return self._host_placed(tensor)
+        if tensor in self._host_tensors:
+            return self._host_placed(tensor) and (
+                not self.host_reads_placement or self._launches_as_itself(tensor)
+            )
+        storage = tensor.untyped_storage()
+        return all(
+            self.traced_base_offset_holds(held)
+            for held in self._host_tensors
+            if held.untyped_storage() == storage
+        )
+
+    def _launches_as_itself(self, tensor: torch.Tensor) -> bool:
+        """Whether the name by which a launch takes ``tensor``, the first that
+        the wrapper gave it, stands for this allocation alone
+        (``host_placement.own_names``)."""
+        from .host_function import HostFunction
+
+        names = self._allocation_names.get(tensor)
+        if not names:
+            return False
+        origin = HostFunction.current().tensor_to_origin.get(tensor)
+        return isinstance(origin, NameOrigin) and origin.name in names
+
+    def _host_placed(self, tensor: torch.Tensor) -> bool:
+        """Whether every step of the host code from an argument or an
+        allocation to ``tensor`` is known, and that argument has not left
+        (``v = x[1:]`` ahead of ``x.as_strided_(size, stride, 1)``)."""
+        if tensor in self.input_sources:
+            return tensor not in self._moved_tensors
+        return (
+            tensor in self.placed_tensors
+            and tensor not in self._moved_tensors
+            and self.placed_tensors[tensor] not in self._moved_tensors
+        )
+
+    def note_moved_tensor(self, tensor: torch.Tensor) -> None:
+        """Host code gave ``tensor`` another place, as ``x.as_strided_`` does.
+        Through a name that a branch set (``either = a if flag else b``) each
+        of the two may have moved."""
+        self._moved_tensors.add(tensor)
+        self._moved_tensors.update(self._joined_tensor_metadata_owners.get(tensor, ()))
+
+    def register_relative_view(
+        self, sources: typing.Sequence[torch.Tensor], result: torch.Tensor
+    ) -> None:
+        """``result`` is a view placed by where ``sources``, the operands that
+        share its storage, start."""
+        if all(self._host_placed(source) for source in sources):
+            source = sources[0]
+            self.placed_tensors[result] = (
+                source if source in self.input_sources else self.placed_tensors[source]
+            )
+
     def tensor_alignment_owner(
         self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[Source, int] | None:
@@ -2272,6 +2357,8 @@ class CompileEnvironment:
         no size enters the base, which only the register-MMA DAG's
         callers (``cute_tensor_base_is_aligned``) read this way so far.
         """
+        if not self.traced_base_offset_holds(fake_tensor):
+            return None
         owner = self._tensor_alignment_owner(fake_tensor, symbolic_sizes=symbolic_sizes)
         if owner is None or len(owner[2]) > 1:
             return None
@@ -3043,13 +3130,12 @@ class CompileEnvironment:
         storage_before = [(value, value.untyped_storage()) for value in tensors]
         # A call can point a tensor that it is not given at another storage
         # (a callable that it is given holds one, or an earlier call kept
-        # one): the storage of every tensor of the host code is watched
-        # across it, for the answer below alone, until that answer is given.
-        held_before = (
-            []
-            if self.host_changed_tensor_storage
-            else [(value, value.untyped_storage()) for value in self._host_tensors]
-        )
+        # one), or swap it for another: every tensor of the host code is
+        # watched across it.
+        held_before = [
+            (value, value.untyped_storage(), value._cdata)
+            for value in (*tensors, *self._host_tensors)
+        ]
         before = [
             (
                 value,
@@ -3059,8 +3145,11 @@ class CompileEnvironment:
             )
             for value in tensors
         ]
+        from .host_placement import observed_placements
+
         try:
-            yield
+            with observed_placements(self):
+                yield
         finally:
             # Also where the call raises: a call that asks for a number of the
             # trace (``ShapeSpecializingCall``) is run again, and the storages
@@ -3070,10 +3159,12 @@ class CompileEnvironment:
                 current_storage = value.untyped_storage()
                 if current_storage is not storage:
                     changed.update((storage, current_storage))
-            if changed or any(
-                value.untyped_storage() is not storage for value, storage in held_before
-            ):
-                self.host_changed_tensor_storage = True
+            for value, storage, implementation in held_before:
+                if value.untyped_storage() is not storage:
+                    self.host_changed_tensor_storage = True
+                elif value._cdata == implementation:
+                    continue
+                self.note_moved_tensor(value)
             if changed:
                 self._invalidate_tensor_storage_provenance(changed)
             # Native value writes do not change storage. Opaque calls were
@@ -3225,11 +3316,12 @@ class CompileEnvironment:
         result = torch.as_strided(
             tensor, tensor.size(), strides, tensor.storage_offset()
         )
+        # This is an internal representation change, not a runtime view.
         if tensor in self._joined_tensor_metadata_owners:
-            # This is an internal representation change, not a runtime view.
             self._joined_tensor_metadata_owners[result] = (
                 self._joined_tensor_metadata_owners[tensor]
             )
+        self.register_relative_view((tensor,), result)
         return result
 
     def register_tensor_factory_layout(
@@ -3273,6 +3365,15 @@ class CompileEnvironment:
         if result_storage in argument_storages:
             return
         self._fresh_allocation_storages.add(result_storage)
+        from .ast_extension import ExtendedAST
+        from .host_function import HostFunction
+        from .host_placement import own_names
+
+        nodes = typing.cast("typing.Sequence[ast.AST]", ExtendedAST.current())
+        if len(nodes) > 1:
+            self._allocation_names[result] = own_names(
+                nodes[-2], nodes[-1], HostFunction.current()
+            )
         if factory not in (torch.empty_strided, torch.Tensor.new_empty_strided):
             self._torch_laid_out_allocations[result] = (
                 tuple(result.size()),
@@ -3332,6 +3433,7 @@ class CompileEnvironment:
         ):
             return
         self._fresh_allocation_storages.add(result.untyped_storage())
+        self.placed_tensors[result] = None
 
     def runtime_value_for_tensor(self, fake_tensor: torch.Tensor) -> object | None:
         """Replay a traced tensor's input source against the current real arguments."""

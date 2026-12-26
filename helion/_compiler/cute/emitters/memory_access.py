@@ -1676,16 +1676,22 @@ def _cute_combined_mask(
             )
             if arange_bound is not None and arange_bound not in terms:
                 terms.append(arange_bound)
-            # A reduction/grid dim mapped onto a thread axis can be *widened*
-            # beyond its own extent by a mutually-exclusive sibling branch that
-            # reuses the same axis (the launch block is sized to the widest
-            # user). When this access addresses such a dim per-lane, bound the
-            # lane to its own dim size so the surplus lanes a wider sibling adds
-            # do not load/store out of bounds. ``active_local_coord`` is the
-            # per-lane in-axis coordinate; ``< dim_size`` is a no-op when the
-            # axis already matches this dim.
+            # A 32-wide index in a sibling's 64-thread launch still needs
+            # `thread_idx()[0] < 32`. Only bound lanes of the index itself:
+            # beside x[:] of length 128, x[r - 128] for r in 128..255 needs
+            # `r - 128 < 128`, but `thread_idx()[0] < 128` from x[:] would
+            # zero every load. Keep the usual candidate order for literal
+            # index extents: with a 128-wide tile and reduction, choosing
+            # only the reduction changes `indices_2 - tile_offset_2 < 128`
+            # to `thread_idx()[0] < 128` and breaks direct affine replay.
             if tensor is not None and tensor_dim < tensor.ndim:
-                for bid in _matching_block_ids(env, tensor.shape[tensor_dim]):
+                extent = tensor.shape[tensor_dim]
+                for bid in _matching_block_ids(env, extent):
+                    if not any(
+                        env.get_block_id(dim) == bid or env.known_equal(dim, extent)
+                        for dim in idx.shape
+                    ):
+                        continue
                     local_coord = active_local_coord(bid)
                     if local_coord is not None:
                         lane_bound = (

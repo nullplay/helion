@@ -38,15 +38,12 @@ def _reads_own_base(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
     the base of ``tensor`` from no other tensor: a kernel argument is its own
     owner there, and a tensor the kernel allocates has none.
 
-    A view that the wrapper takes of an argument is placed by the argument's
-    stand-in in the trace, which is at the start of its storage, so a view
-    at an absolute storage offset of an argument that is itself an offset
-    view can be proven aligned where it is not (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in), and the trace does
-    not tell that view from a slice of the argument.  Codegen may take the
-    loads and stores of such a view as packets; a seed counts on none.  It
-    is a config the search times, the lead seed right after the default, and
-    a packet at a base that is not aligned faults."""
+    Codegen can also prove a relative slice by adding its byte displacement
+    to the argument's base. This seed still requires a base of the tensor's
+    own. An unknown placement has no owner either; unlike an allocation it
+    must not count as aligned."""
+    if not env.traced_base_offset_holds(tensor):
+        return False
     owner = env.tensor_alignment_owner(tensor)
     return owner is None or owner[0] == env.tensor_input_source(tensor)
 

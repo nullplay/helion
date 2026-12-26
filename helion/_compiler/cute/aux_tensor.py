@@ -138,6 +138,8 @@ def _rank3_bool_row_aligned(host_tensor: torch.Tensor) -> bool:
         return host_tensor.data_ptr() % 16 == 0
     if CompileEnvironment.has_current():
         env = CompileEnvironment.current()
+        if not env.traced_base_offset_holds(host_tensor):
+            return False
         source = env.tensor_input_source(host_tensor)
         if source is not None:
             from .memory_ops import _bound_vec_alignment_signature

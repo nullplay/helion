@@ -130,12 +130,9 @@ class CuteTransposedSlabReductionHeuristic(AutotunerHeuristic):
       that divides the reduction's extent and that every transposed store
       is proven aligned at (``_vector``); a kernel whose transposed rows
       take none gets no seed.  Nor does one that stores them into a view
-      the wrapper takes of an argument (``_reads_own_base``): the base
-      proof can place such a view wrongly (``KNOWN_GAPS.md``,
-      cute-packet-base-proof-places-views-on-the-stand-in), and the other
-      seeds store these rows an element at a time, so the seed would be
-      the kernel's one config timed for certain, right after the default,
-      whose packets can fault.
+      the wrapper takes of an argument (``_reads_own_base``): this seed
+      counts on a packet, while codegen can fall back to scalar stores
+      when it cannot prove the view's alignment.
 
     A kernel whose stores all have the rows strided keeps its seeds: with a
     thread per column and no packet to gain along the reduction, a padded

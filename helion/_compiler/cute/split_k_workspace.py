@@ -890,6 +890,8 @@ def vector_store_alignment(
         (64 bits) of atom '!cute_nvgpu.atom.universal_copy<bf16, 64 b>'
 
     so the schedule declines it."""
+    if not env.traced_base_offset_holds(output):
+        return False
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(output))
     if signature is None:
         return None

@@ -634,9 +634,13 @@ def tensor_has_specialized_tma_alignment(
     (``CompileEnvironment.traced_strides_hold``). Physical alignment is
     unchanged by logical axis permutations or group indexing.
     """
-    if not env.traced_strides_hold(tensor) or (
-        not env.dispatch_guards_enforced
-        and not all(isinstance(stride, int) for stride in tensor.stride())
+    if (
+        not env.traced_base_offset_holds(tensor)
+        or not env.traced_strides_hold(tensor)
+        or (
+            not env.dispatch_guards_enforced
+            and not all(isinstance(stride, int) for stride in tensor.stride())
+        )
     ):
         return False
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
@@ -682,11 +686,20 @@ def _bound_vec_alignment_signature(
 def tensor_has_specialized_base_alignment(
     env: CompileEnvironment, tensor: torch.Tensor, alignment: int
 ) -> bool:
-    """Read a cache-key-backed pointer residue without retaining example inputs.
+    """Whether the argument's bound alignment still holds at the launch."""
+    return env.traced_base_offset_holds(tensor) and tensor_entry_base_is_aligned(
+        env, tensor, alignment
+    )
 
-    Every packet a caller admits on this also reads the tensor's traced
-    strides, so a tensor whose traced strides are a dynamic graph's
-    placeholders (``CompileEnvironment.traced_strides_hold``) proves nothing.
+
+def tensor_entry_base_is_aligned(
+    env: CompileEnvironment, tensor: torch.Tensor, alignment: int
+) -> bool:
+    """A hint for paths that also test the launched pointer at run time.
+
+    For a moved argument the entry residue only selects the candidate:
+    ``if cutlass.const_expr(x.iterator.alignment >= 16): ...`` still
+    guards the fragment packet and takes scalar loads at a moved base.
     """
     if (
         alignment <= 0
@@ -717,6 +730,21 @@ def tensor_proven_base_alignment(
     ``input_aligned`` reads an input's base instead, for a caller ahead of
     the binding, which has not recorded the residues yet
     (``flat_gather_lane.base_aligned_for_seed``, as the seeds read it)."""
+    choices = env.tensor_layout_alternatives(tensor)
+    if choices is None:
+        return None
+    if choices[0] is not tensor:
+        # ``src = a if flag else b``: what holds for both.
+        widths = [
+            tensor_proven_base_alignment(
+                env, choice, candidates, input_aligned=input_aligned
+            )
+            for choice in choices
+        ]
+        known = [width for width in widths if width is not None]
+        return min(known) if len(known) == len(widths) else None
+    if not env.traced_base_offset_holds(tensor):
+        return None
     inputs = list(env.input_sources)
     storage = id(tensor.untyped_storage())
     owned = any(id(source.untyped_storage()) == storage for source in inputs)
@@ -941,7 +969,9 @@ def cute_tensor_base_mod16(
         if signature is None:
             return None
         return (signature[0] + offset_bytes) % 16
-    if env.tensor_storage_is_compiler_allocated(tensor):
+    if env.tensor_storage_is_compiler_allocated(
+        tensor
+    ) and env.traced_base_offset_holds(tensor):
         offset = tensor.storage_offset()
         if isinstance(offset, int):
             return (offset * tensor.dtype.itemsize) % 16
@@ -961,7 +991,9 @@ def cute_tensor_base_is_aligned(
     a statically exact view that exactly one input owns, reads that input's
     bound pointer residue plus the view's static byte offset, and a fresh
     wrapper allocation is aligned to the allocator granularity less its
-    static storage offset.  Anything else (a view of a storage two inputs
+    static storage offset; both only where the wrapper placed the tensor by
+    its source (``CompileEnvironment.traced_base_offset_holds``).  Anything
+    else (a view of a storage two inputs
     share, whose residue also needs their storage bases, which only tensor
     descriptors key) is refused rather than trusted.  So is a tensor whose
     traced strides are a dynamic graph's placeholders
@@ -983,7 +1015,9 @@ def cute_tensor_base_is_aligned(
         source, offset_bytes = owner
         signature = _bound_vec_alignment_signature(env, source)
         return signature is not None and (signature[0] + offset_bytes) % alignment == 0
-    if env.tensor_storage_is_compiler_allocated(tensor):
+    if env.tensor_storage_is_compiler_allocated(
+        tensor
+    ) and env.traced_base_offset_holds(tensor):
         offset = tensor.storage_offset()
         return (
             isinstance(offset, int)

@@ -1760,6 +1760,31 @@ class _CuteScanEmitter:
             self.hoist(f"{var} = cute.make_rmem_tensor(({slots},), {stream.dtype_str})")
         if valid is not None:
             self.hoist(f"{valid} = cute.make_rmem_tensor(({slots},), cutlass.Int32)")
+            # A reverse scan over a tile that ends early starts at rows past
+            # the end. Its first pass reads the carry before any pass has
+            # written it, and drops what it read:
+            #
+            #     scan_carry_valid = cute.make_rmem_tensor((4,), cutlass.Int32)
+            #     scan_carry_valid.fill(cutlass.Int32(0))
+            #     for lane_0 in range(7, -1, -1):
+            #         scan_rest = lane_0 != 7
+            #         for lane_1 in range(4):
+            #             scan_prev_valid = scan_carry_valid[lane_1] != 0
+            #             scan_use = scan_rest and scan_prev_valid
+            #             ...
+            #             scan_carry_valid[lane_1] = 1 if scan_valid else 0
+            #
+            # Without the fill, the registers of the carry are unset on the
+            # way into the loop and are copied from pass to pass. ptxas 13.4
+            # can run such a copy under a predicate register that it has
+            # reused by then, and the pass reads a stale value. That was seen
+            # in the loop over a pipelined row's groups, not in a scan; a
+            # value on every path rules it out. A scan without the flags copied
+            # no unset register from pass to pass, and the fill would only change
+            # how its loop is unrolled.
+            for var, stream in zip(values, streams, strict=True):
+                self.hoist(f"{var}.fill({stream.dtype_str}(0))")
+            self.hoist(f"{valid}.fill(cutlass.Int32(0))")
         terms: list[str] = []
         stride = 1
         for lane in reversed(self.geometry.inner_lanes):
