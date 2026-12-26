@@ -178,14 +178,27 @@ def _search_policy_hash(
     L2 flushes with the sweep (``autotune_l2_flush_sweep``): such a search
     ranks hinted candidates without the L2 lines their earlier calls pinned,
     so its winners get keys of their own, which neither a search without the
-    sweep reads nor it reads theirs. Every key of a search without it stays
-    what it was, and so do the stable identifiers of explicit AOT artifacts.
+    sweep reads nor it reads theirs. The sweep leaves the identifiers of
+    explicit AOT artifacts unchanged.
     """
     digest = _search_and_timing_policy_hash(
         autotuner,
         cute_flash_search_enabled=cute_flash_search_enabled,
         explicit_aot=explicit_aot,
     )
+    # A default winner may have passed the fp16/bf16 roundoff check.
+    settings = autotuner.settings
+    tol = (settings.autotune_baseline_atol, settings.autotune_baseline_rtol)
+    # Flash already fingerprints custom policies or declines automatic reuse.
+    custom = not cute_flash_search_enabled and (
+        settings.autotune_baseline_fn is not None
+        or settings.autotune_baseline_accuracy_check_fn
+        is not keyable_accuracy_check(settings)
+    )
+    if settings.autotune_accuracy_check and (custom or tol != (None, None)):
+        digest = _hash_search_policy(
+            f"helion.tolerances.v1:{tol!r}:{custom}\0".encode() + digest.encode()
+        )
     if explicit_aot or not autotuner.settings.autotune_l2_flush_sweep:
         return digest
     return _hash_search_policy(b"helion.l2_flush_sweep.v1\0" + digest.encode())
