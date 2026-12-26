@@ -340,7 +340,9 @@ def padded_softmax(x: object) -> object:
     else:
         probs = lowerings[region.div.target](exps, total)
     for convert in region.converts:
-        probs = lowerings[CONVERT](probs, *convert.args[1:])
+        # As `convert` lowers outside the region (lowering_of_explicit_cast()).
+        with V.graph.set_current_node(convert):
+            probs = V.graph.call_function(CONVERT, (probs, *convert.args[1:]), {})
     return _select_inside(probs, pairs, float(cast("float", value)))
 
 

@@ -1777,15 +1777,38 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         if flat_config[bounds[0][0]] is not True:
             flat_config[prefetch[0][0]] = 0
 
-    def _repair_reduction_pipeline_depth(self, flat_config: FlatConfig) -> None:
-        """Keep inactive ring coordinates at the existing two-slot default."""
+    def _repair_matrix_transpose(self, flat_config: FlatConfig) -> None:
+        # Like normalize_knobs: without staging both reads are the same
+        # direct load. Keep one flat spelling, including after a mutation
+        # turns staging off on a matrix seed. A staged fp32 image has one
+        # code for both spellings too, and keeps them: the same row may tune
+        # a bf16 binding of the kernel (``autotune_multi``).
         layout = self.generation._key_to_flat_indices
-        depth = layout.get("cute_reduction_pipeline_depth")
-        schedule = layout.get("cute_reduction_schedule")
-        if depth is None or schedule is None:
+        matrix = layout.get("cute_matrix_transpose")
+        if matrix is None or flat_config[matrix[0][0]] is not True:
             return
-        if flat_config[schedule[0][0]] != "pipelined":
-            flat_config[depth[0][0]] = 2
+        staged = layout["cute_staged_load"][0][0]
+        if flat_config[staged] is False:
+            flat_config[matrix[0][0]] = False
+
+    def _repair_reduction_pipeline_depth(self, flat_config: FlatConfig) -> None:
+        """Keep the coordinates of an inactive ring (its depth, and where
+        it keeps the rows' own values) at their defaults, and that of the
+        loads that a resident row repeats where no row is resident."""
+        layout = self.generation._key_to_flat_indices
+        schedule = layout.get("cute_reduction_schedule")
+        if schedule is None or flat_config[schedule[0][0]] == "pipelined":
+            return
+        for key, default, schedules in (
+            ("cute_reduction_pipeline_depth", 2, ("scalar", "resident")),
+            ("cute_reduction_row_values", "stage", ("scalar", "resident")),
+            ("cute_reduction_repeated_loads", "row", ("scalar",)),
+        ):
+            if (
+                flat_config[schedule[0][0]] in schedules
+                and (indices := layout.get(key)) is not None
+            ):
+                flat_config[indices[0][0]] = default
 
     def _repair_reduction_sequence(self, flat_config: FlatConfig) -> None:
         """Run a threaded reduction sequence ``scalar`` where no tile of
@@ -1882,8 +1905,8 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
     def repair_flat_config(self, flat_config: FlatConfig) -> None:
         """Make a random or mutated flat config one the normalization keeps:
         a proved paired kernel's dependent-launch policy at its default where
-        the search does not own it, the packet prefetch, the reduction
-        pipeline and sequence, the thread layouts and the store policy.
+        the search does not own it, packet prefetch, matrix transpose,
+        reduction pipeline and sequence, thread layouts and store policy.
 
         Three repairs are a search's aliasing rules instead: a row the config
         contract can keep becomes the row at the option's default, for a
@@ -1896,6 +1919,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         self._keep_launch_release_behind_a_prelude(flat_config)
         self._repair_release_lead(flat_config)
         self._repair_packet_prefetch(flat_config)
+        self._repair_matrix_transpose(flat_config)
         self._repair_reduction_pipeline_depth(flat_config)
         self._repair_value_ring(flat_config)
         self._repair_reduction_sequence(flat_config)

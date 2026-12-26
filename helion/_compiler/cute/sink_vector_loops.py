@@ -1258,6 +1258,16 @@ class _Sinker:
         packable_stores = self._packable_store_statements(
             segment, stored_tensors, has_effects
         )
+        # A packable store is independent of *all* loads across lanes, even
+        # if _pack_store later keeps it scalar. In particular, for
+        #     v = (p + lane).load(); (p + lane).store(v + delta)
+        # each lane reads its own element before writing it. Move the load
+        # before the packet and flush the store after it. Without this both
+        # accesses stay scalar even when delta arrives in a single load.
+        if stored_tensors is not None:
+            stored_tensors = stored_tensors.difference(
+                fact.tensor_name for _, _, fact, _ in packable_stores.values()
+            )
         for stmt in segment:
             reads = _names_read(stmt)
             writes = _names_written(stmt)
@@ -1330,10 +1340,11 @@ class _Sinker:
         the stored one, no other store site of the segment may write the
         stored tensor (a site this pass cannot pack included: a later masked
         store of the same elements would otherwise run before the flush,
-        which overwrites it), and every load of the segment addresses tensors
-        proven disjoint from it (the vector loads this pass hoists and a
-        gather's bare ``t[i]`` included; a load form whose tensor is not
-        resolved here packs nothing).  The guard of a masked store must be
+        which overwrites it), and every load addresses a tensor proven
+        disjoint from it or is an earlier load of exactly this lane's
+        element. A gather's bare ``t[i]`` still needs disjointness and a
+        load whose tensor is not resolved here packs nothing.
+        The guard of a masked store must be
         V-lane-invariant: the flush is predicated by it.
         """
         from ._ast_pass_utils import _is_proven_relocatable_call
@@ -1374,6 +1385,10 @@ class _Sinker:
         # the segment may write each tensor (an unresolved address packs
         # nothing).
         loaded: set[str] = set()
+        # Only a single preceding, recorded load of exactly the same
+        # pointer can be the read side of a lane-local update. An arbitrary
+        # subscript, a second load or a load after the store disqualifies it.
+        prior: dict[str, ast.expr] = {}
         store_sites: dict[str, int] = {}
         for stmt in segment:
             for node in ast.walk(stmt):
@@ -1383,6 +1398,7 @@ class _Sinker:
                     and node.value.id in tensor_names
                 ):
                     loaded.add(node.value.id)
+                    prior.pop(node.value.id, None)
                     continue
                 if not isinstance(node, ast.Call):
                     continue
@@ -1405,10 +1421,36 @@ class _Sinker:
                 )
                 if roots is None:
                     return result
+                for root in roots:
+                    if (
+                        root not in loaded
+                        and root not in store_sites
+                        and isinstance(stmt, ast.Assign)
+                        and pointer is not None
+                        and (load := self._sinkable_load(node)) is not None
+                        and load.tensor_name == root
+                    ):
+                        prior[root] = pointer
+                    else:
+                        prior.pop(root, None)
                 loaded |= roots
+        # A reduction index computed once before both accesses is fine.
+        # Reject a pointer operand redefined between the load and store or
+        # read before its definition (a loop-carried value).
+        counts = self._definition_counts(segment)
+        unstable = {name for name, count in counts.items() if count > 1}
+        unstable |= self._exposed_reads(segment, set()) & set(counts)
         for stmt, call, pointer, fact, guard in candidates:
             tensor = fact.tensor_name
             others = (stored_tensors - {tensor}) | loaded
+            if (
+                tensor in prior
+                and fact.update_has_own_base
+                and ast.unparse(prior[tensor]) == ast.unparse(pointer)
+                and not (_names_read(pointer) & unstable)
+                and not ((_names_read(pointer) & varying) - {self.fact.index_var})
+            ):
+                others = others - {tensor}
             if store_sites.get(tensor) != 1 or any(
                 frozenset((tensor, other)) not in self.proven_disjoint_tensor_pairs
                 for other in others
@@ -2499,18 +2541,21 @@ def sink_grid_vector_loops(
     body: list[ast.AST],
     *,
     wrappers: Mapping[str, CuteVloopWrapperFact],
-    loads: Mapping[str, CuteVloopLoadFact],
+    loads: Mapping[tuple[str, str], CuteVloopLoadFact],
     rename_groups: dict[str, str],
     lane_unroll: int,
     new_var: Callable[..., str],
     tensor_dtypes: Mapping[str, torch.dtype],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
-    stores: Mapping[str, CuteVloopStoreFact] | None = None,
+    stores: Mapping[tuple[str, str], CuteVloopStoreFact] | None = None,
     wide_packet_hints: bool = False,
     constexpr_values: Mapping[str, int] | None = None,
 ) -> tuple[list[ast.AST], bool, bool]:
     """Sink every recorded grid V-loop that encloses a vectorizable serial
     reduction nest; bodies outside the proven forms are left untouched.
+
+    ``loads`` and ``stores`` are the recorded accesses, by the lane variable of
+    their V-loop and their pointer.
 
     A V-loop the pass declines is tried once more on its copy from
     ``uniform_load_predicates`` (over ``constexpr_values``, the static values
@@ -2590,13 +2635,21 @@ def sink_grid_vector_loops(
                     sinker = _Sinker(
                         vloop,
                         fact,
-                        loads,
+                        {
+                            pointer: load
+                            for (lane, pointer), load in loads.items()
+                            if lane == fact.vec_lane_var
+                        },
                         rename_groups,
                         new_var,
                         lane_unroll,
                         tensor_dtypes,
                         proven_disjoint_tensor_pairs,
-                        stores,
+                        {
+                            pointer: store
+                            for (lane, pointer), store in (stores or {}).items()
+                            if lane == fact.vec_lane_var
+                        },
                         wide_packets,
                         trace_lists,
                     )
@@ -2629,7 +2682,9 @@ def sink_grid_vector_loops(
                 constexpr_values=constexpr_values or {},
                 rename_groups=rename_groups,
                 load_predicate=partial(
-                    _guards_recorded_load, loads=loads, rename_groups=rename_groups
+                    _guards_recorded_load,
+                    loads={pointer: load for (_, pointer), load in loads.items()},
+                    rename_groups=rename_groups,
                 ),
             ).items()
             if loop in declined
