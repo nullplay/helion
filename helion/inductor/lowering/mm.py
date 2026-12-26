@@ -146,7 +146,7 @@ def _zero_pad_source(
     ):
         return None
     value = arg.args[2] if len(arg.args) > 2 else arg.kwargs.get("value", 0)
-    pad_arg = arg.args[1]
+    pad_arg = arg.args[1] if len(arg.args) > 1 else arg.kwargs.get("pad")
     if value != 0 or not isinstance(pad_arg, (list, tuple)):
         return None
     pads = [pad for pad in [*pad_arg, 0, 0, 0, 0][:4] if isinstance(pad, int)]
