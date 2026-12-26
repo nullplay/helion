@@ -36,14 +36,14 @@ The reductions the softmax lowered first have no reader left, and the
 scheduler drops them. The values of the unpadded elements are the softmax's:
 the same exps, summed with the padded keys' zeros.
 
-Declines (the pad then pads the lowered softmax, as before): a pad of other
-than constant, non-negative sizes, or of an integer dtype; a softmax not
-rewritten to online softmax (inductor_config.online_softmax off), over
-another dim than the last, whose max, exps or sum another op reads too, or
-with an alpha; an
-op between the softmax and the pad other than dtype conversions, views that
-keep the rdim the last dim and expands to its own shape, or one another op
-reads; scores something wrote into before the pad lowers, or a scatter
+Declines (the pad then pads the lowered softmax, as before): a pad with
+keyword arguments, nonconstant or negative sizes, or an integer dtype;
+a softmax not rewritten to online softmax (inductor_config.online_softmax
+is off), over another dim than the last, whose max, exps or sum another op
+reads too, or with an alpha; an op between the softmax and the pad other
+than dtype conversions, views that keep the rdim the last dim and expands
+to its own shape, or one another op reads; scores something wrote into
+before the pad lowers, or a scatter
 computed (it writes into the buffer it stores), through any buffer sharing
 their storage (V.graph.mutated_buffers)."""
 
@@ -120,10 +120,13 @@ class PaddedSoftmax:
     @staticmethod
     def find(pad: torch.fx.Node) -> PaddedSoftmax | None:
         """The PaddedSoftmax of the pad `pad`; None where it declines."""
+        # A post-grad pass can write constant_pad_nd(z, pad=[0, 3]);
+        # looking up args[1] before declining keywords raises IndexError.
+        if pad.kwargs:
+            return None
         pads, value = pad.args[1], pad.args[2] if len(pad.args) > 2 else 0
         if (
-            pad.kwargs
-            or not isinstance(pads, (list, tuple))
+            not isinstance(pads, (list, tuple))
             or not all(isinstance(p, int) and p >= 0 for p in pads)
             or not any(pads)
             or not isinstance(value, (int, float))
@@ -340,7 +343,9 @@ def padded_softmax(x: object) -> object:
     else:
         probs = lowerings[region.div.target](exps, total)
     for convert in region.converts:
-        probs = lowerings[CONVERT](probs, *convert.args[1:])
+        # As `convert` lowers outside the region (lowering_of_explicit_cast()).
+        with V.graph.set_current_node(convert):
+            probs = V.graph.call_function(CONVERT, (probs, *convert.args[1:]), {})
     return _select_inside(probs, pairs, float(cast("float", value)))
 
 
