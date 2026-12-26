@@ -20,6 +20,7 @@ from torch.fx.node import Node
 from torch.fx.node import map_arg
 
 from ... import exc
+from ..._utils import next_power_of_2
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..aten_lowering import Lowering
@@ -1394,6 +1395,17 @@ def _cute_iota_expr(
                 # is a multiple of its length is another dim of those values
                 # (``x[tile_m, hl.arange(4)]``), so it takes its own lane.
                 return _wrap_iota_coord_expr(ctx, synthetic, start, step, dtype)
+            # ids[hl.arange(5)] can have shape [8] even when the range
+            # itself runs on a reduction of 5. Remember which mask to
+            # carry through the gather before returning its local coord.
+            if (
+                isinstance(length_arg, int)
+                and length_arg != next_power_of_2(length_arg)
+                and block_id is not None
+                and env.block_sizes[block_id].reduction
+                and cg.active_device_loops.get(block_id)
+            ):
+                cute_codegen_state(cg).masked_range_blocks[source_node] = block_id
             local_coord = _get_dim_local_coord(cg, fake_val, 0)
             if local_coord != "cutlass.Int32(0)":
                 expr = local_coord

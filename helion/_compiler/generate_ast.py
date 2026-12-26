@@ -291,6 +291,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # codegen is done (``Backend.after_device_codegen``).
         self.suppressed_lane_names: set[str] = set()
         self.divergent_control_flow_depth = 0
+        # The variables that the loops being generated carry, with their FX
+        # values (``carried_values``).
+        self._carried: list[tuple[str, object]] = []
         self.current_root_graph_info: GraphInfo | None = None
         self.max_thread_block_dims = [1, 1, 1]
         self.root_thread_block_dims = [1, 1, 1]
@@ -896,6 +899,38 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         finally:
             self.divergent_control_flow_depth -= 1
 
+    @contextlib.contextmanager
+    def carried_values(self, values: Mapping[str, object]) -> Iterator[None]:
+        """Generate the body of a loop that updates the variables ``values``,
+        given with their FX values (``reassigned_names``)."""
+        depth = len(self._carried)
+        self._carried.extend(values.items())
+        try:
+            yield
+        finally:
+            del self._carried[depth:]
+
+    def reassigned_names(self) -> dict[str, object]:
+        """The names whose assignment ahead of the statement being generated
+        need not give their value there, with the FX value that says its shape
+        and dtype.  A variable that a loop or a branch updates gets a name per
+        assignment, merged once that loop or branch is complete::
+
+            v_1 = 8
+            for tile_offset_1 in range(0, 16):
+                load = x[v_1 + r]  # 8, 11, 14, ...
+                v_8 = v_1 + 3  # one variable with v_1 after the loop
+        """
+        fn = self.device_function
+        return {
+            **fn.merged_values,
+            **{
+                alias: value
+                for name, value in self._carried
+                for alias in fn.variable_aliases(name)
+            },
+        }
+
     def active_thread_axis_sizes(self) -> dict[int, int]:
         """The thread count along each launch axis the body being generated may
         address: the active loops' and the free ``hl.arange`` dims'."""
@@ -966,7 +1001,15 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         tile_strategy = getattr(self.device_function, "tile_strategy", None)
         if tile_strategy is None:
             return sizes
+        # _register_strategy keeps one entry per loop, even when the
+        # strategies of two roots sharing block_size=block_x are the same
+        # object. Query its axes once in this scan: each lookup can itself
+        # visit every root. The next root may lay it out differently.
+        seen: set[int] = set()
         for strategy in getattr(tile_strategy, "strategies", []):
+            if id(strategy) in seen:
+                continue
+            seen.add(id(strategy))
             if strategy.thread_axes_used() <= 0:
                 continue
             base_axis = tile_strategy.thread_axis_for_strategy(strategy)

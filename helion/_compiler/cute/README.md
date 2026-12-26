@@ -95,8 +95,11 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    first (the `KernelGenerator`s, first match wins); otherwise `pre_codegen`
    runs the planner cascade (section 3.2), `GenerateAST.visit_For` tries
    `root_emitters()` for each root (in the order `test/test_cute_root_emitters.py`
-   pins) before the ordinary
-   lowering, and `lower_owned_lane_loop` ->
+   pins) before the ordinary lowering. For an ordinary SIMT grid whose
+   siblings claim extra thread axes, `rewrite_lowered_root` registers
+   `sibling_stores.guard_sibling_stores`'s grid finalizer: guard only tensor
+   stores after lane wrapping, before persistent phases copy the dispatch
+   arms. Then `lower_owned_lane_loop` ->
    `lane_loops.root_passes.run_root_lane_passes` runs the root-exit lane
    pipeline on the rendered body.
 5. **Device body** (`DeviceFunction.codegen_function_def`) --
@@ -1306,12 +1309,14 @@ and another may leave fewer. The tests ask for what does not depend on it:
 no yield in the loop, and fewer convergence regions and fewer try-waits
 inside one than the same kernel has without the bind's bound; these counts
 are their ceilings. The per-key recurrence has two try-waits a tile, and
-the loop of a balanced CTA is left with no `YIELD`, `BSSY` or `BSYNC`. The
-recurrence over reference scores under `early_tmem`, which the kernels of
-the parity work run, votes twice a tile and has three try-waits: the QK
-and, on either side of the vote's branch, the previous PV. Three of its
-tuned kernels (a 2047-key window, position 0), compiled without a device,
-without the form and with it:
+the loop of a balanced CTA is left with no `YIELD` and, by ptxas 13.4.59,
+which nvidia-cutlass-dsl 4.8.1 embeds, with one region, which holds neither
+wait: it is around code behind a group barrier that some threads of the
+group skip. The recurrence over reference scores under `early_tmem`, which
+the kernels of the parity work run, votes twice a tile and has three
+try-waits: the QK and, on either side of the vote's branch, the previous PV.
+Three of its tuned kernels (a 2047-key window, position 0), compiled without
+a device, without the form and with it:
 
 | loop of | instructions | `YIELD` | `BSSY` | `WARPSYNC` | `BRA.DIV` |
 |---|---|---|---|---|---|
