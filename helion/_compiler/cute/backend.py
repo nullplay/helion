@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from copy import deepcopy
 import dataclasses
 import functools
 import hashlib
@@ -120,6 +121,7 @@ from .thread_budget import thread_idx_axis
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -501,6 +503,25 @@ def _reject_launch_unfit_for_shared_reductions(
                 )
 
 
+def _threaded_reduction_axes(
+    device_function: DeviceFunction,
+) -> Iterator[tuple[int, int, int]]:
+    """Yield (block, physical axis, lanes) for cross-thread reductions."""
+    from ..reduction_strategy import ReductionStrategy
+
+    tile_strategy = device_function.tile_strategy
+    for strategy in tile_strategy.strategies:
+        if (
+            not isinstance(strategy, ReductionStrategy)
+            or strategy.block_index not in tile_strategy._reduced_block_ids
+        ):
+            continue
+        count = strategy._reduction_thread_count()
+        axis = tile_strategy.thread_axis_for_strategy(strategy)
+        if count > 1 and axis is not None:
+            yield strategy.block_index, axis, count
+
+
 def _reject_multi_root_reduction_surplus(
     device_function: DeviceFunction, dims: Sequence[int]
 ) -> None:
@@ -514,23 +535,11 @@ def _reject_multi_root_reduction_surplus(
     ``hl.barrier()`` phases (``_multi_phase_block_dims``), such a reduction is
     rejected rather than folded with the surplus lanes.
     """
-    from ..reduction_strategy import ReductionStrategy
-    from .reduction_coordinates import reduced_block_ids
-
-    tile_strategy = device_function.tile_strategy
-    reduced = reduced_block_ids(device_function.codegen)
-    for strategy in tile_strategy.strategies:
-        if (
-            not isinstance(strategy, ReductionStrategy)
-            or strategy.block_index not in reduced
-        ):
-            continue
-        count = strategy._reduction_thread_count()
-        axis = tile_strategy.thread_axis_for_strategy(strategy)
-        if count > 1 and axis is not None and axis < len(dims) and dims[axis] != count:
+    for block, axis, count in _threaded_reduction_axes(device_function):
+        if axis < len(dims) and dims[axis] != count:
             raise exc.BackendUnsupported(
                 "cute",
-                f"reduction block {strategy.block_index} spans {count} lanes on "
+                f"reduction block {block} spans {count} lanes on "
                 f"thread axis {axis} but the launch {tuple(dims)} shared by the "
                 f"kernel's root loops runs {dims[axis]} there; the surplus lanes "
                 "would corrupt the cross-lane reduction",
@@ -3804,10 +3813,95 @@ class CuteBackend(Backend):
         remember_the_bind(bound)
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_launch_bounds import flat_gather_default
+
+        if bound.host_function is None:
+            return super().unsearched_default_config(bound)
+        env = bound.env
+        state = cute_env_state(env)
+        if state.unsearched_seed is None:
+            config = flat_gather_default(env, bound.host_function.device_ir)
+            if config is not None:
+                # A template, for instance, emits the chosen config directly:
+                # no call to _set_implicit_config to retry a refused lowering.
+                # Try the render once. Compilation renders again to record
+                # its own shape guards, not those of the trial.
+                facts = env.codegen_facts()
+                try:
+                    bound.to_code(config)
+                except (exc.BackendUnsupported, exc.InvalidConfig) as error:
+                    log.warning("Refused gather config (%s); using the default", error)
+                    config = None
+                finally:
+                    env.restore_codegen_facts(facts)
+            state.unsearched_seed = (config,)
+        (seed,) = state.unsearched_seed
+        if seed is not None:
+            return deepcopy(seed)
+        return super().unsearched_default_config(bound)
+
+    @staticmethod
+    def _unsearched_tiles(
+        bound: BoundKernel[Any], args: tuple[object, ...]
+    ) -> Config | None:
+        """The first tiles for a list of loops that render.
+
+        Compilation renders again, to record its own shape guards.
+        """
+        from ..roll_reduction import EffectfulReductionReplay
+        from .autotune.heuristics.cute_default_seed import storage_facts
+        from .autotune.heuristics.cute_row_packets import sibling_grids_defaults
+
+        configs = sibling_grids_defaults(bound)
+        if configs and bound.config_spec.pointwise_facts:
+            # A thread of a pointwise loop holds one element in any tile, so
+            # nothing is left to refuse. For an AdamW step of 148 tensors a
+            # trial would add two thirds to the time of its code generation.
+            return configs[0]
+        for config in configs:
+            # The storage facts say that ``copy`` is not a part of ``x``. If it
+            # may be, no row is read again after the store:
+            #     for r in range(0, 256, 32): copy[i, r] = x[i, r]; acc += ...
+            #     for r in range(0, 256, 32): y[i, r] = x[i, r] * scale
+            with storage_facts(bound, args):
+                try:
+                    bound.to_code(config)
+                except (
+                    exc.BackendUnsupported,
+                    exc.InvalidConfig,
+                    EffectfulReductionReplay,
+                ) as error:
+                    log.debug("Refused %s: %s", config, error)
+                except Exception:
+                    # A bug, but in a layout that nobody asked for: the kernel
+                    # compiles with the default that it had without this choice.
+                    log.warning("Could not render %s", config, exc_info=True)
+                else:
+                    return config
+        return None
+
     def after_bind(self, bound: BoundKernel[Any], args: tuple[object, ...]) -> None:
+        from .autotune.heuristics import CutePointwiseVecHeuristic
+        from .autotune.heuristics import CuteResidentReductionHeuristic
+        from .autotune.heuristics.cute_column_sum_default import (
+            promote_column_sum_default,
+        )
         from .q4_kv_attention import check_q4_views_follow_their_storage
 
         check_q4_views_follow_their_storage(bound, args)
+        CuteResidentReductionHeuristic.promote_for_column_carry(bound, args)
+        promote_column_sum_default(bound, args)
+        CutePointwiseVecHeuristic.promote_for_siblings(bound, args)
+        if (
+            bound.host_function is not None
+            and len(bound.host_function.device_ir.grid_block_ids) > 1
+            and bound.kernel._fixed_config_kind() == "default"
+        ):
+            # A trial needs the storage of the arguments, so choose now, not at
+            # the first use.
+            state = cute_env_state(bound.env)
+            state.unsearched_seed = (self._unsearched_tiles(bound, args),)
 
     def guard_launches(
         self, bound: BoundKernel[Any], run: Callable[..., Any]
@@ -4214,10 +4308,11 @@ class CuteBackend(Backend):
         # its packets' hint only while all of its slots agree,
         # ``record_element_packet_policy``, so each of its slots is live: a
         # selection that hints such tensors throughout still takes about a
-        # render per slot.)  Where resetting a group changes the source
-        # exactly when it holds a slot whose reset alone does, every dead
-        # slot is reset and every live one kept, as the slot-by-slot resets
-        # did.  The load-form knobs the search set for the policies go with
+        # render per slot.)  For sibling streams a slot here is a class of
+        # policies: a live packet can keep a redundant hint in its class.
+        # Where a group's reset changes the source exactly when one of its
+        # slots' resets does, every dead slot is reset and every live one
+        # kept.  The load-form knobs the search set for the policies go with
         # them where the source allows.  What is returned is a config
         # ``same_source`` accepted, as it was asked about, or ``config``
         # itself.  Nothing but the answers decides what is asked next, as
@@ -4227,6 +4322,7 @@ class CuteBackend(Backend):
         if not isinstance(policies, list) or not any(policies):
             return config
         from .autotune.config_keys import CUTE_LOAD_HINT_FORM_KEYS
+        from .autotune.search_surface import policy_reset_groups
 
         def with_policies(values: list[object]) -> Config:
             return config.from_dict(
@@ -4253,13 +4349,14 @@ class CuteBackend(Backend):
         accepted = config
         live = list(policies)
 
-        def reset(group: Sequence[int]) -> bool:
+        def reset(group: Sequence[tuple[int, ...]]) -> bool:
             """Reset the policies of ``group`` where the source allows;
             whether it did."""
             nonlocal accepted, live
             trial = [*live]
-            for index in group:
-                trial[index] = ""
+            for unit in group:
+                for index in unit:
+                    trial[index] = ""
             # Without a form knob every policy reset is ``cleared``, which
             # is answered.
             if not (forms or any(trial)):
@@ -4271,7 +4368,11 @@ class CuteBackend(Backend):
             accepted = candidate
             return True
 
-        pending = [index for index, policy in enumerate(policies) if policy != ""]
+        # For sibling streams a slot in the procedure above is a class
+        # of hints, not a single load. Stop splitting there: if a copy
+        # keeps its hinted packet, a plain load in the same class keeps
+        # its unused hint too, rather than rendering once per load.
+        pending = policy_reset_groups(config_spec, config, policies)
         dead = kept = 0
         while pending:
             ratio = (dead + 1) // (kept + 1)
@@ -4617,6 +4718,7 @@ class CuteBackend(Backend):
             "_cute_resident_load_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_load_vector",
             "_cute_resident_store_vector": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_store_vector",
             "_cute_resident_copy_async": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async",
+            "_cute_resident_copy_within": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_within",
             "_cute_resident_sums": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums",
             "_cute_resident_sums_disjoint": "from helion._compiler.cute.resident_reduction_runtime import _cute_resident_sums_disjoint",
             "_cute_try_paired_sum_cast": "from helion.runtime.cute.paired_sum import try_paired_sum_cast as _cute_try_paired_sum_cast",
@@ -4664,6 +4766,7 @@ class CuteBackend(Backend):
             "_cute_signed_bitfield_to_bf16_packed": "from helion._compiler.cute.vec_utils import signed_bitfield_to_bf16_packed as _cute_signed_bitfield_to_bf16_packed",
             "_cute_signed_bytes_to_bf16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_bf16_words as _cute_signed_bytes_to_bf16_words",
             "_cute_signed_bytes_to_f16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_f16_words as _cute_signed_bytes_to_f16_words",
+            "_cute_ldmatrix_x4_trans": "from helion._compiler.cute.affine_recurrence_primitives import ldmatrix_x4_trans as _cute_ldmatrix_x4_trans",
             "_cute_store_u16_vec": "from helion._compiler.cute.vec_utils import store_u16_vec as _cute_store_u16_vec",
             "_cute_store_u8_vec": "from helion._compiler.cute.vec_utils import store_u8_vec as _cute_store_u8_vec",
             "_cute_store_u8_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_l2_evict_last as _cute_store_u8_vec_l2_evict_last",
@@ -7028,6 +7131,31 @@ class CuteBackend(Backend):
         elif final_thread_axes and (
             referenced_dims != (1, 1, 1) or has_nested_device_loops
         ):
+            # A broadcast sum loads x[thread_idx()[1]] and emits
+            # warp_reduction_sum(value, threads_in_group=8). No index reads
+            # thread_idx()[0], but trimming (8, 4, 1) to (1, 4, 1) drops
+            # its reduction group and combines neighbouring values instead.
+            # Restore the implicit group for a replicated input, not for
+            # every strategy. x[m, n].reshape(-1, 32).amax(1) can reduce the 32
+            # threads of n on axis 1. Restoring the reshape's synthetic
+            # axis 0 would launch (32, 32, 1) instead of (1, 32, 1): every
+            # warp would combine 32 copies of a single column.
+            if reduction_strategies and not kernel_has_mma:
+                from .reduction_coordinates import broadcast_reduction_axes
+
+                missing = {
+                    block: axis
+                    for block, axis, _ in _threaded_reduction_axes(device_function)
+                    if axis not in final_thread_axes
+                }
+                if missing:
+                    final_thread_axes.update(
+                        broadcast_reduction_axes(
+                            CompileEnvironment.current(),
+                            codegen.codegen_graphs,
+                            missing,
+                        )
+                    )
             dims = tuple(
                 max(size, root_static_dims[axis], recorded_dims[axis])
                 if axis in final_thread_axes
@@ -7414,6 +7542,7 @@ class CuteBackend(Backend):
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
         from .pointwise_row_packets import lower_pointwise_row_packets
+        from .sibling_stores import guard_sibling_stores
         from .single_row_publication import partition_row_publication
         from .thread_budget import record_root_read_axes
         from .warp_row_partition import partition_row_sums
@@ -7427,7 +7556,10 @@ class CuteBackend(Backend):
             return True
         partition_row_sums(codegen, grid_state, body)
         partition_row_publication(codegen, grid_state, body)
-        return try_lower_direct_affine_root(codegen, grid_state, body)
+        if try_lower_direct_affine_root(codegen, grid_state, body):
+            return True
+        guard_sibling_stores(codegen, grid_state)
+        return False
 
     def explain_root_failure(
         self, codegen: GenerateAST, error: exc.BackendUnsupported

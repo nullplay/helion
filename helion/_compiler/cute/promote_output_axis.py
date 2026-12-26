@@ -325,8 +325,25 @@ def _fresh_tensors(
     integer_metadata_calls: bool = False,
     allow_barrier: bool = False,
 ) -> set[torch.Tensor]:
-    """Prove that factory storage survives all host-side operations.
+    return (
+        preserved_host_allocations(
+            host,
+            integer_metadata_calls=integer_metadata_calls,
+            allow_barrier=allow_barrier,
+        )
+        or set()
+    )
 
+
+def preserved_host_allocations(
+    host: HostFunction,
+    *,
+    integer_metadata_calls: bool = False,
+    allow_barrier: bool = False,
+) -> set[torch.Tensor] | None:
+    """Tensors in fresh storage, or None for a possible host mutation.
+
+    An empty set proves the host read-only even with no fresh tensors.
     Fresh storage comes from the ``torch.*`` factories, ``torch.empty_strided``,
     ``torch.constant_pad_nd`` (the operand staging copy) and the
     ``Tensor.new_*`` methods.  Host tracing can mutate the same
@@ -349,7 +366,7 @@ def _fresh_tensors(
                 or statement._loop_type is not LoopType.GRID
                 or not isinstance(statement.iter, ast.Call)
             ):
-                return set()
+                return None
             # Type propagation proves this outer call is a device-loop API.
             # Its children may still contain arbitrary host calls.
             expressions = list(ast.walk(statement.iter))[1:]
@@ -358,21 +375,21 @@ def _fresh_tensors(
         ):
             expressions = list(ast.walk(statement))
         else:
-            return set()
+            return None
         if any(
             isinstance(node, (ast.Attribute, ast.Subscript))
             and isinstance(node.ctx, (ast.Store, ast.Del))
             or isinstance(node, (ast.NamedExpr, ast.Lambda))
             for node in expressions
         ):
-            return set()
+            return None
         for call in expressions:
             if not isinstance(call, ast.Call):
                 continue
             if not isinstance(call.func, ExtendedAST) or any(
                 keyword.arg in (None, "out") for keyword in call.keywords
             ):
-                return set()
+                return None
             callee = call.func._type_info
             if not (
                 isinstance(callee, CallableType)
@@ -390,7 +407,7 @@ def _fresh_tensors(
                 or isinstance(callee, TensorAttributeType)
                 and callee.attr() in _READ_ONLY_TENSOR_METHODS
             ):
-                return set()
+                return None
             if (
                 isinstance(call, ExtendedAST)
                 and (

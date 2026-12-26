@@ -153,6 +153,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from contextlib import suppress
 import copy
 import dataclasses
 import math
@@ -167,6 +168,7 @@ from ..ast_read_writes import _carries_a_value
 from ..ast_read_writes import ast_rename
 from ..compile_environment import CompileEnvironment
 from ._ast_pass_utils import COMPARISON_CALLS
+from ._ast_pass_utils import ExpansionTooLarge
 from ._ast_pass_utils import _bound_names
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import name_assignment
@@ -187,7 +189,7 @@ from .persistent_branch_vec import _and_terms
 from .persistent_branch_vec import _binding_write_roots
 from .persistent_branch_vec import _clone_expr
 from .persistent_branch_vec import _definition_snapshots
-from .persistent_branch_vec import _expand
+from .persistent_branch_vec import _expand as _expand_aliases
 from .persistent_branch_vec import _lane_scale_value
 from .persistent_branch_vec import _memory_definition_snapshots
 from .persistent_branch_vec import _plain_scalar_load_pointer
@@ -450,6 +452,20 @@ class _Access:
 
 class _Decline(Exception):
     pass
+
+
+def _expand(
+    node: ast.expr,
+    definitions: dict[str, ast.expr],
+    lane: str,
+    lane_value: ast.expr | None = None,
+) -> ast.expr:
+    """``node`` with its names spelled out; declines one that grows too large
+    (``BoundedExpansion``)."""
+    try:
+        return _expand_aliases(node, definitions, lane, lane_value)
+    except ExpansionTooLarge:
+        raise _Decline from None
 
 
 def _register_tensor_accesses(
@@ -3623,23 +3639,31 @@ class _Vectorizer:
                     in ("range", "cutlass.range_constexpr")
                 ):
                     args = statement.iter.args
-                    if len(args) in (1, 2, 3):
-                        if all(
-                            _i32_offset(
-                                _expand(arg, definitions, ""),
-                                frozenset(active_int32_names),
+                    # A bound that grows too large tells nothing of the index.
+                    with suppress(_Decline):
+                        if len(args) in (1, 2, 3):
+                            if all(
+                                _i32_offset(
+                                    _expand(arg, definitions, ""),
+                                    frozenset(active_int32_names),
+                                )
+                                for arg in args
+                            ):
+                                child_int32_names.add(statement.target.id)
+                            start = (
+                                self.integer(args[0], definitions)
+                                if len(args) > 1
+                                else 0
                             )
-                            for arg in args
-                        ):
-                            child_int32_names.add(statement.target.id)
-                        start = (
-                            self.integer(args[0], definitions) if len(args) > 1 else 0
-                        )
-                        step = (
-                            self.integer(args[2], definitions) if len(args) == 3 else 1
-                        )
-                        if start is not None and step is not None:
-                            child_multiples[statement.target.id] = math.gcd(start, step)
+                            step = (
+                                self.integer(args[2], definitions)
+                                if len(args) == 3
+                                else 1
+                            )
+                            if start is not None and step is not None:
+                                child_multiples[statement.target.id] = math.gcd(
+                                    start, step
+                                )
                 statement.body = self.body(
                     statement.body,
                     child_definitions,
@@ -3663,7 +3687,7 @@ class _Vectorizer:
         return result
 
 
-def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
+def chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
     """``(E, V, S, base)`` of a persistent reduction's lane loop over several
     vectors (``reduction_emitter``'s chunked lanes): ``for L in
     cutlass.range_constexpr(E)`` whose first statement is ``index = base +
@@ -3696,7 +3720,7 @@ def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
 
 
 def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
-    """Split each chunked lane loop of ``body`` (``_chunked_lane_mapping``) in
+    """Split each chunked lane loop of ``body`` (``chunked_lane_mapping``) in
     place into a loop over its vectors around a vector loop of V lanes::
 
         for L_chunk in cutlass.range_constexpr(E // V):
@@ -3728,7 +3752,7 @@ def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
         for index, stmt in enumerate(stmts):
             if not isinstance(stmt, ast.For):
                 continue
-            mapping = _chunked_lane_mapping(stmt)
+            mapping = chunked_lane_mapping(stmt)
             if mapping is None:
                 continue
             extent, width, step, base = mapping

@@ -39,8 +39,8 @@ reduction loop, where a load gathers the row
 (``CuteLooplessVectorRowHeuristic``); a lone such row past one warp gets an
 eighth, one row per CTA (``CuteLaneSplitCtaRowHeuristic``).
 
-These families add candidates without changing defaults. They belong to
-``postprocess_seed_configs`` outside the ranked registry. The first five
+The single-grid families add candidates without changing defaults. They
+belong to ``postprocess_seed_configs`` outside the ranked registry. The first five
 share a plan in ``row_packet_seed_configs``. After the existing seeds,
 the postprocessor also tries ``CuteEvictFirstRowsHeuristic`` on FP32
 inputs that can be reduced in complete trips and ``CuteWideRowReloadHeuristic``
@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from itertools import combinations
+from itertools import zip_longest
 import math
 from typing import TYPE_CHECKING
 from typing import Any
@@ -60,7 +61,10 @@ from typing import cast
 
 import torch
 
+from ....._utils import next_power_of_2
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
+from .....autotuner.config_spec import ReductionCategory
+from .....autotuner.config_spec import generic_block_size_default
 from .....exc import InvalidConfig
 from .....language.memory_ops import load as language_load
 from .....language.tile_ops import tile_index
@@ -72,7 +76,9 @@ from ....utils import compute_slice_size
 from ....utils import normalize_slice
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from ...flat_gather_lane import base_aligned_for_seed
+from ...pdl_release import DEFAULT_RESIDENT_THREADS_PER_SM
 from ...reduction_lanes import WARP_THREADS
+from ...state import cute_env_state
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import cute_lone_row_reduction
 from ..search_surface import enable_cute_proven_bounds
@@ -91,7 +97,9 @@ from .cute import _row_starts_aligned
 from .cute import _row_tile_axes
 from .cute import _row_tile_groups
 from .cute import _seq_config_list
+from .cute import _sibling_packet_bases
 from .cute_column_per_sm import _reads_own_base
+from .cute_default_seed import same_in_any_tile
 from .cute_row_stream_retention import row_streams
 
 if TYPE_CHECKING:
@@ -100,6 +108,7 @@ if TYPE_CHECKING:
 
     from .....autotuner.config_spec import ConfigSpec
     from .....autotuner.config_spec import ReductionLoopSpec
+    from .....runtime.kernel import BoundKernel
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
@@ -1924,6 +1933,421 @@ class CuteFlooredPacketRowHeuristic(_RowPlanFamily):
         if loop_orders is not None:
             seed["loop_orders"] = loop_orders
         return Config.from_dict(seed), ctas
+
+
+class CuteSiblingGridRowsHeuristic(AutotunerHeuristic):
+    """Use the same lanes but not the same rows per CTA on independent grids."""
+
+    name = "cute_sibling_packets"
+    backend = "cute"
+    priority = 115
+    promote_seed_to_default = True
+    PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        # The same grid can fill one device but not another. Key both
+        # sides of the wave check, even when no seed is emitted.
+        if not env.settings.disable_autotuner_heuristics and cls.is_eligible(
+            env, device_ir
+        ):
+            return cls.CACHE_SPECIALIZATION_FACTS
+        return frozenset()
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        spec = env.config_spec
+        loops = spec.reduction_loops
+        return (
+            len(device_ir.grid_block_ids) > 1
+            and env.settings.static_shapes
+            and not spec.multi_phase
+            and not spec.matmul_facts
+            and not spec.cute_indexed_reduction_block_ids
+            and not spec.atomic_indexing.length
+            and not spec.cute_guarded_lane_sites
+            and spec.reduction_kernel_fact is not None
+            and bool(spec.reduction_block_ids)
+            and spec.reduction_block_ids == set(loops.valid_block_ids())
+            and not any(loop.pinned or loop.override_persistent for loop in loops)
+        )
+
+    @classmethod
+    def should_promote(cls, env: CompileEnvironment) -> bool:
+        # A finite search still checks against the scalar reduction order,
+        # even with effort none. Only change an implicit execution default.
+        owner = cute_env_state(env).bound_kernel
+        bound = owner() if owner is not None else None
+        return (
+            env.config_spec.compiler_default_config is None
+            and bound is not None
+            and bound.kernel._fixed_config_kind() == "default"
+            and not env.settings.autotune_config_overrides
+            and super().should_promote(env)
+            and same_in_any_tile(bound)
+        )
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        spec = env.config_spec
+        fact = spec.reduction_kernel_fact
+        assert fact is not None
+        paths = spec.cute_tile_loop_path_reductions
+        grids = device_ir.grid_block_ids
+        if (
+            len(grids) != len(spec.block_sizes)
+            or len(grids) != len(fact.reductions)
+            or any(
+                r.category is not ReductionCategory.FULL_SLICE for r in fact.reductions
+            )
+            or any(len(grid) != 1 for grid in grids)
+            or len(paths) != len(grids)
+            or any(len(path) != 1 or len(ids) != 1 for path, ids in paths.items())
+        ):
+            return None
+        rows = {path[0][0]: next(iter(ids)) for path, ids in paths.items()}
+        if rows.keys() != set(spec.block_sizes.valid_block_ids()):
+            return None
+        graph = device_ir.tile_dependency_graph
+        if graph is None or graph.edges or graph.noncanonical_axes:
+            return None
+        # A registered tile can have a larger hint than the loop using it.
+        # Only charge that many rows when this is the actual loop domain.
+        domains = {
+            axis.block_id: axis.extent
+            for family in graph.task_families
+            for axis in family.axes
+        }
+        if any(domains.get(s.block_id) != s.size_hint for s in spec.block_sizes):
+            return None
+        extents = spec.cute_static_reduction_extents
+        widths = {r: extents.get(r, 0) for r in rows.values()}
+        if not all(w and w & (w - 1) == 0 for w in widths.values()):
+            return None
+        loads: set[int] = set()
+        stores: set[int] = set()
+        for op in spec.memory_op_facts:
+            if not op.subscript_block_ids:
+                return None
+            x = op.subscript_block_ids[0]
+            if x is None or x not in rows or op.subscript_strides[-1:] != (1,):
+                return None
+            if op.kind == "load" and op.subscript_slice_runs == (0, widths[rows[x]]):
+                loads.add(x)
+            elif op.kind == "store" and op.ndim == 1 and x not in stores:
+                stores.add(x)
+            else:
+                return None
+        if loads != stores or loads != rows.keys():
+            return None
+        if not _sibling_packet_bases(env, device_ir):
+            return None
+        vec = 8
+        host = device_ir.host_function
+        assert host is not None
+        with host:
+            for access in _memory_accesses(device_ir):
+                if access is None or not _reads_own_base(env, access[0]):
+                    return None
+                tensor, indices = access
+                if len(indices) == 2:
+                    width = _cute_tile_seed_vec_width_for_dtype(tensor.dtype)
+                    if not base_aligned_for_seed(
+                        env, tensor, 16
+                    ) or not _row_starts_aligned(env, tensor, 1, 0, width):
+                        return None
+                    vec = min(vec, width)
+        short, long = min(widths.values()), max(widths.values())
+        if (
+            vec <= 1
+            or short < vec * CuteSubwarpRowHeuristic.MIN_ROW_THREADS
+            or short > WARP_THREADS * vec
+            or long > CuteReductionTileHeuristic.WARP_ROWS_MAX_EXTENT
+        ):
+            return None
+        # Two 32-wide fp32 rows can both load x[i, lane*4:lane*4+4]
+        # on eight lanes. Beside a long row, keep its warp and instead
+        # unroll the short row's output: out[i:i+8] = sum(x[i:i+8, :], -1).
+        group = min(WARP_THREADS, short, long // vec)
+        target = CuteFlooredPacketRowHeuristic.MAX_CTA_THREADS
+        threads = min(CuteSubwarpRowHeuristic.ROWS_PER_CTA, target // group)
+        # Identical tile axes beside one reduction share thread_idx()[1].
+        # For distinct reductions the planner still charges their product.
+        if len(widths) > 1:
+            while group * threads ** len(rows) > MAX_THREADS_PER_BLOCK:
+                threads //= 2
+        if threads * group < WARP_THREADS:
+            return None
+        vectors = {r: min(vec, width // group) for r, width in widths.items()}
+        sizes = []
+        ctas = 0
+        packet = CuteFlooredPacketRowHeuristic.PACKET_BYTES // torch.float32.itemsize
+        for axis in spec.block_sizes:
+            x = axis.block_id
+            # Aim for 128 threads of 32 bytes, with at most one 32-byte
+            # fp32 output packet per thread. Long rows already fill that CTA.
+            count = min(packet, max(1, target * 2 * vec // (threads * widths[rows[x]])))
+            limits = axis._fragment(spec)
+            size = max(limits.low, threads * count)
+            if size > limits.high or size > threads * packet:
+                return None
+            sizes.append(size)
+            vectors[x] = size // threads
+            ctas += axis.size_hint // size
+        # Packing rows can leave only a handful of CTAs. Require the
+        # work of eight one-warp CTAs per SM, counting all warps: e.g.
+        # block=(32,4,1) needs half as many CTAs as block=(8,8,1).
+        warps = ctas * (threads * group // WARP_THREADS)
+        if warps < CuteFlooredPacketRowHeuristic.MIN_CTAS_PER_SM * spec.num_sm:
+            return None
+        seed = Config(
+            block_sizes=sizes,
+            num_threads=[
+                group if s.block_id in widths else threads for s in spec.num_threads
+            ],
+            cute_vector_widths=_seq_config_list(spec.cute_vector_widths, vectors),
+            reduction_loops=[
+                None
+                if widths[s.block_id] <= WARP_THREADS * vec
+                else min(widths[s.block_id], MAX_THREADS_PER_BLOCK)
+                for s in spec.reduction_loops
+            ],
+        )
+        return spec.normalized_config(seed)
+
+
+def sibling_grids_defaults(bound: BoundKernel[Any]) -> list[Config]:
+    """The tiles of an unsearched list of loops, each with a grid of its own,
+    as configs, best first.
+
+    The default config divides one budget among all tiles of the kernel. But
+    the loops of a list use the same threads. Two LayerNorms in one launch,
+
+        for i in hl.tile(m): a[i, :] = layer_norm(x[i, :])
+        for j in hl.tile(n): b[j, :] = layer_norm(y[j, :])
+
+    become
+
+        if pid < split:
+            row = 16 * pid + thread_idx()[1]
+        else:
+            row = 16 * (pid - split) + thread_idx()[1]
+
+    With rows of 256 values both keep the 16 rows per CTA that one alone has.
+    The product counts 16 * 16 threads, so they sweep a row in
+    ``range(0, 256, 8)``, not in ``range(0, 256, 64)``. With rows of 64
+    values the tile falls from 32 rows to 2 in a list of five, and to 1 in a
+    list of sixteen: ``block=(64, 1, 1)`` starts 64 threads for one value
+    each. Three loops over ``[m, 2]`` get tiles of 16 x 2, one alone 32 x 2:
+    twice the CTAs of 32 threads, though 64 of these fill an SM's threads
+    and it holds only 32.
+    """
+    assert bound.host_function is not None
+    env, device_ir = bound.env, bound.host_function.device_ir
+    spec = env.config_spec
+    grids = device_ir.grid_block_ids
+    extents = {tile.block_id: tile.size_hint for tile in spec.block_sizes}
+    if (
+        len(grids) < 2
+        or not env.settings.static_shapes
+        or spec.compiler_default_config is not None
+        or env.settings.disable_autotuner_heuristics
+        or env.settings.autotune_config_overrides
+        or env.process_group_name is not None
+        or {block for grid in grids for block in grid} != set(extents)
+        or not same_in_any_tile(bound)
+    ):
+        return []
+    reference = spec.autotune_reference_config()
+    if spec.pointwise_facts:
+        candidates = _sibling_tiles(reference, grids, extents)
+    elif CuteSiblingGridRowsHeuristic.is_eligible(env, device_ir):
+        candidates = _sibling_rows(spec, grids, extents)
+    else:
+        return []
+    configs = []
+    for values in candidates:
+        try:
+            config = spec.normalized_config(reference.config | values)
+        except InvalidConfig:
+            continue
+        # ``hl.register_block_size(16, 64)`` allows no tile of 256.
+        if all(config.get(key) == value for key, value in values.items()) and all(
+            size <= tile.max_size
+            for size, tile in zip(config.block_sizes, spec.block_sizes, strict=True)
+        ):
+            configs.append(config)
+    return configs
+
+
+# The rows of a tile of ``_sibling_tiles`` where the inner axis has room for
+# the other threads. The threads of a CTA are numbered along the rows first:
+# a warp of ``block=(32, 32, 1)`` reads one value from each of 32 rows, a warp
+# of ``block=(8, 32, 1)`` four neighbors from each of eight. In 17 stacks of
+# planes on a B200 (9 to 64 planes of 60 x 512 to 2,048 x 2,048 values) eight
+# rows are at most 27% off the best of 1 to 32 rows. The default of 32 x 32
+# takes 1.1 to 4.8 times as long, and one row, the best for contiguous
+# inputs, up to twice as long where the inputs are transposed.
+SIBLING_TILE_ROWS = 8
+
+
+def _sibling_tiles(
+    reference: Config, grids: Sequence[Sequence[int]], extents: dict[int, int]
+) -> list[dict[str, object]]:
+    """Give pointwise loops the 256 threads that 16 x 16 have in a list.
+
+    Loops that agree on a tile get 8 x 32, or 128 x 2 and 4 x 64 where an
+    axis is short, and flat loops 256. By default the planes of a stack share
+    the 32 x 32 of a single grid, and three loops over ``[m, 2]`` get 16 x 2.
+    The flat loops of an optimizer step get 32: ``block=(32, 1, 1)`` fills
+    half of the threads of an SM, which holds 32 CTAs.
+
+    Loops that do not agree share a thread block that suits none of them
+    best. They keep 16 per axis, and fill the threads which that leaves idle
+    if all of them are narrow.
+    """
+    cta = generic_block_size_default(3, 1) ** 2
+    tiles = [_plane_tile([extents[block] for block in grid], cta) for grid in grids]
+    sizes: dict[int, int] = {}
+    if len(set(tiles)) == 1 and all(
+        # Not so for ``block_size=[rows, columns]`` beside ``[columns, rows]``.
+        sizes.setdefault(block, size) == size
+        for grid, tile in zip(grids, tiles, strict=True)
+        for block, size in zip(grid, tile, strict=True)
+    ):
+        return [{"block_sizes": [sizes[block] for block in extents]}]
+    sizes = dict(zip(extents, reference.block_sizes, strict=True))
+    used = [
+        [min(sizes[block], next_power_of_2(extents[block])) for block in grid]
+        for grid in grids
+    ]
+    # The thread block of the launch: the most that a tile needs per axis.
+    threads = [max(axis) for axis in zip_longest(*used, fillvalue=1)]
+    spare = cta // math.prod(threads)
+    if spare <= 1:
+        return []
+    axis = threads.index(max(threads))
+    for grid in grids:
+        if axis < len(grid):
+            most = next_power_of_2(extents[grid[axis]])
+            sizes[grid[axis]] = min(threads[axis] * spare, most)
+    return [{"block_sizes": list(sizes.values())}]
+
+
+def _plane_tile(extents: Sequence[int], threads: int) -> tuple[int, ...]:
+    """A tile of ``threads`` elements with ``SIBLING_TILE_ROWS`` rows, more
+    where the inner axis is short, fewer where the rows are."""
+    *outer, inner = map(next_power_of_2, extents)
+    x = min(inner, threads // SIBLING_TILE_ROWS)
+    left = threads // x
+    tile = []
+    for extent in reversed(outer):
+        tile.append(min(left, extent))
+        left //= tile[-1]
+    return (*reversed(tile), min(inner, x * left))
+
+
+# The values of a row that a thread of ``_sibling_rows`` takes, where there
+# are enough. A CTA costs about as much to start as four steps of its loop,
+# so with four or fewer much of the time goes to the starts. With sixteen,
+# rows of up to 256 values have fewer lanes than a warp, and the rows that a
+# norm reads again in its second sweep take twice the L1. Over 26 lists on a
+# B200 (a LayerNorm of bf16 and a sum of squares of fp32, 2,048 to 262,144
+# rows of 32 to 4,096 values) eight steps are 5% off the best scalar layout
+# in the mean and 27% at worst, four 25% and 110%, sixteen 8% and 44%.
+SIBLING_ROW_STEPS = 8
+
+# The rows that a thread of ``_sibling_rows`` adds for ``x[:, tile].sum(0)``,
+# where the neighbors of a value are in the tile. Of 32 rows, two threads for
+# each of 64 columns take 16 each, ``block=(2, 64, 1)``: a warp reads 16
+# neighbors from each of two rows. The reference shrinks the tile with every
+# loop of a list, down to one column: 16 sums over ``[8, 65536]`` start a
+# million CTAs, ``block=(8, 1, 1)``, and take 543 us on a B200, where one
+# launch each takes 32 and ``block=(128, 1, 1)`` 6.5. Over 40 lists (sums and
+# variances of 8 to 2,048 rows, over an outer or a middle axis) the layout is
+# 4% off the best of 1 to 16 threads for each of 16 to 256 columns in the
+# mean and 26% at worst.
+SIBLING_COLUMN_ROWS = 16
+
+
+def _sibling_rows(
+    spec: ConfigSpec, grids: Sequence[Sequence[int]], extents: dict[int, int]
+) -> list[dict[str, object]]:
+    """Share the values of all rows out among the threads that the device
+    holds, up to ``SIBLING_ROW_STEPS`` for each. The CTAs have the size that
+    the packets of a sibling row have.
+
+    Of ``x[:, tile].sum(0)`` a thread adds ``SIBLING_COLUMN_ROWS`` rows, so
+    that the tile has many neighbors."""
+    paths = spec.cute_tile_loop_path_reductions
+    if (
+        len(spec.reduction_loops) != 1
+        # Each grid has its own tiles, on the thread axes that the
+        # reduction leaves.
+        or sum(map(len, grids)) != len(extents)
+        or any(paths.get((tuple(g),)) != spec.reduction_block_ids for g in grids)
+    ):
+        return []
+    (loop,) = spec.reduction_loops
+    row = next_power_of_2(loop.size_hint)
+    most = cast("int", spec.max_reduction_threads)
+    if row > most * SIBLING_ROW_STEPS:
+        # The reference already gives a row all threads of a CTA, and each
+        # several neighbors at once.
+        return []
+    rows = sum(math.prod(extents[block] for block in grid) for grid in grids)
+    # ``x[:, tile]`` has strides (n, 1), ``x[tile, :]`` too.
+    across, along = (
+        any(
+            any((b is None) == whole and s == 1 for b, s in dims)
+            and any((b is None) != whole and s > 1 for b, s in dims)
+            for op in spec.memory_op_facts
+            for dims in [
+                list(zip(op.subscript_block_ids, op.subscript_strides, strict=True))
+            ]
+        )
+        for whole in (False, True)
+    )
+    # A rolled loop takes at least eight values of the row at once.
+    lanes = min(row, 8)
+    if not across:
+        device = spec.num_sm * DEFAULT_RESIDENT_THREADS_PER_SM
+        steps = min(SIBLING_ROW_STEPS, next_power_of_2(-(-rows * row // device)))
+        lanes = min(row, max(lanes, row // steps), most)
+    elif rows < 8 * spec.num_sm:
+        # A column takes at least row / 8 steps here, however few there are.
+        # Below about 1,000 columns on a B200 the many lanes of the reference
+        # are faster: two sums over ``[2048, 64]`` take 3.6 us, not 13.6.
+        return []
+    threads = lanes
+    if across and not along:
+        # A warp reads one row where the tile has 32 neighbors for it.
+        narrow = max(extents[grid[-1]] for grid in grids) < WARP_THREADS
+        threads = min(lanes, max(2 if narrow else 1, row // SIBLING_COLUMN_ROWS))
+    tiles: dict[int, int] = {}
+    for grid in grids:
+        left = max(1, CuteFlooredPacketRowHeuristic.MAX_CTA_THREADS // threads)
+        for block in reversed(grid):
+            tiles[block] = min(left, next_power_of_2(extents[block]))
+            left //= tiles[block]
+    sizes = [tiles[block] for block in extents]
+    values: dict[str, object] = {"block_sizes": sizes, "reduction_loops": [lanes]}
+    # Zero is a thread for each value that the row's loop takes at once.
+    own = threads if threads < lanes else 0
+    counts = {"num_threads": [tiles.get(n.block_id, own) for n in spec.num_threads]}
+    if own:
+        values |= counts
+    if lanes < row:
+        return [values]
+    # Without a loop the row stays in registers from sweep to sweep. That
+    # takes threads that the tiles do not use, and the budget counts those of
+    # all grids once only where each grid spells out the same.
+    return [values | {"reduction_loops": [None]} | counts, values]
 
 
 def row_packet_seed_configs(
