@@ -132,6 +132,16 @@ def _is_tensor_metadata_read(node: ast.Attribute) -> bool:
     return isinstance(node.value._type_info, TensorType)
 
 
+_NAMELESS_NODES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.boolop,
+    ast.cmpop,
+    ast.operator,
+    ast.unaryop,
+)
+
+
 # TODO(oulgen): This visitor is extremely primitive, does not consider alpha renaming or scopes
 class _ReadWriteVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
@@ -145,6 +155,21 @@ class _ReadWriteVisitor(ast.NodeVisitor):
             set(),
             collections.Counter(),
         )
+
+    def generic_visit(self, node: ast.AST) -> None:
+        # Passes ask for the names of a statement many times: skip the nodes
+        # that hold none (contexts, operators, constants).
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                if not isinstance(value, _NAMELESS_NODES):
+                    self.visit(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST) and not isinstance(
+                        item, _NAMELESS_NODES
+                    ):
+                        self.visit(item)
 
     def _update(self, name: str, ctx: ast.expr_context) -> None:
         if isinstance(ctx, ast.Load):
