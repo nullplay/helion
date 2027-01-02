@@ -63,6 +63,7 @@ from . import config
 from .choices import OrderedFusion
 from .choices import ProducerOrder
 from .choices import is_split
+from .choices import loop_term
 from .choices import save_unfused_reindexes
 from .codegen.kernel import cast_of_sum
 from .codegen.kernel import ends_with_others
@@ -74,11 +75,11 @@ from .codegen.scheduling import with_merged_loops
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .mix_order import in_order
 from .mix_order import join_sums_over_x
-from .mix_order import loop_term
 from .mix_order import sums_over_x
 from .refusals import Refusals
 from .support import MIX_ORDER_FINISHES
 from .support import mix_order_split
+from .support import splits_evenly
 from .support import splits_partials_sum
 from .support import uses_fast_math
 
@@ -500,6 +501,14 @@ MIN_SAVED_IN_LOOP = 28 * 2**20
 # that save 1.9 to 2.0 bytes a value ran at 0.76x to 0.84x, and the eight that save 3.7
 # to 11.8 at 1.00x to 1.80x. Longer rows need no such limit: eight programs that save
 # less than 3 run at 1.06x to 1.29x.
+# Where no split divides x, a loop over rows shorter than that has to save as much for
+# each sum over x, and MIN_SAVED_IN_LOOP on top. The backward of a LayerNorm over bf16 rows
+# has two such sums and saves 4 bytes a value: seven sizes with 80 to 112 values a row ran
+# at 0.85x to 1.15x in the loop. That of an RMSNorm has one and saves as much. For 169343
+# rows of 72 values it took 34 us in the loop and 27 in kernels of their own, for 524309 of
+# 80 68 and 80. Of 54 timed programs with such rows, the 24 that save enough ran at 1.11x to
+# 1.73x in the loop, 1.35x in the geometric mean, and the 30 others at 0.83x to 1.50x, 1.07x
+# (GB300, full searches).
 SHORT_ROW = 128
 MIN_SAVED_A_VALUE = 3
 
@@ -512,17 +521,27 @@ class _Cost(NamedTuple):
     """Of some kernels of a plan. To be counted before their nodes fuse again."""
 
     traffic: Traffic
-    # How many values their loops that also sum over x take in rows of up to SHORT_ROW
+    # How many values their loops that also sum over x take in rows of up to SHORT_ROW,
+    # and in shorter ones, where no split divides x, once for each of these sums
     values: int
+    # How many loops of the latter kind there are
+    uneven: int
 
     @classmethod
     def of(cls, kernels: Sequence[BaseSchedulerNode]) -> _Cost:
-        sizes = [
-            map(_hint, MixOrderReduction.get_numel_rnumel(loop.node1))
-            for loop in _loops(kernels)
-        ]
-        values = sum(x * r for x, r in sizes if r <= SHORT_ROW)
-        return cls(sum(_launches(kernels), Traffic()), values)
+        values = uneven = 0
+        for loop in _loops(kernels):
+            x, r = map(_hint, MixOrderReduction.get_numel_rnumel(loop.node1))
+            if r > SHORT_ROW:
+                continue
+            device = cast("torch.device", loop.get_device())
+            if r == SHORT_ROW or splits_evenly(x, device):
+                values += x * r
+                continue
+            sums = sum(node.is_reduction() for node in loop.node2.get_nodes())
+            values += x * r * sums
+            uneven += 1
+        return cls(sum(_launches(kernels), Traffic()), values, uneven)
 
     def pays(self, old: _Cost) -> bool:
         """Whether these kernels save enough in place of the `old` ones for the loop that
@@ -533,7 +552,9 @@ class _Cost(NamedTuple):
         found = self.traffic.in_place_of(old.traffic)
         price = MIN_SAVED_IN_LOOP
         if config.backend == "cute":
-            price = max(price, MIN_SAVED_A_VALUE * (self.values - old.values))
+            by_value = MIN_SAVED_A_VALUE * (self.values - old.values)
+            another = self.uneven > old.uneven
+            price = price + by_value if another else max(price, by_value)
         return (
             old.traffic.num_bytes - found.num_bytes >= price
             and found.launches <= old.traffic.launches

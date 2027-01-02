@@ -34,6 +34,7 @@ from torch.utils._ordered_set import OrderedSet
 from . import config
 from .choices import HelionChoices
 from .choices import is_split
+from .choices import loop_term
 from .support import MIX_ORDER_PLAN
 
 if TYPE_CHECKING:
@@ -73,24 +74,6 @@ def sums_over_x(nodes: Iterable[BaseSchedulerNode]) -> list[SchedulerNode]:
         and cast("ComputedBuffer", node.node).get_reduction_type() == "sum"
         and tuple(reversed(MixOrderReduction.get_numel_rnumel(node))) in rows
     ]
-
-
-def loop_term(node: SchedulerNode) -> SchedulerNode:
-    """What the loop over [x, r] runs for `node`, a reduction over x: the pointwise
-    node that SIMDScheduling._codegen_mix_order_reduction() makes of it."""
-    term = copy.copy(node)
-    term.node = copy.copy(node.node)
-    term.cancel_reduction_split()
-    # What the node waits for without a load, such as a write in place.
-    waits = OrderedSet(
-        dep for dep in node.read_writes.reads if not isinstance(dep, MemoryDep)
-    )
-    term.set_read_writes(term.read_writes.with_read(waits))
-    # In a body of its own, as the next step changes it in place.
-    term.apply_new_loop_order(range(len(term.get_ranges()[0])))
-    term.extract_pw_from_reduction()
-    term.swap_pw_red_dimension()
-    return term
 
 
 def _accesses(deps: Iterable[Dep]) -> set[Dep]:
