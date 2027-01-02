@@ -104,8 +104,8 @@ class CuteAtomicAddSlotsHeuristic(AutotunerHeuristic):
     Without a search a kernel of one such add runs in this layout without the registers,
     with fewer rows for each thread where it has few of them (``unsearched_config``), and
     with the threads of a warp along the last axis of the values (``_lay_out``). One of a
-    type of 4 or 8 bytes does so only in the loop above, with ``rows`` ahead of ``cols``
-    (``_has_rows_first``).
+    type of 4 or 8 bytes does so only with the loop over ``rows`` ahead of the one over
+    ``cols``, or around it (``_has_rows_first``).
     """
 
     name = "cute_atomic_add_slots"
@@ -577,8 +577,9 @@ def _is_one_add(device_ir: DeviceIR, adds: Mapping[torch.fx.Node, _Add]) -> bool
             for cols in hl.tile(x.size(1)):
                 hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
 
-    a thread would wait for one ``ids[rows]`` after another: a kernel of fp32 took 554 us
-    so on a GB300, and 133 in the reference config. And around ``torch.floor(place)`` in
+    each element would have a lookup and an add of its own, as nothing tells the packets
+    that these have one row: 102,000 rows of 256 columns of fp32 into 14 took 318 us so on a
+    B200, and 83 in the reference config. And around ``torch.floor(place)`` in
     ``ids[rows]``'s place, the adds of bf16 would leave one by one. So each index comes from
     the block's own tile, those of the values as well (``x[others[rows], cols]``).
 
@@ -689,35 +690,42 @@ def _no_axis_has_one_thread(
 
 
 def _has_rows_first(device_ir: DeviceIR, add: _Add) -> bool:
-    """Whether the block's tile has the looked-up rows ahead of the values' last axis::
+    """Whether the looked-up rows come ahead of the last axis of the values, in the same tile
+    or in a loop around it::
 
         for rows, cols in hl.tile([x.size(0), x.size(1)]):
             hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
 
-    Here a warp of the reference config adds one element to each of 32 rows, as its threads
-    count the first axis of the tile. With ``cols`` first or as a slice they count ``cols``,
-    and the warp adds neighbors of one row already. A type of 4 or 8 bytes gains less from
-    this layout then, and hardly anything where many rows go to a few rows of the table.
-    60,000 rows of 500 columns of fp32 into 2,000, in us on a B200::
+        for rows in hl.tile(x.size(0)):
+            row = ids[rows]
+            for cols in hl.tile(x.size(1)):
+                hl.atomic_add(table, [row, cols], x[rows, cols])
+
+    In the first loop a warp of the reference config adds one element to each of 32 rows, as
+    its threads count the first axis of the tile. With ``cols`` ahead of ``rows`` they count
+    ``cols``, and the warp adds neighbors of one row already. A type of 4 or 8 bytes gains
+    less from this layout then, and hardly anything where many rows go to a few rows of the
+    table. 60,000 rows of 500 columns of fp32 into 2,000, in us on a B200::
 
                                       rows first  columns first  this layout
         random ids                           203            109           32
         ids of 16 rows, 60% of one         14281            457          566
 
-    Nor does an inner loop over ``cols`` count, though many of those would gain. The unroll
-    can't move the loads of ``x`` out of that loop, so a thread waits for the values of one
-    row after another: 60,000 rows of 12 columns of fp64 take 10.8 us in this layout on a
-    B200, and 6.7 in the reference config.
+    A slice in place of ``cols`` keeps the reference config, too. 48 random kernels with one
+    ran 1.24x as fast in this layout on a GB300, but 11 of their 144 cases were below 0.85x,
+    against 3 of 216 with an inner loop.
 
     bf16 and fp16 gain in any of these forms, as their packets replace loops that swap
     (``_is_one_add``)."""
     paths = tile_loop_paths(device_ir, device_ir.graphs)
-    if len(paths) != 1 or len(paths[0]) != 1:
+    if len(paths) != 1:
         return False
-    ((tile,),) = paths
+    blocks = [block for loop in paths[0] for block in loop]
     # (In ``table[ids[rows], others[:, :], cols]`` with one row of ``others`` the second
     # slice is looked up, too, and no tile.)
-    return add.columns in tile and add.rows.issubset(tile[: tile.index(add.columns)])
+    return add.columns in blocks and add.rows.issubset(
+        blocks[: blocks.index(add.columns)]
+    )
 
 
 def _blocks_of_the_launch(spec: ConfigSpec, layout: dict[str, object]) -> int:

@@ -94,6 +94,28 @@ def _add_rows_in_a_loop(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_of_a_grid_in_a_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for a, b in hl.tile([x.size(0), x.size(1)]):
+        target = ids[a, b]
+        for cols in hl.tile(x.size(2)):
+            hl.atomic_add(table, [target, cols], x[a, b, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_with_planes_in_a_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        target = ids[rows]
+        for planes, cols in hl.tile([x.size(1), x.size(2)]):
+            hl.atomic_add(table, [target, planes, cols], x[rows, planes, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _one_row_at_a_time(
     ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
 ) -> torch.Tensor:
@@ -659,6 +681,18 @@ def test_a_thread_that_walks_the_columns_of_a_row_holds_nothing() -> None:
     assert "cute.arch.atomic_add(" in code
 
 
+def test_an_inner_loop_of_one_trip_stays_for_the_slots() -> None:
+    # Around the rows of a thread its 16 columns would be copies of the add with nine sums
+    # each: 288 registers, where a thread has 255.
+    config = {"block_sizes": [32, 16], "num_threads": [2, 1], "cute_lane_unroll": 4}
+    args = _args(4096, 12)
+    code = _code(_add_rows_in_a_loop, args, **config, cute_atomic_add_slots=8)
+    plain = _code(_add_rows_in_a_loop, args, **config)
+    for inside, text in ((True, code), (False, plain)):
+        ahead, _loop, _behind = text.partition("for tile_offset_1 in range(")
+        assert ("for lane_0_blk in " in ahead) == inside
+
+
 def test_an_unrolled_loop_that_starts_at_one_keeps_single_adds() -> None:
     # Its index would take the last copy of the add past its slots. (No pass puts an
     # atomic add into such a loop so far.)
@@ -1124,6 +1158,50 @@ def _untuned(
             "_cute_red_add_bf16_vec(",
             id="inner_loop",
         ),
+        # A type of 4 or 8 bytes, too, if the loop over the rows is around the columns.
+        pytest.param(
+            _add_rows_in_a_loop,
+            _args(4096, 12),
+            {
+                "block_sizes": [16, 16],
+                "num_threads": [8, 4],
+                "cute_vector_widths": [1, 4],
+                "cute_lane_unroll": 2,
+            },
+            "_cute_red_add_f32_vec(",
+            id="inner_loop_of_fp32",
+        ),
+        pytest.param(
+            _add_rows_of_a_grid_in_a_loop,
+            (
+                torch.zeros(300, 70, dtype=torch.int64),
+                torch.zeros(300, 70, 64, dtype=torch.int64),
+                torch.zeros(11, 64, dtype=torch.int64),
+            ),
+            {
+                "block_sizes": [1, 16, 64],
+                "num_threads": [1, 1, 64],
+                "cute_lane_unroll": 4,
+            },
+            "cute.arch.atomic_add(",
+            id="rows_over_two_axes",
+        ),
+        pytest.param(
+            _add_rows_with_planes_in_a_loop,
+            (
+                torch.zeros(5000, dtype=torch.int64),
+                torch.zeros(5000, 3, 24),
+                torch.zeros(70, 3, 24),
+            ),
+            {
+                "block_sizes": [8, 4, 32],
+                "num_threads": [1, 4, 8],
+                "cute_vector_widths": [1, 1, 4],
+                "cute_lane_unroll": 4,
+            },
+            "_cute_red_add_f32_vec(",
+            id="planes_inside",
+        ),
         # The rows are the outer loop of a thread, as the lanes of a packet are its inner.
         pytest.param(
             _add_rows_of_columns,
@@ -1307,8 +1385,8 @@ _BF16 = {"dtype": torch.bfloat16}
         pytest.param(
             _add_twice, (*_args(4096, 64), torch.zeros(100, 64)), id="two_tables"
         ),
-        # The lanes of an inner loop compute the row for each element: a thread would wait
-        # for one lookup after another, and a packet would leave element by element.
+        # The lanes of an inner loop compute the row for each element, so a packet would
+        # leave element by element.
         pytest.param(
             _look_up_in_the_inner_loop, _args(4096, 64, **_BF16), id="a_lookup_inside"
         ),
@@ -1372,8 +1450,6 @@ _BF16 = {"dtype": torch.bfloat16}
             (torch.zeros(4096, dtype=torch.int64), torch.zeros(100, dtype=torch.int32)),
             id="a_count",
         ),
-        # A thread would wait for the values of one row after another.
-        pytest.param(_add_rows_in_a_loop, _args(4096, 64), id="an_inner_loop"),
         # The slice of ``others`` is no tile.
         pytest.param(
             _add_at_two_tensors,
@@ -1429,6 +1505,19 @@ def test_untuned_kernels_that_keep_the_reference_config(
     kernel: helion.Kernel, args: tuple[object, ...]
 ) -> None:
     assert _untuned(kernel, args) is None
+
+
+def test_the_rows_of_an_inner_loop_are_loaded_together() -> None:
+    untuned = _untuned(_add_rows_in_a_loop, _args(4096, 12))
+    assert untuned is not None
+    code = untuned[1]
+    # The loop over the one tile of 12 columns is around both rows of a thread, whose
+    # packets are loaded ahead of the first add.
+    _ahead, _loop, rows = code.partition("for tile_offset_1 in range(")
+    loads, adds = rows.split("    for lane_0 in cutlass.range_constexpr(2):\n")[1:]
+    assert "_tile_unroll_vec_1_0 = cute.arch.load(x.iterator" in loads
+    assert "_cute_red_add_f32_vec(" in adds
+    assert "cute.arch.load(" not in adds
 
 
 def test_indices_of_64_bits_keep_the_reference_config() -> None:
@@ -1552,7 +1641,12 @@ class TestCuteAtomicAddSlots(TestCase):
 
     def test_untuned(self) -> None:
         ids = _ids(5003, 40)
-        cases = [(_add_rows, torch.float32, 100), (_add_rows, torch.int64, 70)]
+        cases = [
+            (_add_rows, torch.float32, 100),
+            (_add_rows, torch.int64, 70),
+            (_add_rows_in_a_loop, torch.float32, 12),
+            (_add_rows_in_a_loop, torch.int64, 70),
+        ]
         if torch.cuda.get_device_capability() >= (9, 0):
             # (PTX has adds of bf16 and fp16 from sm_90 on.)
             cases += [

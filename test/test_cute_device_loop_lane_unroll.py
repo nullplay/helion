@@ -8,6 +8,7 @@ from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_chunked_rows import row_shift
 from helion._testing.nvfp4_gemv_args import nvfp4_gemv_args
+import helion.language as hl
 
 _nvfp4_gemv_fp4in_body = import_example("nvfp4_gemv")._nvfp4_gemv_fp4in_body
 
@@ -40,6 +41,36 @@ def test_device_loop_lane_loop_unrolls_loads_first(unroll: int) -> None:
         assert f"for lane_1_blk in range({8 // unroll}):" in source
     kernel(*args)
     torch.testing.assert_close(args[4].float(), expected.float(), rtol=0, atol=0)
+
+
+def _add_remainders_of_columns(
+    x: torch.Tensor, out: torch.Tensor, of_a_number: torch.Tensor
+) -> None:
+    for rows in hl.tile(x.size(0)):
+        for cols in hl.tile(x.size(1)):
+            column = cols.index[None, :] - 5
+            out[rows, cols] = x[rows, cols] + torch.fmod(column.float(), 4.0)
+            of_a_number[rows, cols] = x[rows, cols] / column
+
+
+def test_the_index_of_an_inner_loop_of_one_trip_stays_a_value_of_the_device() -> None:
+    """The unroll takes the loop over the columns out of the one over a thread's rows.
+    With its counter a constant, and one thread for all columns, the DSL would compute
+    with ``cols.index`` in Python: ``torch.fmod(-5.0, 4.0)`` would be 3, and a division
+    by zero an error."""
+    x = torch.randn(64, 12, device=DEVICE)
+    args = (x, torch.zeros_like(x), torch.zeros_like(x))
+    config = helion.Config(block_sizes=[32, 16], num_threads=[8, 1], cute_lane_unroll=4)
+    kernel = helion.kernel(
+        _add_remainders_of_columns, backend="cute", static_shapes=True, config=config
+    )
+    code = kernel.bind(args).to_code(config)
+    assert code.index("for tile_offset_1 in range(") < code.index("for lane_0")
+    assert "_lane_unroll_loads_" in code
+    kernel(*args)
+    column = torch.arange(12, device=DEVICE) - 5
+    assert torch.equal(args[1], x + torch.fmod(column.float(), 4.0))
+    torch.testing.assert_close(args[2], x / column)
 
 
 @pytest.mark.parametrize("hint", [None, "streaming"])

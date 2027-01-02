@@ -1730,6 +1730,11 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         guarded_packets=GuardedPackets(s.ctx.tensor_arg_names, s.ctx.rename_groups)
         if s.knob_unroll > 1 and _guarded_packets_lead(s)
         else None,
+        # They stay for the lane jam and for the slots of a thread's atomic adds.
+        one_trip_loops_stay=bool(
+            s.ctx.config.get("cute_grid_lane_jam")
+            or s.ctx.config.get("cute_atomic_add_slots")
+        ),
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none

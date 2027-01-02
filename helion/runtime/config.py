@@ -748,7 +748,10 @@ class Config(Mapping[str, object]):
                 looped reductions whose chunk spans more than one vector per
                 thread and of persistent reduction rows their threads do not
                 cover; kernels where no loop takes it generate exactly the
-                knob-off code. For a row of static length that the kernel scans
+                knob-off code. An inner tile loop that one tile covers goes
+                around such a lane loop if its loads can move then, unless the
+                threads of the block work together in the lane loop, as for a
+                sum, or cute_grid_lane_jam or cute_atomic_add_slots is set. For a row of static length that the kernel scans
                 (``torch.cumsum(x[r, :], dim=1)``) with a vector width above 1,
                 it is the number of vectors that a thread holds in one round of
                 the scan, of up to 32 elements: the thread scans them in its

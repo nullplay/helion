@@ -7,7 +7,8 @@ the loads read them, not in the iteration order of a set of their names, which
 string hashing changes from one process to the next.  And a load stays where it
 is when it reads an index that a branch, or an earlier lane, has changed: until
 the last rename the two values of the index have names of their own
-(``rename_groups``)."""
+(``rename_groups``).  The loads of an inner loop of one trip move, too: that loop goes
+around the lane loop."""
 
 from __future__ import annotations
 
@@ -202,3 +203,136 @@ for lane_0 in range(4):
         [loop], 4, lambda name: name, rename_groups={"at_1": "at"}
     )
     assert fired is not (moved and trips == 2)
+
+
+def _rows_with_a_loop(header: str, lanes: int = 1) -> ast.For:
+    """A lane loop over rows that adds the packets of a row in an inner loop."""
+    words = "ir.VectorType.get([4], cutlass.Uint32.mlir_type)"
+    source = f"""
+for lane_0 in range(4):
+    row = (ids + lane_0).load()
+    for tile_offset_1 in {header}:
+        for lane_1 in range({lanes}):
+            base = tile_offset_1 + lane_1
+            packet = cute.arch.load(x.iterator + lane_0 * 12 + base, {words})
+            (table + row * 12 + base).store(packet)
+"""
+    (loop,) = ast.parse(source).body
+    assert isinstance(loop, ast.For)
+    setattr(loop, HELION_LANE_LOOP_VAR_ATTR, "lane_0")
+    setattr(loop.body[-1].body[0], HELION_LANE_LOOP_VAR_ATTR, "lane_1")  # type: ignore[attr-defined]
+    return loop
+
+
+def _unrolled(loop: ast.For, **options: object) -> str:
+    """The code of ``loop`` with ``cute_lane_unroll=4``."""
+    body, _fired = unroll_lane_loads([loop], 4, lambda name: name, **options)  # type: ignore[arg-type]
+    return "\n".join(map(ast.unparse, body))
+
+
+@pytest.mark.parametrize(
+    ("header", "moves"),
+    [
+        ("range(0, 12, 16)", True),
+        ("range(4, 12, 8)", True),
+        ("range(cutlass.Int32(0), cutlass.Int32(12), cutlass.Int32(SIZE))", True),
+        # Two tiles, a length that only the launch knows, no tile at all, and a call that
+        # is no conversion.
+        ("range(0, 12, 8)", False),
+        ("range(0, columns, 16)", False),
+        ("range(12, 12, 16)", False),
+        ("range(0, operator.neg(1), 16)", False),
+    ],
+)
+def test_the_loads_of_an_inner_loop_of_one_trip_move(header: str, moves: bool) -> None:
+    code = _unrolled(_rows_with_a_loop(header), constexpr_values={"SIZE": 16})
+    assert code.count(f"for tile_offset_1 in {header}:") == 1
+    # The counter stays one of the kernel, which the DSL does not compute with itself.
+    assert "tile_offset_1 = " not in code
+    assert code.startswith("for tile_offset_1 in ") == moves
+    loads, adds = code.rsplit("for lane_0 in ", 1)
+    assert "packet = cute.arch.load(" in (loads if moves else adds)
+    assert ("packet = _lane_unroll_loads_1[" in adds) == moves
+
+
+@pytest.mark.parametrize("behind", ["a_store", "a_guard"])
+def test_an_inner_loop_whose_loads_stay_keeps_its_place(behind: str) -> None:
+    # Around the lane loop it would only be other code for the passes behind this one.
+    def rows() -> ast.For:
+        loop = _rows_with_a_loop("range(0, 12, 16)")
+        packets = loop.body[-1].body[0]  # type: ignore[attr-defined]
+        if behind == "a_store":
+            loop.body.insert(1, *ast.parse("(out + lane_0).store(row)").body)
+        else:
+            guarded = ast.parse("if base < limit:\n    pass").body[0]
+            assert isinstance(guarded, ast.If)
+            guarded.body = packets.body[1:]
+            packets.body[1:] = [guarded]
+        return loop
+
+    code = _unrolled(rows())
+    assert code == _unrolled(rows(), one_trip_loops_stay=True)
+    assert "    row = _lane_unroll_loads_0[" in code
+
+
+@pytest.mark.parametrize(("packets", "rows"), [(8, 2), (16, 4)])
+def test_a_thread_holds_sixteen_packets_of_an_inner_loop(
+    packets: int, rows: int
+) -> None:
+    # Two rows of 8 leave together.  Two of 16 would be too many, so that loop stays, and
+    # only the lookups of four rows go first.
+    code = _unrolled(_rows_with_a_loop("range(0, 12, 16)", lanes=packets))
+    assert f"in cutlass.range_constexpr({rows}):" in code
+    assert code.startswith("for tile_offset_1 in range(0, 12, 16):") == (packets == 8)
+    assert ("packet = _lane_unroll_loads_1[" in code) == (packets == 8)
+    assert "row = _lane_unroll_loads_0[" in code
+
+
+def test_the_lane_jam_gets_the_inner_loops_of_one_trip() -> None:
+    # It takes a lane loop only if the unroll leaves it.
+    loop = _rows_with_a_loop("range(0, 12, 16)")
+    (row, inner) = loop.body
+    loop.body = [inner]
+    (body,), fired = unroll_lane_loads(
+        [loop], 4, lambda name: name, one_trip_loops_stay=True
+    )
+    assert not fired
+    assert body is loop
+    loop.body = [row, inner]
+    code = _unrolled(loop, one_trip_loops_stay=True)
+    assert code.startswith("_lane_unroll_loads_0 = []")
+    assert "packet = cute.arch.load(" in code
+
+
+@pytest.mark.parametrize(
+    ("statement", "moves"),
+    [
+        ("cute.arch.atomic_add(table + cute.crd2idx((row, 0), layout), base)", True),
+        ("_cute_store_u32_vec(table + row, packet)", True),
+        ("total = _cute_grouped_reduce_warp(base, 'sum', 0, lane, 32)", False),
+        ("total = cute.arch.warp_reduction_sum(base, 32)", False),
+        ("cute.arch.sync_threads()", False),
+        ("helper(packet)", False),
+    ],
+)
+def test_an_inner_loop_stays_where_threads_work_together(
+    statement: str, moves: bool
+) -> None:
+    # Each copy of a row would hold a copy of the sum, with a buffer of its own.  Nor does
+    # the loop move out of a nest with a sum behind it, which would be unrolled, too.
+    for place in ("inside", "behind"):
+        loop = _rows_with_a_loop("range(0, 12, 16)")
+        body = loop.body[-1].body if place == "inside" else loop.body  # type: ignore[attr-defined]
+        body.extend(ast.parse(statement).body)
+        assert _unrolled(loop).startswith("for tile_offset_1 in ") == moves
+
+
+@pytest.mark.parametrize("other", ["tile_offset_1", "tile_offset_2"])
+def test_an_inner_loop_stays_if_its_counter_has_another_use(other: str) -> None:
+    # Ahead of the loop a row would read what the loop of the row before it left there.
+    # (``tile_offset_2`` gets the name of the counter at the end.)
+    loop = _rows_with_a_loop("range(0, 12, 16)")
+    loop.body.insert(1, *ast.parse(f"row = row + {other}").body)
+    groups = {"tile_offset_1": "tile_offset_1", "tile_offset_2": "tile_offset_1"}
+    code = _unrolled(loop, rename_groups=groups)
+    assert not code.startswith("for tile_offset_1 in ")
