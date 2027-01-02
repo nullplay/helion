@@ -504,7 +504,8 @@ class _DeviceBodyState:
         self.fold_sites: dict[str, set[str]] = {}
         self.folded_lanes: frozenset[str] = frozenset()
         # The refusals that ``hoist_warp_reduce``'s loops of their own stand
-        # in for, asked again by ``refuse_reductions_left_in_their_lanes``.
+        # in for, and those of an ``if`` in a loop that is folded, asked again by
+        # ``refuse_reductions_left_in_their_lanes``.
         self.lifted_refusals: list[str] = []
         # ``_scratch_tensor_names``, once a step asked for them.
         self.scratch_tensor_names: frozenset[str] | None = None
@@ -1751,6 +1752,7 @@ def _fold_lane_reductions(s: _DeviceBodyState) -> None:
         s.ctx.new_var,
         s.ctx.rename_groups,
         _lane_memory_facts(s),
+        s.lifted_refusals,
     )
 
 

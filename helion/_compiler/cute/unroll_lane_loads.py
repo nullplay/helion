@@ -54,6 +54,9 @@ are tile loads of the chunk, which the program issues before the chunk's
 stores: that V-loop is one more level, its element loads moving one copy
 per element.
 
+A load that no lane changes, such as the row of ``x[rows[s], t]`` for the lanes
+of ``t``, needs no list: it runs once, ahead of them (``_raise_unchanged``).
+
 Only loads that precede the body's first memory effect in program order
 move (a load after a store or atomic keeps its place, since the tile program
 issues it after that effect for every element), together with the pure index
@@ -823,6 +826,14 @@ class _Planner:
             writes: Counter[str] = Counter()
             for name, count in rw.writes.items():
                 writes[self._final(name)] += count
+            # (A generated target may carry Load context, a read to ``ReadWrites``.)
+            for node in ast.walk(stmt):
+                if not isinstance(node, ast.For):
+                    for target in binding_targets(node):
+                        if isinstance(target, ast.Name) and isinstance(
+                            target.ctx, ast.Load
+                        ):
+                            writes[self._final(target.id)] += 1
             # A loop writes its counter, which ``ReadWrites`` does not count:
             # a statement behind the loop, or ahead of it in the next lane,
             # reads the value that the last trip left.
@@ -1075,19 +1086,77 @@ def _clone_setup(stmt: ast.AST) -> ast.stmt:
     return statement_from_string(ast.unparse(stmt))
 
 
+def _raise_unchanged(plan: _LevelPlan, planner: _Planner) -> list[_Hoisted]:
+    """Take what the lanes of ``plan`` do not change out of their load phase, if a load
+    is among it, and return it, to run once ahead of these lanes::
+
+        row = (rows.iterator + ...).load()
+        _lane_unroll_loads_0 = []
+        for lane_1 in cutlass.range_constexpr(2):
+            lane_base_1 = ...
+            vec = cute.arch.load(x.iterator + cutlass.Int32(row) * ..., V)
+            _lane_unroll_loads_0.append(vec)
+        for lane_1 in cutlass.range_constexpr(2):
+            vec = _lane_unroll_loads_0[lane_1]
+            ...
+            total_1 = total + reduce(acc, "sum", ...)
+            row_1 = row
+
+    Read from a list, as ``row = _lane_unroll_loads_1[lane_1]``, the row would be a value
+    of each lane to ``fold_lane_reductions``, and so would be ``row_1``, the row of the
+    next tile.  A load whose name the lane assigns again keeps its list: the next lane
+    would read what this one left in the name.  With a load goes what it reads, and no
+    more: what the lanes' own loads read stays beside them, where
+    ``stash_sibling_lane_loads`` finds the same loads in two passes."""
+    final = planner._final
+    items: list[_Hoisted | _LevelPlan] = []
+    for item in plan.items:
+        if isinstance(item, _LevelPlan):
+            items.extend(_raise_unchanged(item, planner))
+        items.append(item)
+    changed = {final(plan.loop.target.id)}  # type: ignore[union-attr]
+    unchanged: list[tuple[_Hoisted, set[str]]] = []
+    for item in items:
+        if isinstance(item, _Hoisted):
+            reads = {final(name) for name in ReadWrites.from_ast(item.stmt).reads}
+            # (A packet of a guarded branch is bound under that branch alone.)
+            if (
+                item.predicated is None
+                and changed.isdisjoint(reads)
+                and planner.written[final(item.name)] == 1
+            ):
+                unchanged.append((item, reads))
+            else:
+                changed.add(final(item.name))
+    raised: list[_Hoisted] = []
+    needed: set[str] = set()
+    for item, reads in reversed(unchanged):
+        if item.list_index is not None or final(item.name) in needed:
+            raised.insert(0, item)
+            needed |= reads
+    taken = {id(item) for item in raised}
+    plan.items = [item for item in items if id(item) not in taken]
+    return raised
+
+
 def _emit_load_phase(
     plan: _LevelPlan,
     lists: list[str],
     index_vars: list[tuple[str, int]],
     lane_var: str | None,
     new_var: Callable[[str], str],
-) -> ast.For:
-    """The load-phase loop of one level: hoisted statements in order, loads
-    bound under their own names and appended to their lists.  The packet of
+    read_back: dict[int, str | None],
+) -> ast.For | None:
+    """The load-phase loop of one level, if it has a load: hoisted statements in
+    order, loads bound under their own names and appended to their lists, and
+    how the compute phase reads them in ``read_back`` (by the statement's
+    ``id``).  The packet of
     a guarded branch is bound to a fresh name: its own is bound under the
     branch alone, in the compute phase as in the kernel, so no read of it
     outside the branch, in the lane loop or behind it, sees a lane's
     predicated load."""
+    if not plan.load_count():
+        return None
     loop_var = lane_var or plan.loop.target.id  # type: ignore[union-attr]
     body: list[ast.stmt] = []
     for item in plan.items:
@@ -1100,20 +1169,23 @@ def _emit_load_phase(
                 name = new_var(f"{lists[item.list_index]}_lane")
                 body.append(statement_from_string(f"{name} = {item.predicated}"))
             if item.list_index is not None:
-                body.append(
-                    statement_from_string(f"{lists[item.list_index]}.append({name})")
+                values = lists[item.list_index]
+                body.append(statement_from_string(f"{values}.append({name})"))
+                read_back[id(item.stmt)] = (
+                    f"{item.name} = {values}[{_index_text(index_vars)}]"
                 )
         else:
             nested_var = item.loop.target.id  # type: ignore[union-attr]
-            body.append(
-                _emit_load_phase(
-                    item,
-                    lists,
-                    [*index_vars, (nested_var, item.extent)],
-                    None,
-                    new_var,
-                )
+            nested = _emit_load_phase(
+                item,
+                lists,
+                [*index_vars, (nested_var, item.extent)],
+                None,
+                new_var,
+                read_back,
             )
+            if nested is not None:
+                body.append(nested)
     loop = statement_from_string(
         f"for {loop_var} in cutlass.range_constexpr({plan.extent}):\n    pass"
     )
@@ -1123,42 +1195,35 @@ def _emit_load_phase(
 
 
 def _rewrite_compute_phase(
-    plan: _LevelPlan, lists: list[str], index_vars: list[tuple[str, int]]
+    plan: _LevelPlan, read_back: Mapping[int, str | None]
 ) -> None:
     """Rewrite the original loop in place: constexpr iterator, hoisted loads
-    read back from their lists (pure setup stays as it was)."""
-    replacements: dict[int, str] = {}
-    nested: dict[int, _LevelPlan] = {}
-    for item in plan.items:
-        if isinstance(item, _Hoisted):
-            if item.list_index is not None:
-                replacements[id(item.stmt)] = (
-                    f"{item.name} = {lists[item.list_index]}[{_index_text(index_vars)}]"
-                )
-        else:
-            nested[id(item.loop)] = item
+    read back from their lists (pure setup stays as it was, and a load that
+    runs ahead of the lanes is ``None`` in ``read_back``)."""
+    nested = {
+        id(item.loop): item for item in plan.items if isinstance(item, _LevelPlan)
+    }
     new_body: list[ast.stmt] = []
     for stmt in plan.loop.body:
-        text = replacements.get(id(stmt))
-        if text is not None:
-            new_body.append(statement_from_string(text))
+        if id(stmt) in read_back:
+            text = read_back[id(stmt)]
+            if text is not None:
+                new_body.append(statement_from_string(text))
             continue
         level = nested.get(id(stmt))
         if level is not None:
-            nested_var = level.loop.target.id  # type: ignore[union-attr]
-            _rewrite_compute_phase(
-                level, lists, [*index_vars, (nested_var, level.extent)]
-            )
+            _rewrite_compute_phase(level, read_back)
         elif isinstance(stmt, ast.If):
             # The packets that led a guarded branch: read back under it.
             stmt.body = [
-                statement_from_string(replacements[id(inner)])
-                if id(inner) in replacements
+                statement_from_string(text)
+                if (text := read_back.get(id(inner))) is not None
                 else inner
                 for inner in stmt.body
             ]
         new_body.append(stmt)  # type: ignore[arg-type]
-    plan.loop.body = new_body
+    # (The one load of a V-loop may run ahead of the lanes.)
+    plan.loop.body = new_body or [ast.Pass()]
     iterator = expr_from_string(f"cutlass.range_constexpr({plan.extent})")
     assert isinstance(iterator, ast.expr)
     plan.loop.iter = iterator
@@ -1285,24 +1350,43 @@ def _unroll_one(
     planner, plan, factor = planned
     if not require_full and _leaves_forced_loop(loop, plan, forced):
         return None
+    unchanged = _raise_unchanged(plan, planner)
+    alone = {item.list_index for item in unchanged}
     lists = [new_var(f"{_LIST_PREFIX}{i}") for i in range(planner.next_list)]
     lane_var = loop.target.id  # type: ignore[union-attr]
-    list_inits = [statement_from_string(f"{name} = []") for name in lists]
+    ahead = [
+        *(_clone_setup(item.stmt) for item in unchanged),
+        *(
+            statement_from_string(f"{name} = []")
+            for index, name in enumerate(lists)
+            if index not in alone
+        ),
+    ]
+    read_back: dict[int, str | None] = {
+        id(item.stmt): None for item in unchanged if item.list_index is not None
+    }
     if factor == extent:
-        load_loop = _emit_load_phase(plan, lists, [(lane_var, extent)], None, new_var)
-        _rewrite_compute_phase(plan, lists, [(lane_var, extent)])
+        load_loop = _emit_load_phase(
+            plan, lists, [(lane_var, extent)], None, new_var, read_back
+        )
+        _rewrite_compute_phase(plan, read_back)
         _drop_lane_attr(loop)
-        return [*list_inits, load_loop, loop]
+        return [*ahead, *([] if load_loop is None else [load_loop]), loop]
     # Partial unroll: ``factor`` lanes per trip of a rolled outer loop; the
     # lane variable becomes ``outer * factor + inner`` in both phases.
     outer_var = new_var(f"{lane_var}_blk")
     inner_var = new_var(f"{lane_var}_u")
     plan.extent = factor
-    load_loop = _emit_load_phase(plan, lists, [(inner_var, factor)], inner_var, new_var)
-    load_loop.body.insert(
-        0, statement_from_string(f"{lane_var} = {outer_var} * {factor} + {inner_var}")
+    load_loop = _emit_load_phase(
+        plan, lists, [(inner_var, factor)], inner_var, new_var, read_back
     )
-    _rewrite_compute_phase(plan, lists, [(inner_var, factor)])
+    if load_loop is not None:
+        load_loop.body.insert(
+            0,
+            statement_from_string(f"{lane_var} = {outer_var} * {factor} + {inner_var}"),
+        )
+        ahead.append(load_loop)
+    _rewrite_compute_phase(plan, read_back)
     loop.target = ast.Name(id=inner_var, ctx=ast.Store())
     loop.body.insert(
         0, statement_from_string(f"{lane_var} = {outer_var} * {factor} + {inner_var}")
@@ -1312,7 +1396,7 @@ def _unroll_one(
         f"for {outer_var} in range({extent // factor}):\n    pass"
     )
     assert isinstance(outer, ast.For)
-    outer.body = [*list_inits, load_loop, loop]
+    outer.body = [*ahead, loop]
     _drop_lane_attr(loop)
     return [outer]
 
