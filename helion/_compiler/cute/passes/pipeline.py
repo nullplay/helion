@@ -2597,6 +2597,12 @@ def _lower_half_atomics(s: _KernelDefState) -> None:
     )
 
 
+def _keep_wide_sums_apart(s: _KernelDefState) -> None:
+    from ..wide_integer_sums import keep_wide_sums_apart
+
+    keep_wide_sums_apart(s.definition.body)
+
+
 def _share_sincos(s: _KernelDefState) -> None:
     from ..share_sincos import share_sincos
 
@@ -3977,6 +3983,13 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _always,
         _split_lanes_at_barriers,
         # Behind every pass that reads the lanes of a packet as one loop.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "keep_wide_sums_apart",
+        _always,
+        _keep_wide_sums_apart,
+        # Behind every pass that knows a cast to ``cutlass.Int64`` by its form.
         requires=(RENAMED,),
     ),
     KernelDefPass(

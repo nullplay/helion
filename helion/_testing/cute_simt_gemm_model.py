@@ -246,6 +246,7 @@ def run_packed_gemm(
         packed.RUNTIME: runtime,
         # (a value that the branches of an ``if`` give one type)
         "_cute_join_cast": lambda value, *_types: value,
+        "_cute_own_register": lambda value: value,
         "_default_cute_launcher": launcher,
     }
     module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))

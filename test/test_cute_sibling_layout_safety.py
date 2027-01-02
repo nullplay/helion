@@ -328,6 +328,7 @@ def _memory_coverage(
 
     scope: dict[str, object] = {
         "operator": operator,
+        "_cute_own_register": lambda value: value,
         "cutlass": SimpleNamespace(Int32=int, Int64=int, range_constexpr=range),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
@@ -451,6 +452,7 @@ def _broadcast_counts(code: str, columns: int) -> list[list[int]]:
 
     scope: dict[str, object] = {
         "operator": operator,
+        "_cute_own_register": lambda value: value,
         "cutlass": SimpleNamespace(
             Int32=np.int32, Int64=np.int64, range_constexpr=range
         ),

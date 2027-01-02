@@ -388,6 +388,7 @@ def simulate_independent_fragment(
             "_LanePrivate": _LanePrivate,
             "_unrolled_walk": _unrolled_walk,
             "_cute_python_mod": operator.mod,
+            "_cute_own_register": lambda value: value,
             "_bitcast": lambda value, dtype: np.asarray(value).view(dtype)[()],
             "cutlass": SimpleNamespace(
                 const_expr=lambda value: value,

@@ -4103,6 +4103,7 @@ def _integer_loop_model(source, x, *, return_scratch=False):
         ),
         "_cute_grouped_reduce_shared_two_stage": collective,
         "_cute_python_mod": operator.mod,
+        "_cute_own_register": lambda value: value,
         "_cute_join_cast": lambda value, like: np.asarray(
             value, dtype=np.asarray(like).dtype
         ),

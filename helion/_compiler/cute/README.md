@@ -2324,7 +2324,7 @@ of the disk-cache key.  Two sets of module paths are byte-pinned:
   `_flash_row_mma_runtime`,
   `flex_score_mod_runtime`, `fold_helpers`, `grid_barrier`,
   `inline_asm_helpers`, `integer_helpers`, `join_cast`, `l2_policy`,
-  `masked_packet_load`, `_mma_dag_runtime`, `packet_store_helpers`,
+  `masked_packet_load`, `_mma_dag_runtime`, `own_register`, `packet_store_helpers`,
   `_pdl_spread_runtime`, `quantized_helpers`, `readonly_packet_load_helpers`,
   `reduce_helpers`, `remainder_fill_runtime`, `resident_reduction_runtime`,
   `single_token_rank1_recurrence`, `split_k_exchange`, `tensor_copy_helpers`,
