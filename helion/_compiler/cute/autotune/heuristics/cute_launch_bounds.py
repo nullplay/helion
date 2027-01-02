@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from ....device_ir import DeviceIR
     from ....device_ir import GraphInfo
     from ....host_function import HostFunction
+    from ...flat_gather_lane import IndexBounds
 
 
 MIN_BLOCKS_KEY = "cute_min_blocks_per_mp"
@@ -379,9 +380,11 @@ def same_in_any_tile(
         )
 
 
-def divides_an_index(device_ir: DeviceIR) -> bool:
+def divides_an_index(device_ir: DeviceIR, bounds: IndexBounds | None = None) -> bool:
     """Whether the kernel takes a rounded quotient of integers that it computes from the
     index of a tile, or C's remainder: ``t.index // 8``, ``torch.fmod(-60 + t.index, 8)``.
+    With ``bounds``, ``t.index // 8`` of a tile that starts at zero does not count: a
+    quotient has an interval there only if neither of its numbers can be below zero.
 
     A loop over the elements of a thread gets some of those wrong where the dividend or the
     divisor is below zero (KNOWN_GAPS.md, ``cute-quotient-of-an-index-below-zero``), and a
@@ -398,12 +401,19 @@ def divides_an_index(device_ir: DeviceIR) -> bool:
                 # (``t.index[:, None]`` is traced as a load as well.)
                 or (node.target is language_load and not is_tile_index_load(node))
                 or not isinstance(value, torch.Tensor)
-                or value.is_floating_point()
             ):
                 continue
-            elif node.target in _QUOTIENTS or (
-                node.target in _REMAINDERS
-                and not (isinstance(node.args[1], int) and node.args[1] > 0)
+            elif (
+                # (Integers may come from an index through a float.)
+                not value.is_floating_point()
+                and (
+                    node.target in _QUOTIENTS
+                    or (
+                        node.target in _REMAINDERS
+                        and not (isinstance(node.args[1], int) and node.args[1] > 0)
+                    )
+                )
+                and (bounds is None or bounds.interval(node) is None)
             ):
                 return True
             indices.add(node)
