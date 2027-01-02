@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 from typing import TYPE_CHECKING
 import weakref
 
@@ -247,6 +248,8 @@ def mix_order_split(xnumel: int, device: torch.device) -> int:
     along each row only where 4 divides the split. A split that divides xnumel
     gives the kernel a [splits, split, r] view of each [x, r] tensor,
     in0[tile_y, tile_x, :]."""
+    if size := os.environ.get("JOIN_SPLIT"):
+        return int(size)
     splits = DeviceProperties.create(device).multi_processor_count * 8
     target = min(max(last_power_of_2(xnumel // splits), 16), 128)
     # The first size of the best kind
@@ -255,6 +258,11 @@ def mix_order_split(xnumel: int, device: torch.device) -> int:
         key=lambda size: (not is_power_of_2(size), size % 4 != 0),
         default=target,
     )
+
+
+def splits_evenly(xnumel: int, device: torch.device) -> bool:
+    """Whether every split of mix_order_split() has as many x indices."""
+    return xnumel % mix_order_split(xnumel, device) == 0
 
 
 # The splits from which on a second launch pays (splits_partials_sum()). On a GB300
