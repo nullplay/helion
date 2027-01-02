@@ -128,6 +128,34 @@ A one-thread tile's rows that run as a serial loop under a vector row
 (``lane_loops/tile_trips.py``) are such a lane loop too: the packets of the
 vector row's lanes sit in its body ahead of the row's reductions, so the
 unroll issues the loads of ``U`` rows before the first of them reduces.
+An inner ``hl.tile`` loop of one trip, whose tile covers all of its elements,
+is no level of the plan.  Its body takes its place first
+(``_OneTripLoopsInLine``), so that its loads move, too.  In ::
+
+    for rows in hl.tile(x.size(0)):
+        row = ids[rows]
+        for cols in hl.tile(x.size(1)):  # 12 columns in a tile of 16
+            hl.atomic_add(table, [row, cols], x[rows, cols])
+
+each copy of the lane body would hold that loop otherwise, with the loads of
+``x`` in it, and a thread would wait for the values of one row after another::
+
+    for lane_0 in cutlass.range_constexpr(4):
+        row = _lane_unroll_loads_0_0[lane_0]
+        for tile_offset_1 in range(0, 12, 16):
+            _tile_unroll_vec_1_0 = cute.arch.load(x.iterator + ..., V)
+            ...
+
+Such a loop stays where it is if its packets are too many for the registers
+(``_MAX_LIVE_PACKETS``); the loads ahead of it still move.  It also stays if the
+threads work together in it, as in a sum (``_works_alone``): each copy of the
+lane body would hold a copy of the sum with a shared-memory buffer of its own,
+and these can be more than a block may have.  And two options keep it
+(``one_trip_loops_stay``).  ``cute_grid_lane_jam`` takes the lane loops that the
+unroll leaves, and puts such loops in line itself.  ``cute_atomic_add_slots``
+keeps sums for each copy of an add: in line, the columns above would be such
+copies, and their sums can take more registers than a thread has.
+
 Bodies still holding ``_helion_*`` compiler markers, reversed lane loops and
 already-constexpr lane loops are left alone, and so is a body holding any loop
 the trace keeps rolled other than a lane loop and a loop of one trip (a looped
@@ -162,6 +190,7 @@ from ..ast_read_writes import binding_names
 from ..ast_read_writes import binding_targets
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _is_proven_relocatable_call
+from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import loop_target_names
@@ -176,6 +205,8 @@ from .fuse_two_pass_loads import _tensor_arg_roots
 from .fuse_two_pass_loads import _trip_count_for
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
 from .lane_loops.markers import _literal_range_trips
+from .lane_loops.owner_guards import _HELPER_STORES
+from .lane_loops.owner_guards import _is_atomic_call
 from .lane_loops.owner_guards import _memory_write_calls
 from .lane_loops.statements import contains_compiler_marker
 from .lane_loops.tile_trips import HELION_TILE_TRIP_ATTR
@@ -320,6 +351,60 @@ def _runs_once(loop: ast.For, trips: int | None) -> bool:
     """Whether a ``for`` of ``trips`` trips (``_loop_trips``) runs at most
     once: an ``else`` clause or an unknown count says no."""
     return not loop.orelse and trips is not None and trips <= 1
+
+
+def _works_alone(loop: ast.For) -> bool:
+    """Whether a thread runs the body of ``loop`` without the others of its block: its
+    calls are register arithmetic, addresses, loads, stores, atomics and the lists of
+    packets, and none is a reduction, a scan or a barrier."""
+    return all(
+        _is_proven_relocatable_call(call, allow_load=True)
+        or _is_atomic_call(call)
+        or (
+            call.func.attr in ("store", "append", "range_constexpr", "crd2idx")
+            if isinstance(call.func, ast.Attribute)
+            else isinstance(call.func, ast.Name)
+            and call.func.id in {"range", *_HELPER_STORES}
+        )
+        for call in _calls(loop)
+    )
+
+
+class _OneTripLoopsInLine(ast.NodeTransformer):
+    """Put the body of a rolled loop of one trip in the loop's place::
+
+        for tile_offset_1 in range(0, 12, 16):
+            indices_1 = tile_offset_1 + lane_1
+
+    becomes ``tile_offset_1 = cutlass.Int32(0)`` and the second line. Lane loops and
+    constexpr loops stay, as the plan has levels for them, and so do the loops in a
+    branch, as no load moves out of those."""
+
+    def __init__(self, constexpr_values: Mapping[str, int] | None) -> None:
+        self.constexpr_values = constexpr_values
+        self.found = False
+
+    def visit_If(self, node: ast.If) -> ast.If:
+        return node
+
+    def visit_For(self, node: ast.For) -> ast.For | list[ast.stmt]:
+        self.generic_visit(node)
+        bounds = _range_bounds(node.iter)
+        if (
+            bounds is None
+            or node.orelse
+            or not isinstance(node.target, ast.Name)
+            or _is_lane_loop(node)
+            or is_constexpr_range(node)
+            or _loop_trips(node, self.constexpr_values) != 1
+            or not _works_alone(node)
+        ):
+            return node
+        self.found = True
+        start = ast.unparse(bounds[0])
+        if not isinstance(bounds[0], ast.Call):
+            start = f"cutlass.Int32({start})"
+        return [statement_from_string(f"{node.target.id} = {start}"), *node.body]
 
 
 def _vloop_extent(stmt: ast.AST) -> int | None:
@@ -1422,6 +1507,7 @@ def unroll_lane_loads(
     constexpr_values: Mapping[str, int] | None = None,
     rename_groups: Mapping[str, str] | None = None,
     guarded_packets: GuardedPackets | None = None,
+    one_trip_loops_stay: bool = False,
 ) -> tuple[list[ast.stmt], bool]:
     """Apply the loads-first lane unroll to every lane loop reachable from
     ``body``; returns the new body and whether the knob transformed any loop.
@@ -1439,6 +1525,8 @@ def unroll_lane_loads(
     it they stay where they are.  So they do in a lane loop that holds a
     forced loop, and the knob declines a nest in which its unroll would
     leave a forced loop rolled (``_leaves_forced_loop``).
+
+    With ``one_trip_loops_stay`` the knob puts no inner loop of one trip in line.
     """
     fired = False
     forced = frozenset(forced_full)
@@ -1481,15 +1569,23 @@ def unroll_lane_loads(
                     result.extend(replacement)
                     continue
                 if knob > 1:
-                    replacement = _unroll_one(
-                        stmt,  # type: ignore[arg-type]
-                        knob,
-                        new_var,
-                        constexpr_values=constexpr_values,
-                        rename_groups=rename_groups,
-                        guarded=None if holds_forced_loop(stmt) else guarded,
-                        forced=forced,
-                    )
+                    nests = [stmt]
+                    if not one_trip_loops_stay:
+                        in_line = _OneTripLoopsInLine(constexpr_values)
+                        nest = in_line.visit(deep_clone(stmt))
+                        nests = [nest, stmt] if in_line.found else nests
+                    for nest in nests:
+                        replacement = _unroll_one(
+                            nest,  # type: ignore[arg-type]
+                            knob,
+                            new_var,
+                            constexpr_values=constexpr_values,
+                            rename_groups=rename_groups,
+                            guarded=None if holds_forced_loop(stmt) else guarded,
+                            forced=forced,
+                        )
+                        if replacement is not None:
+                            break
                     if replacement is not None:
                         fired = True
                         result.extend(replacement)

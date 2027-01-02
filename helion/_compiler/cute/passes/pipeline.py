@@ -1710,6 +1710,13 @@ def _guarded_packets_lead(s: _DeviceBodyState) -> bool:
     )
 
 
+def _one_trip_loops_stay(s: _DeviceBodyState) -> bool:
+    """Whether the unroll leaves the inner loops of one trip where they are, for a pass that
+    comes later: the lane jam, or the slots for a thread's atomic adds."""
+    slots = s.ctx.config.get("cute_atomic_add_slots", 0)
+    return not _no_grid_lane_jam(s) or bool(slots)
+
+
 def _unroll_lane_loads(s: _DeviceBodyState) -> None:
     # Issue all of a lane loop's loads before its first store (ptxas
     # cannot prove the store doesn't alias the next iteration's load,
@@ -1730,6 +1737,7 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         guarded_packets=GuardedPackets(s.ctx.tensor_arg_names, s.ctx.rename_groups)
         if s.knob_unroll > 1 and _guarded_packets_lead(s)
         else None,
+        one_trip_loops_stay=_one_trip_loops_stay(s),
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none
