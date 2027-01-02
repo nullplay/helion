@@ -157,7 +157,8 @@ def shape_env_state(kernel: BoundKernel) -> object:
     The shape environment's replacements (a size that a comparison resolved,
     which later renders read), its number of guards, the size equalities a
     render keys the kernel on (``keyed_size_equalities``, which the parent
-    publishes as guard facts), and the blocks: a render can allocate a
+    publishes as guard facts) or assumes (``assumed_size_relations``), and the
+    blocks: a render can allocate a
     reduction block (the tensor-descriptor check does, for a slice of size
     1), which later renders find in ``env.block_sizes``, or clear the
     ``literal_size`` mark of one it reuses; and the names the host function
@@ -183,7 +184,9 @@ def shape_env_state(kernel: BoundKernel) -> object:
         for block in env.block_sizes
     )
     replacements = sorted(f"{k}={v}" for k, v in env.shape_env.replacements.items())
-    equalities = sorted(f"{k}={v}" for k, v in env.keyed_size_equalities)
+    equalities = sorted(
+        map(str, (*env.keyed_size_equalities, *env.assumed_size_relations))
+    )
     return (
         tuple(replacements),
         len(env.shape_env.guards),

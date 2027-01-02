@@ -18,7 +18,7 @@ from ...language import _decorators
 from ...language.matmul_ops import dot
 from ...language.matmul_ops import dot_scaled
 from ..ast_extension import expr_from_string
-from ..matmul_utils import _emit_tl_dot_scaled
+from ..matmul_utils import emit_tl_dot_scaled
 from ..matmul_utils import emit_tl_dot_with_padding
 from .packed_mxfp8 import packed_mxfp8_dot
 
@@ -108,6 +108,12 @@ def _(state: CodegenState) -> object:
 
     is_acc_none = isinstance(acc_ast, ast.Constant) and acc_ast.value is None
     acc = None if is_acc_none else acc_ast
+    acc_proxy = state.proxy_args[6]
+    acc_dtype = acc_proxy.dtype if isinstance(acc_proxy, FakeTensor) else None
+    lhs_proxy, rhs_proxy = state.proxy_args[0], state.proxy_args[3]
+    assert isinstance(lhs_proxy, FakeTensor)
+    assert isinstance(rhs_proxy, FakeTensor)
+    lhs_fx_node = state.fx_node.args[0] if state.fx_node is not None else None
     packed = packed_mxfp8_dot(state)
     if packed is not None:
         lhs_ast = packed.lhs or lhs_ast
@@ -119,7 +125,7 @@ def _(state: CodegenState) -> object:
             def transpose(value: ast.AST) -> ast.AST:
                 return expr_from_string("tl.permute({value}, [1, 0])", value=value)
 
-            swapped = _emit_tl_dot_scaled(
+            swapped = emit_tl_dot_scaled(
                 transpose(rhs_ast),
                 rhs_scale_ast,
                 rhs_format,
@@ -127,10 +133,14 @@ def _(state: CodegenState) -> object:
                 lhs_scale_ast,
                 lhs_format,
                 acc=None if acc is None else transpose(acc),
+                acc_dtype=acc_dtype,
                 out_dtype=out_dtype,
+                rows=rhs_proxy.shape[1],
+                columns=lhs_proxy.shape[0],
+                lhs_fx_node=None,
             )
             return transpose(swapped)
-    return _emit_tl_dot_scaled(
+    return emit_tl_dot_scaled(
         lhs_ast,
         lhs_scale_ast,
         lhs_format,
@@ -138,5 +148,9 @@ def _(state: CodegenState) -> object:
         rhs_scale_ast,
         rhs_format,
         acc=acc,
+        acc_dtype=acc_dtype,
         out_dtype=out_dtype,
+        rows=lhs_proxy.shape[0],
+        columns=rhs_proxy.shape[1],
+        lhs_fx_node=lhs_fx_node if isinstance(lhs_fx_node, torch.fx.Node) else None,
     )

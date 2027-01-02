@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from triton.language.semantic import TritonSemantic
 
 __all__ = [
+    "in_shared_memory",
     "integer_full",
     "max_propagate_nan",
     "max_with_index",
@@ -18,6 +19,7 @@ __all__ = [
     "min_propagate_nan",
     "min_with_index",
     "minimum_with_index",
+    "opaque_mask",
     "triton_wait_signal",
 ]
 
@@ -108,6 +110,69 @@ def _interpreted(value: object) -> bool:
     # A tensor of the interpreter holds its elements in its handle; a
     # compiled tensor's handle is an IR value.
     return hasattr(value, "handle") and hasattr(value.handle, "data")
+
+
+# On Blackwell, Triton computes a product in tensor memory, and it also puts the left
+# operand there unless that is a plain load.  A product of 64 rows and more than 256
+# columns then stops with a misaligned address (triton-lang/triton#10309, in Triton 3.9).
+# The two helpers below keep the left operand of such a product in shared memory.  Both
+# rest on a line of assembly: Triton passes its text on to LLVM and ptxas and never looks
+# into it, so no version of Triton can know what it computes.
+
+
+@triton.constexpr_function
+def _packed(dtype: tl.dtype) -> int:
+    # How many elements a 32-bit register holds.
+    return 32 // dtype.primitive_bitwidth
+
+
+@triton.constexpr_function
+def _integer_as_wide(dtype: tl.dtype) -> tl.dtype:
+    return {8: tl.int8, 16: tl.int16, 32: tl.int32}[dtype.primitive_bitwidth]
+
+
+@triton.jit
+def in_shared_memory(left: tl.tensor, columns: tl.constexpr) -> tl.tensor:
+    # ``left`` of a ``tl.dot`` with so many ``columns``.  Triton moves what it stored for
+    # the product, but not a view of that.  So it gets a copy with one more dim to store,
+    # and the product gets a view of it.  (With the new dim in front of the others, Triton
+    # can drop it where it repeats a view of ``left``.)
+    #
+    # The copy ignores its second input, which differs from element to element.  Without
+    # it, Triton would make the copy of equal elements (zeros, one loaded number) by
+    # copying one of them and repeating it, and then drop the view.
+    if _interpreted(left):
+        return left
+    # pyrefly: ignore[bad-index]
+    if left.shape[0] != 64:
+        return left
+    if columns <= 256:
+        return left
+    rows = tl.arange(0, left.shape[0])[:, None, None]
+    # pyrefly: ignore[bad-index]
+    elements = tl.arange(0, left.shape[1])[None, None, :]
+    copy = tl.inline_asm_elementwise(
+        "mov.b32 $0, $1;",
+        "=r,r,r",
+        [left[:, None, :], (rows + elements).to(_integer_as_wide(left.dtype))],
+        dtype=left.dtype,
+        is_pure=True,
+        pack=_packed(left.dtype),
+    )
+    # pyrefly: ignore[bad-index]
+    return tl.reshape(copy, [left.shape[0], left.shape[1]])
+
+
+@triton.jit
+def opaque_mask(mask: tl.tensor) -> tl.tensor:
+    # ``mask`` as Triton can't know it.  Where it knows that the mask of a load is false,
+    # it replaces the load by zeros, which are no load.
+    if _interpreted(mask):
+        return mask
+    zero = tl.inline_asm_elementwise(
+        "mov.b32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=True, pack=1
+    )
+    return mask | (zero != 0)
 
 
 @triton.jit

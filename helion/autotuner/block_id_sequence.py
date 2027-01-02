@@ -237,9 +237,10 @@ class BlockIdSequence(MutableSequence[_BlockIdItemT]):
         return values
 
     def _normalize(
-        self, name: str, values: object, *, flatten: bool = False
+        self, name: str, values: object, *, flatten: bool = False, cut: bool = False
     ) -> list[object]:
-        """Validate and normalize the values for this config item."""
+        """Validate and normalize the values for this config item.  With ``cut`` it can
+        have more of them than blocks (``ConfigSpec.takes_longer_lists``)."""
         if flatten:
             values = flattened_entries(values)
         elif not isinstance(values, (list, tuple, type(None))):
@@ -248,6 +249,8 @@ class BlockIdSequence(MutableSequence[_BlockIdItemT]):
             )
         values = [*(values or ())]
         size = len(self)
+        if cut:
+            values = values[:size]
         if len(values) > size:
             raise InvalidConfig(
                 f"Too many values for config[{name!r}], expected {size}, got {len(values)}"

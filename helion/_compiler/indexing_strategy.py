@@ -3556,6 +3556,12 @@ class PointerIndexingStrategy(IndexingStrategy):
             backend = CompileEnvironment.current().backend
             broadcast = backend.broadcast_to_expr("{load_expr}", shape_str)
             load_expr = expr_from_string(broadcast, load_expr=load_expr)
+            env = CompileEnvironment.current()
+            if state.fx_node is not None and any(
+                env.config_value(size, state.config) != 1
+                for _dim, size in indexing.broadcast_dims
+            ):
+                state.device_function.repeated_loads.add(state.fx_node)
             if indexing.broadcast_mask_expr is not None:
                 # Loads are masked to 0 (``get_masked_value(load)``), which a
                 # reduction over the tile relies on, so zero the broadcast
@@ -5723,6 +5729,54 @@ def _is_a_call_of_store_or_prefetch(state: CodegenState) -> bool:
     )
 
 
+def _traced_dim_of_a_load(
+    state: CodegenState | None, tensor: torch.Tensor, output_idx: int
+) -> BlockSizeInfo | None:
+    """The reduction dim at ``output_idx`` that the load being lowered has in the trace,
+    here of ``a[:]`` for an argument ``n`` of 1::
+
+        a = y[:n]
+        out[tile] = a[tile] - a[:].sum()
+
+    The trace does not ask whether a length that an integer gives is 1, so the sum has a
+    dim, and its block can be wider than one element.  Code generation asks it for
+    ``a[tile]`` (``CompileEnvironment.resolve_broadcast_dim``)."""
+    # (``memory_ops`` imports this module.)
+    from ..language.memory_ops import load
+
+    node = None if state is None else state.fx_node
+    if node is None or node.target is not load:
+        return None
+    source = node.args[0]
+    if isinstance(source, tuple):
+        # A load of a stack tensor: the dims of the stack are in front.
+        source, pointers = cast("tuple[torch.fx.Node, torch.fx.Node]", source)
+        output_idx += pointers.meta["val"].ndim
+    if not isinstance(source, torch.fx.Node) or source.meta.get("val") is not tensor:
+        return None
+    env = CompileEnvironment.current()
+    shape = node.meta["val"].shape
+    block_id = env.get_block_id(shape[output_idx]) if output_idx < len(shape) else None
+    if block_id is None or not env.block_sizes[block_id].reduction:
+        return None
+    return env.block_sizes[block_id]
+
+
+def _slice_dim(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    output_idx: int,
+    size: int | torch.SymInt,
+    *,
+    is_one: bool,
+) -> BlockSizeInfo | None:
+    """The reduction dim of a slice of ``size`` elements, or None for one element that
+    has none."""
+    if is_one:
+        return _traced_dim_of_a_load(state, tensor, output_idx)
+    return CompileEnvironment.current().allocate_reduction_dimension(size)
+
+
 class SubscriptIndexing(NamedTuple):
     index_expr: ast.AST
     mask_expr: ast.AST
@@ -5822,13 +5876,29 @@ class SubscriptIndexing(NamedTuple):
         integer of the bool, the tensor's zeros and ones.  Every reader of a
         prefetch's index passes it: the fake, the lowering and the reduction
         roller."""
+        return SubscriptIndexing._shape_and_first_dims(tensor, index, state, hint=hint)[
+            0
+        ]
+
+    @staticmethod
+    def _shape_and_first_dims(
+        tensor: torch.Tensor,
+        index: list[object],
+        state: CodegenState | None,
+        *,
+        hint: bool = False,
+    ) -> tuple[list[int | torch.SymInt], list[int]]:
+        """``compute_shape``, and how many dims of it the entries ahead of each entry of
+        ``index`` add."""
         assert isinstance(tensor, torch.Tensor)
         assert isinstance(index, (list, tuple)), index
         input_size = collections.deque(tensor.size())
         output_size: list[int | torch.SymInt] = []
+        first_dims: list[int] = []
         env = CompileEnvironment.current()
         group = env.tensor_indexer_broadcast_group(index)
         for position, k in enumerate(index):
+            first_dims.append(len(output_size))
             # A bool is an int to isinstance and a mask is a tensor, but
             # neither is an index.
             if not hint:
@@ -5889,7 +5959,8 @@ class SubscriptIndexing(NamedTuple):
                         rdim = env.allocate_reduction_dimension(slice_size)
                         output_size.append(rdim.var)
                 else:
-                    output_size.append(1)
+                    rdim = _traced_dim_of_a_load(state, tensor, len(output_size))
+                    output_size.append(1 if rdim is None else rdim.var)
             elif isinstance(k, torch.Tensor):
                 input_size.popleft()
                 if group is None:
@@ -5899,7 +5970,7 @@ class SubscriptIndexing(NamedTuple):
             else:
                 raise exc.InvalidIndexingType(k)
         assert len(input_size) == 0, "invalid subscript"
-        return output_size
+        return output_size, first_dims
 
     @staticmethod
     def _needs_int64(fake_value: torch.Tensor) -> bool:
@@ -6584,8 +6655,14 @@ class SubscriptIndexing(NamedTuple):
                     step = k.step
                     slice_size = compute_slice_size(k, size)
 
-                    if not env.is_singleton_size(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                    rdim = _slice_dim(
+                        state,
+                        fake_value,
+                        output_idx,
+                        slice_size,
+                        is_one=env.is_singleton_size(slice_size),
+                    )
+                    if rdim is not None:
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             base_index_expr = state.codegen.index_var(block_idx)
@@ -6610,8 +6687,14 @@ class SubscriptIndexing(NamedTuple):
                         )
                 else:
                     slice_size = compute_slice_size(k, size)
-                    if not _is_size_one(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                    rdim = _slice_dim(
+                        state,
+                        fake_value,
+                        output_idx,
+                        slice_size,
+                        is_one=_is_size_one(slice_size),
+                    )
+                    if rdim is not None:
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             index_var = state.codegen.index_var(block_idx)
@@ -7185,6 +7268,7 @@ class BlockedSubscriptIndexing:
             # Paired coordinates share an output lane; a block would load their Cartesian product.
             return False
         input_sizes = collections.deque(fake_tensor.size())
+        slices: dict[int, int | torch.SymInt] = {}
         for position, k in enumerate(index):
             input_size = 1 if k is None else input_sizes.popleft()
             # Check for tile+offset tensor first before other checks
@@ -7213,6 +7297,7 @@ class BlockedSubscriptIndexing:
             elif isinstance(k, slice):
                 if slice_overruns(k, input_size):
                     return False
+                slices[position] = compute_slice_size(k, input_size)
             elif isinstance(k, torch.Tensor):
                 # A device-produced scalar is a uniform base offset for the
                 # rectangular block, not advanced/vector indexing.  This is
@@ -7237,7 +7322,18 @@ class BlockedSubscriptIndexing:
                     or _subscript_index_ast(state, position) is None
                 ):
                     return False
-        output_shape = SubscriptIndexing.compute_shape(fake_tensor, index, state)
+        output_shape, first_dims = SubscriptIndexing._shape_and_first_dims(
+            fake_tensor, index, state
+        )
+        if any(
+            env.is_singleton_size(size)
+            and not env.known_equal(output_shape[first_dims[position]], 1)
+            for position, size in slices.items()
+        ):
+            # The result has a reduction dim for the one element of a slice
+            # (``_traced_dim_of_a_load``).  The box would hold 1 there, which cannot be
+            # reshaped to the block of that dim.
+            return False
         return len(output_shape) != 0
 
     def validate(self) -> None:

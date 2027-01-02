@@ -2063,6 +2063,9 @@ class ElseGraphInfo(NodeArgsGraphInfo):
 
 @dataclasses.dataclass
 class WhileConditionGraphInfo(NodeArgsGraphInfo):
+    # The code has the condition twice.  Whether it is written behind the body now.
+    is_behind_body: bool = dataclasses.field(default=False, init=False)
+
     @property
     def name(self) -> str:
         return f"while_condition_{self.graph_id}"
@@ -2132,6 +2135,7 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
 
     def codegen(self, state: CodegenState) -> list[object]:
         cond_info = state.get_graph(self.cond_graph_id)
+        assert isinstance(cond_info, WhileConditionGraphInfo)
 
         args = state.ast_args[2]
         assert isinstance(args, list)
@@ -2201,7 +2205,11 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             self._move_results(state, outputs, copies, initials)
             _results_apart(state, outputs, _output_nodes(self.graph), initials)
             loop_condition_update: list[ast.AST] = []
-            cond_expr_loop = emit_condition(loop_condition_update)
+            cond_info.is_behind_body = True
+            try:
+                cond_expr_loop = emit_condition(loop_condition_update)
+            finally:
+                cond_info.is_behind_body = False
         body_statements.extend(loop_condition_update)
         body_statements.append(
             create(

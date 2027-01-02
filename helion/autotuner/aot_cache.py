@@ -60,6 +60,7 @@ from ..runtime.kernel import _FragmentValueKey
 from ..runtime.kernel import _resolve_index_widths
 from ..runtime.kernel import _TensorKeyReads
 from ..runtime.kernel import _without_default_dtype
+from ..runtime.kernel import selects_at_a_call
 from ..runtime.structural_policy import StructuralConfig
 from ..runtime.structural_policy import StructuralPolicyError
 from ..runtime.structural_policy import bound_structural_policy
@@ -79,6 +80,7 @@ from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
 from .base_cache import is_search_off
+from .base_search import BaseSearch
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
@@ -96,7 +98,6 @@ if TYPE_CHECKING:
     from ..runtime.kernel import BoundKernel
     from ..runtime.structural_policy import StructuralPolicy
     from .aot_structural_export import GuardedCallKey
-    from .base_search import BaseSearch
     from .config_fragment import ConfigSpecFragment
 
 log: logging.Logger = logging.getLogger(__name__)
@@ -862,7 +863,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 config = self._get_heuristic_config(self.args, snapshot=snapshot)
                 if config is not None:
                     config = self._bundle_config(config)
-                self._maybe_run_compile(snapshot=snapshot, selected_config=config)
+                if (exporter := self._exporter()) is not None:
+                    exporter._maybe_run_compile(
+                        snapshot=snapshot, selected_config=config
+                    )
+                    if exporter is not self:
+                        exporter.kernel.exported_for_another = True
             else:
                 self._warn_missing_heuristic()
         else:
@@ -1197,14 +1203,16 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     if timing < float("inf"):
                         results.append((config, timing))
 
-                        # Save measurement
-                        self._save_measurement(
-                            kernel_name=kernel_name,
-                            shape_key=self.shape_key,
-                            config=config,
-                            timing_ms=timing,
-                            shape_features=shape_features,
-                        )
+                        # Save measurement (not where no key tells the shape from others,
+                        # see ``_measure_input``)
+                        if not self.kernel._serves_one_call:
+                            self._save_measurement(
+                                kernel_name=kernel_name,
+                                shape_key=self.shape_key,
+                                config=config,
+                                timing_ms=timing,
+                                shape_features=shape_features,
+                            )
                         print(
                             f"[AOT measure] Config {i + 1}/{len(all_configs)}: {timing:.4f}ms",
                             file=sys.stderr,
@@ -1395,6 +1403,35 @@ class AOTAutotuneCache(AutotuneCacheBase):
             )
             return None
         return path, path.read_bytes()
+
+    def _exporter(self) -> AOTAutotuneCache | None:
+        """The cache whose binding writes the file for this call, None where none does.
+
+        A dynamic export checks none of the facts by which a call gets a binding beside
+        another one (``Kernel._bind_beside``).  So the file gets the code of that other
+        one, when it would without the second binding: at its first call that selects a
+        config, and at each ``autotune()``.  The code of one call is no file's."""
+        bound = self.kernel
+        if bound.settings.static_shapes or isinstance(
+            self.args, _MultiShapeAutotuneArgs
+        ):
+            return self
+        if bound._serves_one_call:
+            log.warning(
+                "%s: no standalone file for a call whose code has the size of a tensor "
+                "that is no argument as a number",
+                bound.kernel.name,
+            )
+            return None
+        first = bound.kernel._first_binding(bound, tuple(self.args))
+        if selects_at_a_call.get() and (
+            first.exported_for_another
+            or (first is not bound and first._config is not None)
+        ):
+            return None
+        if first is bound:
+            return self
+        return AOTAutotuneCache(BaseSearch(first, self.args))
 
     def _maybe_run_compile(
         self,
@@ -2297,43 +2334,15 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 file=sys.stderr,
             )
             count = i + 1
-            spec_key = self.kernel.kernel.specialization_key(input_args)
-            shape_key = ShapeKey(
-                kernel_name=kernel_name,
-                specialization_key=spec_key,
-                hardware_id=self.hardware_id,
-            )
+            # (What is no input of the kernel raises here, and no file is written.)
+            self.kernel.kernel.specialization_key(input_args)
             shape_features = self._extract_shape_features(input_args)
-
-            for config in all_configs:
-                try:
-                    bound = self.kernel.kernel.bind(input_args)
-                    spec = bound.config_spec
-                    if spec.backend.config_is_left_to_the_caller(spec, config):
-                        # As ``measure_all_configs``: not measured here.
-                        continue
-                    self._hold_to_exported_code(bound, input_args)
-                    # Timed as this binding compiles it, and saved under the
-                    # stored config (``measure_all_configs``).
-                    compiled = bound._unsearched_config(config)
-                    with _searching_candidates():
-                        fn = bound.compile_config(compiled)
-
-                    from triton.testing import do_bench
-
-                    timing = do_bench(lambda fn=fn, args=input_args: fn(*args))
-                    assert isinstance(timing, float)
-
-                    self._save_measurement(
-                        kernel_name=kernel_name,
-                        shape_key=shape_key,
-                        config=config,
-                        timing_ms=timing,
-                        shape_features=shape_features,
-                        pending=pending,
-                    )
-                except Exception as e:
-                    log.debug(f"Failed to measure config {config}: {e}")
+            try:
+                rows = self._measure_input(input_args, all_configs, shape_features)
+            except Exception as e:
+                log.debug(f"Failed to bind shape {i + 1}: {e}")
+            else:
+                pending.extend(rows)
 
         self._append_measurements(pending)
         print(
@@ -2341,6 +2350,66 @@ class AOTAutotuneCache(AutotuneCacheBase):
             f"Results saved to {self._measurements_file}",
             file=sys.stderr,
         )
+
+    def _measure_input(
+        self,
+        args: tuple[object, ...],
+        configs: Sequence[Config],
+        shape_features: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """The rows of one input of ``measure_fn``, all under the key of one binding: a
+        heuristic takes a config without a row for one that the shape cannot run."""
+        kernel = self.kernel.kernel
+        bound = kernel.bind(args)
+        if bound._serves_one_call:
+            log.warning(
+                "%s: no measurement of a shape whose code has the size of a tensor that is "
+                "no argument as a number, as no key holds it",
+                kernel.name,
+            )
+            return []
+        # (Behind the bind, which can make a second binding, with a key of its own.)
+        shape_key = ShapeKey(
+            kernel_name=kernel.name,
+            specialization_key=kernel.specialization_key(args),
+            hardware_id=self.hardware_id,
+        )
+        rows: list[dict[str, Any]] = []
+        for config in configs:
+            try:
+                spec = bound.config_spec
+                if spec.backend.config_is_left_to_the_caller(spec, config):
+                    # As ``measure_all_configs``: not measured here.
+                    continue
+                self._hold_to_exported_code(bound, args)
+                # Timed as this binding compiles it, and saved under the
+                # stored config (``measure_all_configs``).
+                compiled = bound._unsearched_config(config)
+                with _searching_candidates():
+                    fn = bound.compile_config(compiled)
+            except Exception as e:
+                log.debug(f"Failed to compile config {config}: {e}")
+                continue
+            if bound._binding_to_search(args) is not bound:
+                # This code does not serve the input, which has another binding now.
+                return self._measure_input(args, configs, shape_features)
+            try:
+                from triton.testing import do_bench
+
+                timing = do_bench(lambda fn=fn: fn(*args))
+                assert isinstance(timing, float)
+
+                self._save_measurement(
+                    kernel_name=kernel.name,
+                    shape_key=shape_key,
+                    config=config,
+                    timing_ms=timing,
+                    shape_features=shape_features,
+                    pending=rows,
+                )
+            except Exception as e:
+                log.debug(f"Failed to measure config {config}: {e}")
+        return rows
 
     def _maybe_run_input_fn_workflows(self) -> None:
         """Run collect_fn/measure_fn workflows if applicable."""

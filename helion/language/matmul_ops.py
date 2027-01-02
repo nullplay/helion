@@ -700,5 +700,5 @@ def _(
     result = result.to(resolved_dtype)
 
     if acc is not None:
-        return acc + result
+        return (acc + result).to(acc.dtype)
     return result

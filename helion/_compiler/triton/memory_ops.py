@@ -436,8 +436,38 @@ def _mask_tile_index_view(
     return view
 
 
+def _only_load(value: object) -> ast.Call | None:
+    """The load in the code of an ``hl.load`` that does nothing else, also behind a view.
+    None for ``tl.where(mask, desc.load(..), 0)``, for ``desc.load(..) if .. else ..``, and
+    for the name of what Inductor fused in."""
+    while isinstance(value, ast.Call) and ast.unparse(value.func) in (
+        "tl.broadcast_to",
+        "tl.permute",
+        "tl.reshape",
+    ):
+        value = value.args[0]
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "load"
+    ):
+        return value
+    return None
+
+
 @_decorators.codegen(load, "triton")
 def _(state: CodegenState) -> ast.AST | SharedValue:
+    value = _codegen_load(state)
+    node, device_fn = state.fx_node, state.device_function
+    if node is not None:
+        device_fn.plain_loads.pop(node, None)
+        call = _only_load(value)
+        if call is not None and node not in device_fn.repeated_loads:
+            device_fn.plain_loads[node] = call
+    return value
+
+
+def _codegen_load(state: CodegenState) -> ast.AST | SharedValue:
     # A store or an atomic that may reach this load, earlier in the same loop
     # body or in an earlier iteration, or through device pointers, is a
     # cross-thread read-after-write on global memory; emit a barrier so the

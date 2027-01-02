@@ -1603,20 +1603,13 @@ class TritonBackend(Backend):
         (``raw_inline_can_bind``).
         """
         from ..device_function import DeviceFunction
-        from .inline_triton_ops import inline_module_names
-        from .inline_triton_ops import raw_inline_can_bind
 
-        name = "helion_triton_helpers"
         if self.name != "triton":
             return f"triton_helpers.{helper}"
         fn = DeviceFunction.current()
-        if (
-            name in inline_module_names(fn)
-            or raw_inline_can_bind(fn, name)
-            or fn.module_helper_name(name, f"_{name}") != name
-        ):
+        if takes_the_name_of_the_helpers(fn):
             return _copied_argreduce_helpers(fn)[helper]
-        return f"{name}.{helper}"
+        return f"helion_triton_helpers.{helper}"
 
     def argreduce_result_expr(
         self,
@@ -2244,6 +2237,20 @@ _ARGREDUCE_WRAPPERS = (
     "minimum_with_index",
 )
 _ARGREDUCE_WRAPPER_CALLEES = ("_float32_of", "_keyed", "_interpreted_update")
+
+
+def takes_the_name_of_the_helpers(fn: DeviceFunction) -> bool:
+    """Whether ``helion_triton_helpers`` can be something else in the kernel's code
+    (``TritonBackend._argreduce_helper`` says how)."""
+    from .inline_triton_ops import inline_module_names
+    from .inline_triton_ops import raw_inline_can_bind
+
+    name = "helion_triton_helpers"
+    return (
+        name in inline_module_names(fn)
+        or raw_inline_can_bind(fn, name)
+        or fn.module_helper_name(name, f"_{name}") != name
+    )
 
 
 def _copied_argreduce_helpers(fn: DeviceFunction) -> dict[str, str]:

@@ -773,8 +773,14 @@ def _reads_memory(
 
 def _loop_rebinds(graph_info: GraphInfo, outer: torch.fx.Node) -> bool:
     """Whether the loop of ``graph_info`` binds again the variable it is
-    passed ``outer`` for: it returns a value for it, which a ``_phi`` behind
-    the loop merges with ``outer``."""
+    passed ``outer`` for (``loop_result``)."""
+    return loop_result(graph_info, outer) is not None
+
+
+def loop_result(graph_info: GraphInfo, outer: torch.fx.Node) -> torch.fx.Node | None:
+    """The result of the loop of ``graph_info`` for the variable it is passed
+    ``outer`` for, if it binds that again: it returns a value for it, which a
+    ``_phi`` behind the loop merges with ``outer``."""
     for phi in outer.users:
         if phi.target is not _tracing_ops._phi or phi.args[0] is not outer:
             continue
@@ -793,8 +799,8 @@ def _loop_rebinds(graph_info: GraphInfo, outer: torch.fx.Node) -> bool:
         else:
             continue
         if graph_info.graph_id in graph_ids:
-            return True
-    return False
+            return returned
+    return None
 
 
 def enclosing_graph_fixed_value(

@@ -3246,7 +3246,14 @@ _DRY_PASS_PURE_HELPERS = frozenset(
 # Helion's pure fills/reductions; ``triton_wait_signal`` still spins.  Its
 # wrappers of Inductor's argreduce helpers are classified as those are.
 _DRY_PASS_PURE_HELION_HELPERS = _PURE_HELION_FILL_CALLS | frozenset(
-    {"max_propagate_nan", "min_propagate_nan", "max_with_index", "min_with_index"}
+    {
+        "in_shared_memory",
+        "max_propagate_nan",
+        "max_with_index",
+        "min_propagate_nan",
+        "min_with_index",
+        "opaque_mask",
+    }
 )
 # Tensor methods; descriptor methods such as ``load`` and ``store`` are skipped.
 _DRY_PASS_PURE_METHODS = frozenset(

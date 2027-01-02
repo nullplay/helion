@@ -401,6 +401,71 @@ def _layout_max(*values: int | torch.SymInt) -> int | torch.SymInt:
     return result
 
 
+# pexpr also prints operators that are not replayed as metadata: ``/`` rounds in
+# Python and is exact in sympy.
+_LAYOUT_EXPRESSION_NODES = (
+    ast.Expression,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.USub,
+    ast.UAdd,
+    ast.Call,
+    ast.Name,
+    ast.Load,
+    ast.Constant,
+)
+# ``n if n >= 0 else size + n``, the end of ``x[:n]``.
+_LAYOUT_BRANCH_NODES = (ast.IfExp, ast.Compare, ast.cmpop)
+
+
+def layout_function(
+    expressions: tuple[str, ...],
+    parameter_count: int,
+    divisors: tuple[str, ...] = (),
+    *,
+    branches: bool = False,
+) -> Callable[..., tuple[int | torch.SymInt, ...] | None] | None:
+    """The function of ``v0``, ``v1``, ... that gives the values of
+    ``expressions``, as ``pexpr`` prints them, or None where one of
+    ``divisors`` is 0 (asked in order).  There is no such function (None)
+    where one of them holds more than integer arithmetic, ``min`` and
+    ``max``, and with ``branches`` a choice by a comparison."""
+    names = tuple(f"v{i}" for i in range(parameter_count))
+    allowed = _LAYOUT_EXPRESSION_NODES + (_LAYOUT_BRANCH_NODES if branches else ())
+    for expression in (*expressions, *divisors):
+        nodes = ast.walk(ast.parse(expression, mode="eval"))
+        if any(
+            not isinstance(node, allowed)
+            or isinstance(node, ast.Name)
+            and node.id not in (*names, "min", "max")
+            or isinstance(node, ast.Call)
+            and (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in ("min", "max")
+            )
+            or isinstance(node, ast.Constant)
+            and type(node.value) is not int
+            for node in nodes
+        ):
+            return None
+    result = f"({', '.join(expressions)},)" if expressions else "()"
+    if divisors:
+        defined = " and ".join(f"({divisor}) != 0" for divisor in divisors)
+        result = f"{result} if {defined} else None"
+    return cast(
+        "Callable[..., tuple[int | torch.SymInt, ...] | None]",
+        eval(
+            f"lambda {', '.join(names)}: {result}",
+            {"min": _layout_min, "max": _layout_max},
+        ),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class _CanonicalLayoutClassifier:
     """Relocatable arithmetic with separately proved dispatch eligibility.
@@ -417,48 +482,9 @@ class _CanonicalLayoutClassifier:
     )
 
     def __post_init__(self) -> None:
-        names = tuple(f"v{i}" for i in range(self.parameter_count))
-        # pexpr also prints operators we deliberately do not replay as metadata.
-        allowed = (
-            ast.Expression,
-            ast.BinOp,
-            ast.UnaryOp,
-            ast.Add,
-            ast.Sub,
-            ast.Mult,
-            ast.FloorDiv,
-            ast.Mod,
-            ast.USub,
-            ast.UAdd,
-            ast.Call,
-            ast.Name,
-            ast.Load,
-            ast.Constant,
-        )
-        for expression in self.expressions:
-            nodes = ast.walk(ast.parse(expression, mode="eval"))
-            if any(
-                not isinstance(node, allowed)
-                or isinstance(node, ast.Name)
-                and node.id not in (*names, "min", "max")
-                or isinstance(node, ast.Call)
-                and (
-                    not isinstance(node.func, ast.Name)
-                    or node.func.id not in ("min", "max")
-                )
-                or isinstance(node, ast.Constant)
-                and type(node.value) is not int
-                for node in nodes
-            ):
-                raise ValueError("Unsupported canonical layout metadata expression")
-        result = f"({', '.join(self.expressions)},)" if self.expressions else "()"
-        evaluate = cast(
-            "Callable[..., tuple[int | torch.SymInt, ...]]",
-            eval(
-                f"lambda {', '.join(names)}: {result}",
-                {"min": _layout_min, "max": _layout_max},
-            ),
-        )
+        evaluate = layout_function(self.expressions, self.parameter_count)
+        if evaluate is None:
+            raise ValueError("Unsupported canonical layout metadata expression")
         object.__setattr__(self, "_evaluate", evaluate)
 
     def __call__(self, values: Sequence[object]) -> tuple[bool, tuple[int, ...]] | None:

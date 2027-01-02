@@ -978,12 +978,14 @@ def _sm100_dot_tmem_lhs_broken(device: torch.device) -> bool:
     tensor memory.  With an M block of 64 the resulting TMEM allocation must
     share rows with the accumulator, but an accumulator wider than 256 columns
     is interleaved across both row halves, which the tcgen05 lowering
-    mishandles (triton-lang/triton#10309, unfixed as of triton 3.8/main).
-    Worked around in ``emit_tl_dot_with_padding`` by splitting the dot into two
-    M=32 halves; drop the workaround once the upstream fix ships.
+    mishandles (triton-lang/triton#10309, unfixed as of triton 3.9).
+    Worked around in ``emit_tl_dot_with_padding`` and ``emit_tl_dot_scaled``: the
+    LHS is kept in shared memory (``helpers.in_shared_memory``), or the dot is split
+    into two M=32 halves.  Drop both once the upstream fix ships.
     """
     capability = target_device_capability(device)
-    return capability is not None and capability[0] == 10
+    # (An AMD GPU can report 10.x, too.)
+    return capability is not None and capability[0] == 10 and not is_hip()
 
 
 def batched_dot_by_a_column_broken(device: torch.device) -> bool:

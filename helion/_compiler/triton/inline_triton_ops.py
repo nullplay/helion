@@ -490,6 +490,17 @@ def _triton_kernel_source(
     return jit_source(triton_source_or_fn)
 
 
+def raw_source(node: torch.fx.Node) -> str:
+    """The Triton code of ``node``, a call of ``hl.inline_triton`` (its template) or of
+    ``hl.triton_kernel``."""
+    if node.target is inline_triton:
+        return cast("str", node.args[0] if node.args else node.kwargs["triton_source"])
+    argument = node.args[0] if node.args else node.kwargs["triton_source_or_fn"]
+    if isinstance(argument, torch.fx.Node):
+        argument = argument.meta["val"]
+    return _triton_kernel_source(argument, register_origin=False)
+
+
 def _inline_source_names(module: ast.Module) -> set[str]:
     """Return the names Python resolves, including f-strings and normalized identifiers."""
     names: set[str] = set()
@@ -530,10 +541,7 @@ def inline_module_names(function: DeviceFunction) -> frozenset[str]:
             owner._has_raw_inline = True
             names.add("hasattr")
         for node in info.graph.find_nodes(op="call_function", target=triton_kernel):
-            argument = node.args[0] if node.args else node.kwargs["triton_source_or_fn"]
-            if isinstance(argument, torch.fx.Node):
-                argument = argument.meta["val"]
-            source = _triton_kernel_source(argument, register_origin=False)
+            source = raw_source(node)
             if source not in seen:
                 seen.add(source)
                 names.update(
