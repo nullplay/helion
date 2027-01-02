@@ -376,19 +376,22 @@ def test_the_shorter_split_has_partials_of_its_own() -> None:
 
 
 @skipUnlessBackends(["cute"])
-def test_a_search_of_other_rows_starts_from_layouts_that_compile() -> None:
+@pytest.mark.parametrize(("columns", "least"), [(R, 5), (81, 4)])
+def test_a_search_of_other_rows_starts_from_layouts_that_compile(
+    columns: int, least: int
+) -> None:
     # CuTe refuses the reference config of such a loop, so the seeds have to fit it.
-    (source,) = _mixed(_scaled, cuda_tensor(200003, R), backend="cute")
+    (source,) = _mixed(_scaled, cuda_tensor(200003, columns), backend="cute")
     (function,) = (
         node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
     )
     names = {"torch": torch, "helion": helion, "hl": hl}
     kernel = function_from_ast(function, names, "<sums over x and r>")
-    x, ws = torch.empty(200003, R), torch.empty(1, 1563, R)
+    x, ws = torch.empty(200003, columns), torch.empty(1, 1563, columns)
     with cpu_target():
         bound = cpu_bind(kernel, (x, torch.empty_like(x), ws))
         seeds = bound.config_spec.create_config_generation().seed_flat_config_pairs()
-        assert len(seeds) > 4
+        assert len(seeds) >= least
         assert staged_tensors(bound.to_code(seeds[0][1])) == {"in0"}
         # A longer block from elsewhere would leave rows of ws as they were.
         longer = helion.Config.from_dict(seeds[0][1].config | {"block_sizes": [256, 1]})
@@ -447,9 +450,8 @@ def _sums_rows_with_gaps(x):
 @pytest.mark.parametrize(
     ("fn", "rows", "columns", "backends"),
     [
-        (_scaled, 169343, 129, ("cute", "triton")),
-        # Rows this short stay apart, whatever their dtype.
-        (_scaled, 169343, 128, ("triton",)),
+        (_scaled, 169343, 128, ("cute", "triton")),
+        (_scaled, 169343, 72, ("cute", "triton")),
         # No array is loaded as in0[tile_x, :].
         (_sums_rows_with_gaps, PRIME, 400, ("triton",)),
         (_sums_rows_from_last_to_first, PRIME, 4097, ("triton",)),
@@ -472,9 +474,8 @@ def _sums_rows_with_gaps(x):
 def test_cute_takes_other_splits_only_where_it_has_staged_layouts(
     fn, rows: int, columns: int, backends: tuple[str, ...]
 ) -> None:
-    """For bf16 rows of 128 values or fewer, one loop is mostly no faster than separate
-    kernels. The other loops that CuTe declines have no start config, but for the rows
-    with gaps, and it compiles at most 3 of 120 random configs of each."""
+    """The loops that CuTe declines have no start config, but for the rows with gaps, and
+    it compiles at most 3 of 120 random configs of each."""
     x = cuda_tensor(rows, columns)
     if fn is _sums_overlapping_rows:
         x = cuda_tensor(rows + 1, columns // 2).as_strided(x.shape, (columns // 2, 1))
@@ -639,6 +640,50 @@ def test_a_loop_has_to_save_enough(backend: str) -> None:
     assert not _mixed(_scaled_and_rounded, x, backend=backend)
     with mock.patch.object(fusion_plan, "MIN_SAVED_IN_LOOP", 0):
         assert _mixed(_scaled_and_rounded, x, backend=backend)
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "backends"),
+    [
+        (524309, 126, ("triton",)),
+        # Here a split divides x, or each of the 32 threads gets 4 values of a row.
+        (524288, 126, ("cute", "triton")),
+        (524309, 128, ("cute", "triton")),
+    ],
+)
+def test_short_rows_that_no_split_divides_have_to_save_more(
+    rows: int, columns: int, backends: tuple[str, ...]
+) -> None:
+    # The loop saves the loads of g and x for its two sums over x: 4 bytes a value.
+    g, x = (cuda_tensor(rows, columns, dtype=torch.bfloat16) for _ in range(2))
+    w, rstd = cuda_tensor(columns), cuda_tensor(rows, 1)
+    for backend in ("cute", "triton"):
+        found = _mixed(_layer_norm_backward, g, w, rstd, x, backend=backend)
+        assert bool(found) is (backend in backends)
+    # With one sum over x these are 4 bytes for each.
+    assert _mixed(_rms_norm_backward, g, w, rstd, x, backend="cute")
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "dtype", "backends"),
+    [
+        # No copy to shared memory moves 81 bf16 values, which are 162 bytes.
+        (169343, 81, torch.bfloat16, ("triton",)),
+        (169343, 82, torch.bfloat16, ("cute", "triton")),
+        (169343, 81, torch.float32, ("cute", "triton")),
+        # A split divides x, or the rows are longer.
+        (524288, 81, torch.bfloat16, ("cute", "triton")),
+        (169343, 129, torch.bfloat16, ("cute", "triton")),
+    ],
+)
+def test_cute_takes_short_rows_that_it_can_copy(
+    rows: int, columns: int, dtype: torch.dtype, backends: tuple[str, ...]
+) -> None:
+    g, x = (cuda_tensor(rows, columns, dtype=dtype) for _ in range(2))
+    w, rstd = cuda_tensor(columns), cuda_tensor(rows, 1)
+    for backend in ("cute", "triton"):
+        found = _mixed(_rms_norm_backward, g, w, rstd, x, backend=backend)
+        assert bool(found) is (backend in backends)
 
 
 def test_each_loop_has_to_save_enough() -> None:
@@ -1378,6 +1423,36 @@ def test_inductors_own_pair_adds_at_a_loaded_index(effort: str) -> None:
     with inductor_config.patch(assert_indirect_indexing=False):
         (kernel,) = _mixed(fn, *args, backend="cute", autotune_effort=effort)
     assert "hl.atomic_add(out1, " in kernel
+
+
+def _adds_its_rows(x, t):
+    rows = torch.arange(len(x), device=x.device) + 7
+    return x.sum(-1), x.sum(0), t.index_put((rows,), x, accumulate=True)
+
+
+def _adds_far_rows(x, t):
+    # The last row of t lies more than 2**31 elements behind the first.
+    return x.sum(-1), x.sum(0), x + t
+
+
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+@pytest.mark.parametrize("columns", [R, 96])
+@pytest.mark.parametrize(
+    ("fn", "width", "code"),
+    [
+        (_adds_its_rows, None, "hl.atomic_add("),
+        (_adds_far_rows, 8192, "= in1["),
+    ],
+)
+def test_cute_keeps_start_configs_for_splits_that_do_not_divide_x(
+    fn, width: int | None, code: str, columns: int, backend: str
+) -> None:
+    # The pair is complete when it meets the third result, which would leave it without.
+    for x in (524309, 524288):
+        t = cuda_tensor(x, width)[:, :columns] if width else cuda_tensor(x + 9, columns)
+        args = cuda_tensor(x, columns), t
+        (kernel,) = _mixed(fn, *args, backend=backend, **NEXT_READER)
+        assert (code in kernel) is (backend == "triton" or x == 524288)
 
 
 def _updates_by_an_input(x, s, m):

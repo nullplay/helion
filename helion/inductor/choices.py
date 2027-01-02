@@ -1653,6 +1653,45 @@ def cute_keeps_apart(*groups: BaseSchedulerNode, joined: bool) -> bool:
     )
 
 
+def keeps_staged_rows(rnumel: int, *groups: BaseSchedulerNode) -> bool:
+    """Whether the start configs of stages_rows() have code with `groups` in the loop.
+    They need Int32 indices for all that it accesses, and take no add at an index
+    (accumulate=True), which is an atomic."""
+    nodes = [
+        node
+        for group in groups
+        for node in group.get_nodes()
+        if isinstance(node, SchedulerNode)
+    ]
+    accesses = OrderedSet(
+        dep
+        for node in nodes
+        for dep in node.read_writes.reads_and_writes()
+        if isinstance(dep, MemoryDep)
+    )
+    # What a view can reach: the last row of x.as_strided((65537, 4096), (32768, 1))
+    # starts 2**31 elements behind the first of x, whose own layout can be shorter.
+    real = groups[0].scheduler.mutation_real_name
+    ranges = [
+        storage_range(V.graph.get_buffer(real.get(dep.name, dep.name)))
+        for dep in accesses
+    ]
+    reached = [cast("Any", stop) - first for first, stop in ranges]
+    # t[i] loads its rows from a view of [len(t), r]. (v[i], one value for each row, does
+    # not, and counts as well.)
+    tables = [
+        size
+        for node in nodes
+        if node._body is not None
+        for size in node._body.indirect_var_ranges.values()
+    ]
+    return (
+        all(indexes_with_int32([size, rnumel]) for size in tables)
+        and all(indexes_with_int32([size]) for size in reached)
+        and all(dep.mode is None for dep in accesses)
+    )
+
+
 def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     """Whether a search has start configs that CuTe compiles for a loop over splits that
     do not divide x,
@@ -1664,17 +1703,13 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     reduction schedule "resident" or "pipelined". Beside what any such loop needs
     (has_fast_rows()) they take rows that the loop loads whole,
         tmp0 = in0[tile_x, :]
-    Int32 indices, and no atomic add. Rows in pieces have such configs too, and so have
-    rows from the last to the first at some lengths (x.flip(0) for 384 values, not for
-    257). No such loop was timed, and they stay apart.
+    and what keeps_staged_rows() asks for. Rows in pieces have such configs too, and so
+    have rows from the last to the first at some lengths (x.flip(0) for 384 values, not
+    for 257). No such loop was timed, and they stay apart.
 
-    This holds for the two nodes that make up the pair. What joins them later is not
-    asked (HelionScheduling._pair_takes()).
-
-    Rows of 128 values or fewer stay in kernels of their own. The backward of a norm over
-    bf16 rows, on a GB300, one loop against those: 0.4x to 0.6x at 16 and 32 values,
-    0.8x to 1.0x at 96 and 128, 0.9x to 1.3x at 160 to 200, 0.9x to 1.5x at 257, and
-    1.1x to 1.6x at 512."""
+    This holds for the two nodes that make up the pair. Of what joins them later,
+    HelionScheduling._pair_takes() asks keeps_staged_rows(). Whether the loop pays is not
+    asked here (fusion_plan)."""
     xnumel, rnumel = map(int, MixOrderReduction.get_numel_rnumel(rows))
     computed = rows.get_buffer_names() | other.get_buffer_names()
     real = rows.scheduler.mutation_real_name
@@ -1706,38 +1741,26 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
         last = offset + (xnumel - 1) * pitch + rnumel - 1
         return stays_in_storage(buffer(dep), offset, last)
 
-    nodes = [
-        node
+    # A copy to shared memory moves 4 bytes or more, so none moves a row of an odd number of
+    # 16-bit values. If all arrays have such rows, a search has one start config and not
+    # four. Of ten programs with such short rows, all in bf16, six ran at 1.03x to 1.35x in
+    # the loop and four at 0.63x to 0.86x (GB300). With such rows in some of the arrays
+    # there are four start configs. No such loop was timed, and they stay apart, too.
+    whole = [
+        buffer(dep).get_dtype().itemsize * rnumel
         for group in (rows, other)
-        for node in group.get_nodes()
-        if isinstance(node, SchedulerNode)
-    ]
-    accesses = OrderedSet(
-        dep
-        for node in nodes
-        for dep in node.read_writes.reads_and_writes()
+        for dep in group.read_writes.reads
         if isinstance(dep, MemoryDep)
-    )
-    # What a view can reach: the last row of x.as_strided((65537, 4096), (32768, 1))
-    # starts 2**31 elements behind the first of x, whose own layout can be shorter.
-    ranges = [storage_range(buffer(dep)) for dep in accesses]
-    reached = [cast("Any", stop) - first for first, stop in ranges]
-    # t[i] loads its rows from a view of [len(t), r]. (v[i], one value for each row, does
-    # not, and counts as well.)
-    tables = [
-        size
-        for node in nodes
-        if node._body is not None
-        for size in node._body.indirect_var_ranges.values()
+        and dep.name not in computed
+        and (dep.is_indirect() or dep.get_numel() == xnumel * rnumel)
     ]
     return (
-        rnumel > 128
-        and staged_row_seeds()
+        staged_row_seeds()
+        and (rnumel > 128 or all(size % 4 == 0 for size in whole))
         and any(map(loads_rows, rows.read_writes.reads))
         # Rows of a view can overlap. Then they have more elements than its storage.
-        and all(indexes_with_int32([size, rnumel]) for size in (xnumel, *tables))
-        and all(indexes_with_int32([size]) for size in reached)
-        and all(dep.mode is None for dep in accesses)
+        and indexes_with_int32([xnumel, rnumel])
+        and keeps_staged_rows(rnumel, rows, other)
     )
 
 
