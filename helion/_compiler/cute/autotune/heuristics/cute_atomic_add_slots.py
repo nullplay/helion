@@ -14,6 +14,7 @@ from .....exc import InvalidConfig
 from .....language import _tracing_ops
 from .....language.atomic_ops import plain_relaxed_atomic_add
 from .....language.memory_ops import load
+from .....language.memory_ops import store
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....fx_side_effects import is_impure_node
@@ -42,6 +43,7 @@ from .cute_launch_bounds import keeps_default
 from .cute_launch_bounds import same_in_any_tile
 from .cute_nest_storage import accesses_traced_tensors
 from .cute_nest_storage import addresses_are_traced
+from .cute_nest_storage import lanes_may_meet
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -104,8 +106,8 @@ class CuteAtomicAddSlotsHeuristic(AutotunerHeuristic):
     Without a search a kernel of one such add runs in this layout without the registers,
     with fewer rows for each thread where it has few of them (``unsearched_config``), and
     with the threads of a warp along the last axis of the values (``_lay_out``). One of a
-    type of 4 or 8 bytes does so only in the loop above, with ``rows`` ahead of ``cols``
-    (``_has_rows_first``).
+    type of 4 or 8 bytes does so only with the loop over ``rows`` ahead of the one over
+    ``cols``, or around it (``_has_rows_first``).
     """
 
     name = "cute_atomic_add_slots"
@@ -147,8 +149,15 @@ class CuteAtomicAddSlotsHeuristic(AutotunerHeuristic):
         # apart from another, or to start where a packet does.
         with host:
             adds = cls._adds(env, device_ir, storages, proven=True)
+        grid = env.config_spec.kernel_grid_fact
         if not (
             _is_one_add(device_ir, adds)
+            # A thread with several rows runs them one after another. In
+            # ``hl.atomic_add(table, [ids[r], c], x[r.index + 1, c]); x[r, c] = ...`` it
+            # would load a row that it has stored already.
+            and grid is not None
+            and not lanes_may_meet(env, device_ir, grid, adds_meet=False)
+            and not _loads_what_it_stored(device_ir)
             and _no_axis_has_one_thread(env, device_ir, adds)
             and all(
                 _target(node).dtype.itemsize == 2 or _has_rows_first(device_ir, add)
@@ -188,10 +197,12 @@ class CuteAtomicAddSlotsHeuristic(AutotunerHeuristic):
     def unsearched_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
-        """What a kernel runs without a search if one such add is all that it writes::
+        """What a kernel runs without a search if it writes nothing but one such add, and
+        stores beside it::
 
             for rows, cols in hl.tile([x.size(0), x.size(1)]):
                 hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+                out[rows, cols] = x[rows, cols] * 2
 
         The reference config has tiles of [32, 32] and adds each element by itself. To one
         of bf16 or fp16 that is a loop, which compares and swaps the word around it until
@@ -577,8 +588,9 @@ def _is_one_add(device_ir: DeviceIR, adds: Mapping[torch.fx.Node, _Add]) -> bool
             for cols in hl.tile(x.size(1)):
                 hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
 
-    a thread would wait for one ``ids[rows]`` after another: a kernel of fp32 took 554 us
-    so on a GB300, and 133 in the reference config. And around ``torch.floor(place)`` in
+    each element would have a lookup and an add of its own, as nothing tells the packets
+    that these have one row: 102,000 rows of 256 columns of fp32 into 14 took 318 us so on a
+    B200, and 83 in the reference config. And around ``torch.floor(place)`` in
     ``ids[rows]``'s place, the adds of bf16 would leave one by one. So each index comes from
     the block's own tile, those of the values as well (``x[others[rows], cols]``).
 
@@ -614,6 +626,33 @@ def _is_one_add(device_ir: DeviceIR, adds: Mapping[torch.fx.Node, _Add]) -> bool
         )
         for info, node in found
     )
+
+
+def _loads_what_it_stored(device_ir: DeviceIR) -> bool:
+    """Whether the kernel loads from a tensor behind a store into it. In ::
+
+        for rows, cols in hl.tile(x.shape):
+            out[rows, cols] = x[rows, cols] + 1
+            hl.atomic_add(table, [ids[rows], cols], out[rows, cols])
+
+    each element is loaded behind its own store. No packet holds them then, and the adds
+    leave one by one as well (``_is_one_add``)."""
+    # The heuristics are imported while ``device_ir`` still is.
+    from ....device_ir import codegen_node_order
+
+    stored: set[object] = set()
+    for _graph_id, node in codegen_node_order(
+        device_ir.graphs, device_ir.root_ids, repeat_conditions=False, unreached=False
+    ):
+        if node.target is store or node.target is load:
+            tensor = node.args[0]
+            assert isinstance(tensor, torch.fx.Node)
+            name = tensor.args[0]
+            if node.target is store:
+                stored.add(name)
+            elif name in stored:
+                return True
+    return False
 
 
 def _target(add: torch.fx.Node) -> torch.Tensor:
@@ -689,35 +728,42 @@ def _no_axis_has_one_thread(
 
 
 def _has_rows_first(device_ir: DeviceIR, add: _Add) -> bool:
-    """Whether the block's tile has the looked-up rows ahead of the values' last axis::
+    """Whether the looked-up rows come ahead of the last axis of the values, in the same tile
+    or in a loop around it::
 
         for rows, cols in hl.tile([x.size(0), x.size(1)]):
             hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
 
-    Here a warp of the reference config adds one element to each of 32 rows, as its threads
-    count the first axis of the tile. With ``cols`` first or as a slice they count ``cols``,
-    and the warp adds neighbors of one row already. A type of 4 or 8 bytes gains less from
-    this layout then, and hardly anything where many rows go to a few rows of the table.
-    60,000 rows of 500 columns of fp32 into 2,000, in us on a B200::
+        for rows in hl.tile(x.size(0)):
+            row = ids[rows]
+            for cols in hl.tile(x.size(1)):
+                hl.atomic_add(table, [row, cols], x[rows, cols])
+
+    In the first loop a warp of the reference config adds one element to each of 32 rows, as
+    its threads count the first axis of the tile. With ``cols`` ahead of ``rows`` they count
+    ``cols``, and the warp adds neighbors of one row already. A type of 4 or 8 bytes gains
+    less from this layout then, and hardly anything where many rows go to a few rows of the
+    table. 60,000 rows of 500 columns of fp32 into 2,000, in us on a B200::
 
                                       rows first  columns first  this layout
         random ids                           203            109           32
         ids of 16 rows, 60% of one         14281            457          566
 
-    Nor does an inner loop over ``cols`` count, though many of those would gain. The unroll
-    can't move the loads of ``x`` out of that loop, so a thread waits for the values of one
-    row after another: 60,000 rows of 12 columns of fp64 take 10.8 us in this layout on a
-    B200, and 6.7 in the reference config.
+    A slice in place of ``cols`` keeps the reference config, too. 48 random kernels with one
+    ran 1.24x as fast in this layout on a GB300, but 11 of their 144 cases were below 0.85x,
+    against 3 of 216 with an inner loop.
 
     bf16 and fp16 gain in any of these forms, as their packets replace loops that swap
     (``_is_one_add``)."""
     paths = tile_loop_paths(device_ir, device_ir.graphs)
-    if len(paths) != 1 or len(paths[0]) != 1:
+    if len(paths) != 1:
         return False
-    ((tile,),) = paths
+    blocks = [block for loop in paths[0] for block in loop]
     # (In ``table[ids[rows], others[:, :], cols]`` with one row of ``others`` the second
     # slice is looked up, too, and no tile.)
-    return add.columns in tile and add.rows.issubset(tile[: tile.index(add.columns)])
+    return add.columns in blocks and add.rows.issubset(
+        blocks[: blocks.index(add.columns)]
+    )
 
 
 def _blocks_of_the_launch(spec: ConfigSpec, layout: dict[str, object]) -> int:
@@ -733,8 +779,8 @@ def _blocks_of_the_launch(spec: ConfigSpec, layout: dict[str, object]) -> int:
 
 
 def _adds_alike_in_any_tile(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-    """Whether the kernel writes nothing but relaxed adds, and another tile changes no
-    more than their order.
+    """Whether the kernel writes nothing but relaxed adds and stores, and another tile
+    changes no more than the order of the adds.
 
     - Each add names the element of every tile. ::
 
@@ -797,7 +843,9 @@ def _adds_alike_in_any_tile(env: CompileEnvironment, device_ir: DeviceIR) -> boo
                 judged.add(node)
             elif node.target in _LOOPS_AND_SIZES:
                 judged.add(node)
-            elif node.op == "call_function" and is_impure_node(node):
+            elif node.target is not store and (
+                node.op == "call_function" and is_impure_node(node)
+            ):
                 return False
     return (
         same_in_any_tile(env, device_ir, host, judged=judged)
