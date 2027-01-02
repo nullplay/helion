@@ -113,6 +113,7 @@ from helion.inductor.fx_passes.index_puts import index_puts_to_adds
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering import returned_pads
 from helion.inductor.lowering.division_modes import DIV_MODES
 from helion.inductor.lowering.division_modes import lowering_of_division_modes
 from helion.inductor.lowering.in_place_copies import COPY
@@ -128,8 +129,10 @@ from helion.inductor.lowering.mm import computed_in_kernel
 from helion.inductor.lowering.padded_softmax import ONLINE
 from helion.inductor.lowering.reduction_order import REDUCTIONS
 from helion.inductor.lowering.reduction_order import memory_order_permutation
+from helion.inductor.lowering.returned_pads import lowering_of_returned_pads
 from helion.inductor.lowering.softmax_division import DIV
 from helion.inductor.lowering.transposed_pads import PAD
+from helion.inductor.lowering.transposed_pads import TransposedPads
 from helion.inductor.lowering.transposed_pads import lowering_of_pads
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_LAYOUTS
@@ -1065,6 +1068,360 @@ class TestTransposedPads(TestCase):
         with V.set_graph_handler(graph), config.patch(cuda_backend="triton"):
             self.assertEqual(lowering_of_pads(users)("x", [0, 3]), "padded")
         self.assertEqual(calls, [("x", [0, 3])])
+
+
+class TestReturnedPads(TestCase):
+    """helion.inductor.lowering.returned_pads: one kernel for the pads of a value."""
+
+    @staticmethod
+    def pads(z, **fill):
+        return F.pad(z, (0, 4)), F.pad(z.mT, (0, 0, 0, 4), **fill)
+
+    def check(self, kernels, **options):
+        x = cuda_tensor(64, 124)
+        for fn, count in kernels.items():
+            with self.subTest(fn.__name__):
+                sources = helion_sources(
+                    fn, x, **{"autotune_effort": "quick", **options}
+                )
+                self.assertEqual(len(sources), count)
+        return sources
+
+    def test_one_kernel_writes_both_orders(self):
+        def transposed_first(x):
+            return tuple(reversed(self.pads(x.bfloat16())))
+
+        def other_fills(x):
+            return self.pads(-x, value=1.0)
+
+        def three_orders(x):
+            z = (-x).view(4, 16, 124)
+            return *self.pads(z), F.pad(z.permute(2, 0, 1), (0, 0, 0, 0, 0, 4))
+
+        def orders_of_an_order(x):
+            return self.pads((-x).view(4, 16, 124).permute(1, 0, 2))
+
+        def permuted_pad(x):
+            z = -x
+            return F.pad(z, (0, 4)), F.pad(z, (0, 4)).t().contiguous()
+
+        def read_twice(x):
+            return self.pads(F.silu(x).bfloat16())
+
+        def both_orders(x):
+            return self.pads(-x)
+
+        def product_with_one_factor_expanded(x):
+            # The pads have the load of x in common, which runs along both dims.
+            return self.pads(x * x.new_ones(1, 124).cumsum(-1))
+
+        def halves(x):
+            # Two loads of x, each along both dims
+            a, b = x.chunk(2, -1)
+            return self.pads(a * b.sigmoid())
+
+        def one_order(x):
+            # No load of z runs along both, but both pads have the same.
+            z = (x[:, :1] * x[:1]).sin()
+            return F.pad(z, (0, 4)), F.pad(z, (0, 4), value=1.0)
+
+        fns = [transposed_first, other_fills, three_orders, orders_of_an_order]
+        fns += [
+            permuted_pad,
+            read_twice,
+            product_with_one_factor_expanded,
+            halves,
+            one_order,
+            both_orders,
+        ]
+        (source,) = self.check(dict.fromkeys(fns, 1))
+        self.assertEqual(source.count("hl.load("), 1)
+        for out in ("out0[tile_y, tile_x] = ", "out1[tile_y, tile_x] = "):
+            self.assertIn(out, source)
+        # The default configs are slow for two orders, or for what is left out.
+        for backend in ("triton", "cute"):
+            self.check({both_orders: 3}, backend=backend, autotune_effort="none")
+
+    def test_a_value_is_read_back_where_that_loads_no_more(self):
+        def rounded(x):
+            # The kernel of y stores z, 2 bytes an element, into the first pad. The other
+            # pad reads that. A kernel for both pads would load y, 4 bytes an element.
+            y = F.layer_norm(x, x.shape[-1:])
+            return y, *self.pads(y.bfloat16())
+
+        def centered(x):
+            # The kernel of the mean loads x, and stores z in passing.
+            return self.pads(x - x.mean(-1, keepdim=True))
+
+        def transposed_first(x):
+            # The first pad finds nothing to read back, and computes z from y.
+            y = F.layer_norm(x, x.shape[-1:])
+            return y, *reversed(self.pads(y.bfloat16()))
+
+        def of_a_view(x):
+            # cat() stores a copy of the view, and the other pad computes z again.
+            y = F.layer_norm(x, x.shape[-1:])
+            return y, *self.pads(y.bfloat16().view(4, 16, 124))
+
+        self.check({rounded: 3, centered: 3, transposed_first: 2, of_a_view: 2})
+
+    def test_a_value_that_another_kernel_stores_in_passing(self):
+        def sine_beside_a_sum(x):
+            # The kernel of the sum computes the sine and stores z into the first pad. One
+            # kernel for both pads would compute the sine a second time.
+            y = x.sin()
+            return y.sum(-1), *self.pads(y + 1)
+
+        def transposed_sine_first(x):
+            # cat() stores a copy of z.mT, and a kernel of its own computes the sine again.
+            y = x.sin()
+            return y.sum(-1), *reversed(self.pads(y + 1))
+
+        def centered_transposed_first(x):
+            # The kernel of the mean loads x, and writes both pads.
+            pad, turned = self.pads(x - x.mean(-1, keepdim=True))
+            return turned, pad
+
+        def of_a_sum(x):
+            # The kernel of the sum writes its root into the first pad.
+            return self.pads(x.view(8, 8, 124).sum(-1).sqrt())
+
+        def of_a_returned_sine(x):
+            # One kernel stores y, and the pads' kernel loads that instead of x.
+            y = x.sin()
+            return y, *self.pads(y.mT + 1)
+
+        def own_sine(x):
+            # Only z needs the sine.
+            return x.sum(-1), *self.pads(x.sin() + 1)
+
+        def of_a_turned_sine(x):
+            # The sum reads y.mT as well, which is y in another order. No kernel computes
+            # it, and the pads' kernel loads y.
+            y = x.sin()
+            turned = y.mT
+            return y, turned.sum(-1), *self.pads(turned + 1)
+
+        def one_order(x):
+            # The kernel of y stores z into both pads, and nothing is read back.
+            y = F.layer_norm(x, x.shape[-1:])
+            turned = (y + 1).mT
+            pad = [0, 0, 0, 4]
+            return y, F.pad(turned, pad), F.pad(turned, pad, value=1.0)
+
+        self.check(
+            {
+                sine_beside_a_sum: 3,
+                transposed_sine_first: 2,
+                centered_transposed_first: 3,
+                of_a_sum: 3,
+                of_a_returned_sine: 2,
+                own_sine: 2,
+                of_a_turned_sine: 2,
+                one_order: 3,
+            }
+        )
+
+    def test_other_pads_are_left_to_inductor(self):
+        def returned_too(x):
+            # One kernel stores z, one reads it for both pads.
+            z = -x
+            return *self.pads(z), z
+
+        def summed(x):
+            # The sum would take the pointwise pad, and compute z again.
+            pad, turned = self.pads(-x)
+            return pad, turned.sum(-1)
+
+        def other_sides(x):
+            z = -x
+            return F.pad(z, (0, 4)), F.pad(z, (4, 0))
+
+        def other_widths(x):
+            z = -x
+            return F.pad(z, (0, 4)), F.pad(z, (0, 8))
+
+        for fn in (returned_too, summed, other_sides, other_widths):
+            self.check_declines(fn, cuda_tensor(64, 124))
+
+    def check_declines(self, fn, *args, **options):
+        with self.subTest(fn.__name__, **options):
+            options = {"autotune_effort": "quick", **options}
+            found = helion_sources(fn, *args, **options)
+            with patch.object(returned_pads, "returned_pad", lambda *args: None):
+                self.assertEqual(found, helion_sources(fn, *args, **options))
+
+    def test_pads_that_the_scheduler_does_not_fuse(self):
+        # Both kernels would compute the sine.
+        def outer_product(x, y):
+            return self.pads((x[:, :1] * y[:1]).sin())
+
+        def last_load_of_an_array(x, y):
+            return self.pads((x * x[:1]).sin())
+
+        def size_one(x, y):
+            return self.pads(x[:, :1].sin())
+
+        def equal_strides(x, y):
+            return self.pads(x.as_strided((64, 124), (1, 1)).sin())
+
+        def copied_in_another_order(x, y):
+            z = (x[:, :1] * y[:1]).sin()
+            return F.pad(z, (0, 4)), F.pad(z, (0, 4), value=1.0).t().contiguous()
+
+        def copied_from_a_view(x, y):
+            z = x.sin()
+            b = F.pad(z, (0, 4), value=1.0)
+            return F.pad(z, (0, 4)), b.view(4, 16, 128).mT.contiguous()
+
+        def copied_as_a_view(x, y):
+            z = x.sin()
+            b = F.pad(z, (0, 4), value=1.0)
+            return F.pad(z, (0, 4)), b.mT.view(128, 4, 16).contiguous()
+
+        def table_lookup(x, y):
+            return self.pads(y[x[:, 0].int()].sin())
+
+        def larger_table(x, y):
+            return self.pads(x.view(4, 16, 124).sin() * y[x.view(4, 16, 124).int(), 0])
+
+        def both_orders(x, y):
+            return self.pads(x.sin())
+
+        def nothing_loaded(x, y):
+            return self.pads(
+                torch.arange(64 * 124, device=x.device).view(64, 124).sin()
+            )
+
+        def one_number(x, y):
+            # In one order, but too few bytes to fuse for
+            z = x[:1, :1].expand(64, 124).sin()
+            return F.pad(z, (0, 4)), F.pad(z, (0, 4), value=1.0)
+
+        x, y = cuda_tensor(64, 124), cuda_tensor(4096, 124)
+        for fn in (
+            outer_product,
+            last_load_of_an_array,
+            size_one,
+            equal_strides,
+            copied_in_another_order,
+            copied_from_a_view,
+            copied_as_a_view,
+            one_number,
+        ):
+            self.check_declines(fn, x, y)
+        for fn in (table_lookup, larger_table):
+            self.check_declines(fn, x, y, assert_indirect_indexing=False)
+        for option in ("loop_ordering_after_fusion", "score_fusion_memory_threshold"):
+            self.check_declines(both_orders, x, y, **{option: 0})
+        self.check_declines(nothing_loaded, x, y, score_fusion_memory_threshold=0)
+
+    def test_padding_that_computes_too_much(self):
+        def sines(x):
+            for _ in range(12):
+                x = x.sin() + 1
+            return x
+
+        def pads(x):
+            return self.pads(sines(x))
+
+        def pads_of_a_view(x):
+            z = sines(x).mT
+            return F.pad(z, (0, 4)), F.pad(z, (0, 4), value=1.0)
+
+        self.check({pads: 1, pads_of_a_view: 1})
+        for fn, shape in ((pads, (64, 4)), (pads_of_a_view, (4, 64))):
+            self.check_declines(fn, cuda_tensor(*shape))
+
+    def test_a_users_lowering_comes_first(self):
+        def users(x, *args, **kwargs):
+            return "padded"
+
+        self.assertEqual(lowering_of_returned_pads(users)(None, [0, 4]), "padded")
+
+    def test_a_permute_with_keyword_dims(self):
+        # As a post-grad pass may write it
+        def turned(x):
+            return self.pads(-x)
+
+        def other_reader(x):
+            z = -x
+            return F.pad(z, (0, 4)), z.t().cos()
+
+        keywords = Keywords(torch.ops.aten.permute.default, "dims")
+        self.check({turned: 1, other_reader: 2}, post_grad_custom_post_pass=keywords)
+
+    def test_a_fill_that_a_node_computes(self):
+        aten = torch.ops.aten
+
+        class SizeAsFill(CustomGraphPass):
+            def __call__(self, graph):
+                (*_, x) = graph.find_nodes(op="placeholder")
+                with graph.inserting_after(x):
+                    size = graph.call_function(aten.sym_size.int, (x, 0))
+                size.meta["val"] = x.meta["val"].size(0)
+                for pad in graph.find_nodes(
+                    op="call_function", target=aten.constant_pad_nd.default
+                ):
+                    pad.args = (*pad.args[:2], size)
+
+            def uuid(self):
+                return None
+
+        def inline(*x):
+            return self.pads(-x[0])
+
+        def stored(*x):
+            return self.pads(pad_value(*x))
+
+        x = [cuda_tensor(16, 37) for _ in range(6)]
+        for fn, count in ((inline, 1), (stored, 3)):
+            with self.subTest(fn.__name__):
+                sources = helion_sources(
+                    fn,
+                    *x,
+                    backend="triton",
+                    autotune_effort="quick",
+                    post_grad_custom_post_pass=SizeAsFill(),
+                )
+                self.assertEqual(len(sources), count)
+                self.assertIn("16.0", "".join(sources))
+
+    def test_a_fill_with_a_name(self):
+        # Inductor raises an error for it. TransposedPads would fill a copy with 0.
+        found = []
+
+        class NamedFill(CustomGraphPass):
+            def __call__(self, graph):
+                plain, turned = graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.constant_pad_nd.default
+                )
+                args = plain.args, turned.args
+                plain.args, turned.args = args[0][:2], args[1][:2]
+                found.append(TransposedPads.find(plain))
+                turned.kwargs = {"value": 2.0}
+                found.append(TransposedPads.find(plain))
+                (plain.args, turned.args), turned.kwargs = args, {}
+
+            def uuid(self):
+                return None
+
+        x = [cuda_tensor(16, 37) for _ in range(6)]
+        helion_sources(
+            lambda *x: self.pads(pad_value(*x)),
+            *x,
+            post_grad_custom_post_pass=NamedFill(),
+        )
+        self.assertIsNotNone(found[0])
+        self.assertIsNone(found[1])
+
+    def test_a_slice_of_a_dynamic_value(self):
+        mode, size = symbolic_size(8)
+        x = cuda_tensor(size, 64, 124, mode=mode)
+        sources = helion_sources(
+            lambda x: self.pads((-x)[0]), x, autotune_effort="quick"
+        )
+        self.assertEqual(len(sources), 1)
 
 
 class TestComplexOutputs(TestCase):

@@ -77,6 +77,7 @@ import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.pattern_matcher import get_arg_value
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
@@ -130,6 +131,11 @@ def _reads_only_input(user: torch.fx.Node, node: torch.fx.Node) -> bool:
     )
 
 
+def _dims(permute: torch.fx.Node) -> list[int]:
+    """The dims of a permute. (A post-grad pass may write them as a keyword.)"""
+    return list(cast("list[int]", get_arg_value(permute, 1, "dims")))
+
+
 def _pad_args(pad: torch.fx.Node) -> tuple[list[tuple[int, int]], object]:
     """The (low, high) padding of each dim of the input of `pad`, a
     constant_pad_nd of constant sizes (_view_args()), outermost first, and
@@ -178,7 +184,7 @@ class TransposedPads:
                 # object of type 'Node' has no len()".
                 if pad_t.target is not PAD:
                     return None
-                permuted[pad_t] = list(cast("list[int]", user.args[1]))
+                permuted[pad_t] = _dims(user)
             else:
                 # z read by another op too, as z.sum(-1): z stays stored, and
                 # one kernel writes both pads from it (out0 and out1 of
@@ -188,6 +194,12 @@ class TransposedPads:
         if len(pads) != 1 or not permuted:
             return None
         (pad,) = pads
+        if len(pad.all_input_nodes) != 1 or any(p.kwargs for p in (pad, *permuted)):
+            # A fill that a node computes, as a size that a post-grad pass left in the
+            # graph: _pad_of_value() would pass the node itself to Inductor's lowering.
+            # Or one with a name, for which _pad_args() would give 0, and Inductor raises
+            # an error.
+            return None
         pairs, value = _pad_args(pad)
         for pad_t, perm in permuted.items():
             found_t = _pad_args(pad_t)

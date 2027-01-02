@@ -3293,6 +3293,32 @@ def check_message_of_an_assertion(test: InductorBackendTestCase, backend: str) -
 
 @skipIfNotCUDA()
 @onlyBackends(["triton", "cute"])
+class TestReturnedPads(InductorBackendTestCase):
+    """One kernel for the pads of a value (lowering.returned_pads), at its default
+    config."""
+
+    def test_pads_in_two_orders(self):
+        def fn(x):
+            z = -x[..., ::2]
+            return F.pad(z.mT, (0, 0, 0, 3), value=-2.0), F.pad(z, (0, 3), value=-0.0)
+
+        header = kernel_codegen._kernel_header
+
+        def unsearched(*args, **kwargs):
+            return header(*args, **{**kwargs, "searches": False})
+
+        self.enterContext(patch.object(kernel_codegen, "_kernel_header", unsearched))
+        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        for dtype in (torch.bfloat16, torch.float32):
+            x = torch.randn(2, 37, 10, dtype=dtype, device=DEVICE)
+            sources = self.compile(fn, x, expected=fn(x), tol=0, backend=_get_backend())
+            self.assertEqual(len(sources), 1)
+            for result, expected in zip(self.result, fn(x), strict=True):
+                self.assertEqual(result.signbit(), expected.signbit())
+
+
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
 class TestBucketize(InductorBackendTestCase):
     def setUp(self):
         super().setUp()

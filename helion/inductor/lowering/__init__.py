@@ -36,6 +36,7 @@ from .padded_softmax import lowering_of_padded_softmax
 from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
+from .returned_pads import lowering_of_returned_pads
 from .rounded_quotients import lowering_of_rounded_quotients
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
@@ -58,13 +59,14 @@ def register_lowerings() -> None:
     where wrapping it would apply it twice (reduce_in_memory_order() would
     permute its input twice, which undoes a swap of two dims, the
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
-    first, then the transposed pads; online softmax records its scores for
-    it; a downcast that the program asks for rounds, also in the body of a
-    foreach_map; an fp64 quotient that the program rounds to fp32 is computed
-    in fp32; a view of a value that reads the tensor it is copied to gets a
-    buffer first; a division by an online softmax's sum multiplies by its
-    reciprocal. Float floor division takes out the remainder first and
-    truncating tensor division rounds the quotient before truncation."""
+    first, then the transposed pads, then those that the graph returns; online
+    softmax records its scores for it; a downcast that the program asks for
+    rounds, also in the body of a foreach_map; an fp64 quotient that the program
+    rounds to fp32 is computed in fp32; a view of a value that reads the tensor
+    it is copied to gets a buffer first; a division by an online softmax's sum
+    multiplies by its reciprocal. Float floor division takes out the remainder
+    first and truncating tensor division rounds the quotient before
+    truncation."""
     for op, wrap in [
         *(
             (op, functools.partial(lowering_of_bucketize, op))
@@ -72,7 +74,12 @@ def register_lowerings() -> None:
         ),
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
-        (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
+        (
+            PAD,
+            lambda replaced: lowering_of_returned_pads(
+                lowering_of_padded_softmax(lowering_of_pads(replaced))
+            ),
+        ),
         (
             CONVERT,
             lambda replaced: lowering_of_explicit_cast(
