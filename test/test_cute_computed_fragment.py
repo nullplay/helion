@@ -1284,8 +1284,8 @@ def test_same_axis_statistic_broadcast_from_another_lane_owner_is_refused():
     # The amax's lanes belong to the free hl.arange, not to the row tile's
     # lane loop that consumes the broadcast statistic; lowering it there gave
     # wrong values (17 and 1000 columns).  The amax reduces the range's 32
-    # padded lanes while the range runs on lanes of its own, which
-    # ``cute_padded_range_length`` refuses before the lane split's owner check
+    # padded lanes while the range runs on lanes of its own, which the
+    # range's lowering refuses before the lane split's owner check
     # (test_cute_lane_reduction_ownership.py covers that one).
     with (
         mock_cuda_unavailable(),
@@ -1304,7 +1304,7 @@ def test_same_axis_statistic_broadcast_from_another_lane_owner_is_refused():
         config.config["reduction_loops"] = [None]
         with pytest.raises(
             helion.exc.BackendUnsupported,
-            match="padded lanes of an hl.arange that does not run on the reduction",
+            match="along two dims with lanes of their own",
         ):
             bound.to_code(config)
 

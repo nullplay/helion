@@ -191,12 +191,9 @@ def test_two_free_ranges_along_one_broadcast_dim_are_refused(
 ) -> None:
     # Each range had a thread axis of its own (``thread_idx()[1]`` and
     # ``thread_idx()[2]`` under ``block=(8, 4, 4)``), and 240 of the 320
-    # elements differed from eager at blocks of 1 and 2.  (At a block whose
-    # size is a multiple of the ranges' length, a range takes that block's
-    # axis by its size before it comes here: KNOWN_GAPS.md,
-    # cute-free-range-matched-to-a-tile-by-size.)
+    # elements differed from eager at blocks of 1 and 2.
     data = torch.empty(10, 8, 4, 4)
-    for block in (1, 2):
+    for block in (1, 2, 4, 8):
         with pytest.raises(
             helion.exc.BackendUnsupported,
             match="run along one dim of the shape they broadcast to",

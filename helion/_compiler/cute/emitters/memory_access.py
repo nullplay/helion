@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from typing import TYPE_CHECKING
+from typing import cast
 
 import sympy
 import torch
@@ -27,6 +28,7 @@ from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
 from ...indexing_strategy import _loop_starts_below_zero
 from ...indexing_strategy import _scalar_tensor_index_ast
+from ...indexing_strategy import index_axes
 from ...indexing_strategy import is_block_size_index
 from ...indexing_strategy import scalar_index_from_the_end
 from ...indexing_strategy import scalar_index_may_be_negative
@@ -43,6 +45,7 @@ from ..access_regions import tile_begin_symbol
 from ..cache_policy_loads import CachePolicy
 from ..dtypes import cute_unsigned_read
 from ..iota_utils import cute_arange_index_source
+from ..iota_utils import cute_lanes_along
 from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
 
@@ -53,6 +56,7 @@ if TYPE_CHECKING:
     from ...inductor_lowering import CodegenState
     from ...tile_strategy import DeviceLoopOrGridState
     from ...tile_strategy import LoopDimInfo
+    from ..iota_utils import RangeLanes
 
 
 def _maybe_get_symbol_origin(idx: object) -> SymbolOrigin | None:
@@ -238,6 +242,44 @@ def _cute_tile_position_blocks(
     }
 
 
+def _tiles_of_stored_indices(
+    env: CompileEnvironment, store: torch.fx.Node
+) -> tuple[set[int], set[int]]:
+    """The tiles that the index tensors of a ``store``, or of an atomic, run along, and
+    those of them along which the stored value or the mask varies in a slice.
+
+    In ``out[i[t], :] = s[:, None]`` the loaded index takes the tile ``t``, as ``t`` does
+    in ``out[t, :]``.  With the lanes of ``t`` for the slice as well, each row would get
+    one value.  The slice can have them in ``out[i[t.index // 8], :] = x[0, t][None,
+    :]``, where the index is the same on all lanes."""
+    from ..memory_ops import _cute_constant_along
+
+    index = [
+        entry.meta["val"] if isinstance(entry, torch.fx.Node) else entry
+        for entry in cast("Sequence[object]", store.args[1])
+    ]
+    rank, axes = index_axes(index)
+    along_index = {axis for own in axes.values() for axis in own}
+    along_slices = {
+        env.get_block_id(size)
+        for arg in store.args[2:]
+        if isinstance(arg, torch.fx.Node)
+        and isinstance(value := arg.meta["val"], torch.Tensor)
+        for dim, size in enumerate(value.shape)
+        if rank - value.ndim + dim not in along_index
+        and not _cute_constant_along(arg, dim)
+    }
+    along = {
+        block_id
+        for entry in index
+        if isinstance(entry, torch.Tensor)
+        for size in entry.shape
+        if (block_id := env.get_block_id(size)) is not None
+        and not env.block_sizes[block_id].reduction
+    }
+    return along - along_slices, along & along_slices
+
+
 def _cute_resolve_active_slice_block_id(
     state: CodegenState,
     size: object,
@@ -266,8 +308,47 @@ def _cute_resolve_active_slice_block_id(
     returned here: the store took the batch tile's index as its column and
     wrote one element per row, silently.  With no candidate the caller
     falls back (a chunk lane loop for a rolled reduction's block) or rejects
-    the site ("indexing dimension is not active in this scope").
+    the site ("indexing dimension is not active in this scope").  The tile of a
+    store's index tensor is taken alike (``_tiles_of_stored_indices``).
     """
+    from ....language.memory_ops import store as store_op
+    from ..memory_ops import tile_covers_slice
+
+    env = CompileEnvironment.current()
+    shared: set[int] = set()
+    index: Sequence[object] = ()
+    store = state.fx_node if for_store else None
+    if store is not None:
+        index = cast("Sequence[object]", store.args[1])
+        taken, shared = _tiles_of_stored_indices(env, store)
+        tile_block_ids = tile_block_ids | taken
+    found = _cute_choose_slice_block_id(
+        state, size, used_block_ids, tile_block_ids, for_store
+    )
+    # In ``out[i[t], :] = s[None, :].expand(t, t)`` a thread of ``t`` would have one
+    # row, and the value of one column.  (Of two slices, ``_store_slice_loops`` refuses
+    # that.)  An atomic adds the same row once for each element of its index.
+    if (
+        store is not None
+        and found is not None
+        and found in shared
+        and sum(isinstance(entry, slice) for entry in index) == 1
+        and not (store.target is store_op and tile_covers_slice(state, found, found))
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "a value along a slice, and an index, on the lanes of one tile"
+        )
+    return found
+
+
+def _cute_choose_slice_block_id(
+    state: CodegenState,
+    size: object,
+    used_block_ids: set[int],
+    tile_block_ids: frozenset[int] | set[int],
+    for_store: bool,
+) -> int | None:
+    """The choice of ``_cute_resolve_active_slice_block_id`` among the active blocks."""
     env = CompileEnvironment.current()
     active_candidates = [
         block_id
@@ -1563,6 +1644,8 @@ def _cute_combined_mask(
     # ``index < size`` term repeats those masks and is left out.
     # ``resolved_slices`` are those where the caller put the block that
     # addresses a full slice in its place (``_cute_resolved_store_mask``).
+    from ..cute_reshape import _resolve_tile_extent
+
     env = CompileEnvironment.current()
     protected_coordinates = protect_numeric_coordinates(state)
     terms: list[str] = []
@@ -1828,6 +1911,35 @@ def _cute_combined_mask(
                 and mask_var not in terms
             ):
                 terms.append(mask_var)
+            # The same for one on the lanes of a row of symbolic size, also in the index of
+            # a table: ``out[t, j[hl.arange(6)]] = x[t, :]``.
+            borrowed: set[int] = set()
+            ranged: dict[int, int] = {}
+            if isinstance(fx_index, (list, tuple)) and len(fx_index) == len(subscript):
+                for dim, dim_size in enumerate(idx.shape):
+                    along = cute_lanes_along(state.codegen, fx_index[pos], dim)
+                    if along is None or along.held is None:
+                        continue
+                    if isinstance(along.held, str):
+                        # A thread axis, or a lane loop, of its own. Ranges in the two
+                        # sides of a branch share one that is as wide as the longest.
+                        # (The coordinate counts from 0, whatever the range starts at.)
+                        (size,) = along.ranges[0].meta["val"].shape
+                        count = _resolve_tile_extent(size, env, state.config)
+                        term = f"({along.held}) < {count}"
+                        if term not in terms:
+                            terms.append(term)
+                        continue
+                    ranged[dim] = along.held
+                    if (tile := along.borrowed_tile()) is not None:
+                        borrowed.add(tile)
+                        term = _cute_borrowed_tile_bound(state, along)
+                    elif along.held not in _matching_block_ids(env, dim_size):
+                        term = mask_var_for_block_id(along.held)
+                    else:
+                        continue
+                    if term is not None and term not in terms:
+                        terms.append(term)
             # The same for a range on the reduction axis of its padded size
             # (``cute_padded_range_reduction_block``), which has no mask.  It
             # is spelled as the address bound below, which is the same term
@@ -1852,15 +1964,6 @@ def _cute_combined_mask(
                 term = f"{env.index_type()}({index_var}) < {length}"
                 if term not in terms:
                     terms.append(term)
-            # A free ``hl.arange`` mapped onto a synthetic thread axis carries no
-            # block id, so the loops below add no bound for it. Emit its lane
-            # bound explicitly to mask the out-of-bounds lanes a wider sibling
-            # branch can introduce on a shared axis.
-            arange_bound = _cute_synthetic_arange_lane_bound(
-                state, pos, tensor, tensor_dim
-            )
-            if arange_bound is not None and arange_bound not in terms:
-                terms.append(arange_bound)
             # A 32-wide index in a sibling's 64-thread launch still needs
             # `thread_idx()[0] < 32`. Only bound lanes of the index itself:
             # beside x[:] of length 128, x[r - 128] for r in 128..255 needs
@@ -1878,6 +1981,36 @@ def _cute_combined_mask(
                     env.known_equal(dim, extent) for dim in idx.shape
                 ):
                     candidates = [bid for bid in candidates if bid in own_blocks]
+                # A range of 4 over a row of 4 can run on another axis than a tile of 8 over
+                # these 4, whose lanes past the 4 load, too.
+                range_lanes = (
+                    cute_lanes_along(state.codegen, fx_index[pos], 0)
+                    if idx.ndim == 1
+                    and isinstance(fx_index, (list, tuple))
+                    and len(fx_index) == len(subscript)
+                    else None
+                )
+                if range_lanes is not None and range_lanes.held is not None:
+                    from ..memory_ops import _specialized_int
+
+                    lanes = state.device_function.resolved_block_size
+                    size = _specialized_int(env, extent)
+                    inside = {
+                        bid
+                        for bid in candidates
+                        if size is not None
+                        and isinstance(width := lanes(bid), int)
+                        and width <= size
+                    }
+                    held = range_lanes.held
+                    candidates = [
+                        bid
+                        for bid in candidates
+                        if bid not in borrowed and (bid == held or bid in inside)
+                    ]
+                    if isinstance(held, int) and held in {*candidates} - inside:
+                        # A range of 6 on 8 lanes, and a tile of 4 over the 6 columns.
+                        candidates = [held]
                 # For x[m, k] @ w[ids[k], n], the table height can equal
                 # M. Testing M's local coordinate then reads indices_m
                 # before the collective enters its M loop. Only a lane
@@ -1930,9 +2063,11 @@ def _cute_combined_mask(
                         terms.append(bound)
                 tensor_dim += 1
                 continue
-            for dim_size in idx.shape:
+            for dim, dim_size in enumerate(idx.shape):
                 for bid in _matching_block_ids(env, dim_size):
-                    if bid in seen:
+                    # (A range has the mask of the block whose lanes it has, and not
+                    # that of a tile over as many columns.)
+                    if bid in seen | borrowed or ranged.get(dim, bid) != bid:
                         continue
                     mask_var = mask_var_for_block_id(bid)
                     if mask_var is not None:
@@ -1970,91 +2105,25 @@ def _cute_combined_mask(
     return " and ".join(f"({term})" for term in terms)
 
 
-def _cute_synthetic_arange_lane_bound(
-    state: CodegenState,
-    subscript_pos: int,
-    tensor: torch.Tensor | None,
-    tensor_dim: int,
-) -> str | None:
-    """Bounds mask for a free ``hl.arange`` index mapped onto a synthetic CUDA
-    thread axis (CuTe backend).
+def _cute_borrowed_tile_bound(state: CodegenState, along: RangeLanes) -> str | None:
+    """The bound of a range on the lanes of a tile that doesn't run along it.
 
-    The launch block is sized to the *widest* arange across all (mutually
-    exclusive) grid branches that share a thread axis. A narrower arange in
-    another branch -- e.g. ``hl.arange(0, 32)`` sharing a 64-wide axis with a
-    sibling's ``hl.arange(0, 64)`` -- therefore addresses lanes beyond its own
-    extent. Those extra lanes carry a coordinate ``thread_idx()[axis] >= size``
-    and, without this mask, perform out-of-bounds loads/stores. Returns the term
-    ``(thread_idx()[axis]) < length`` (a no-op when the block matches the arange
-    exactly), or ``None`` when this index is not such a synthetic arange.
+    The mask of the tile is none: a tile of 32 over 16 columns ends before a range of 16
+    on its lanes does (two lanes have each element).  A range of 6 on 8 lanes ends at 6."""
+    from ..cute_reshape import _get_block_local_coord
+    from ..cute_reshape import _resolve_tile_extent
 
-    The synthetic-axis coordinate is the arange's *position* ``0..length-1``
-    regardless of ``start``/``step`` (the ``start + step *`` wrapping is applied
-    separately), so the surplus lanes a wider sibling adds are exactly those with
-    position ``>= length``. Bounding to the arange's own ``length`` is therefore
-    correct for canonical and non-canonical (non-zero start / non-unit step)
-    arange dims alike.
-    """
-    if tensor is None or tensor_dim >= tensor.ndim:
+    tile = along.borrowed_tile()
+    assert tile is not None
+    (size,) = along.ranges[0].meta["val"].shape
+    count = _resolve_tile_extent(
+        size, CompileEnvironment.current(), state.device_function.config
+    )
+    assert count is not None
+    lanes = count * along.copies
+    if lanes == state.device_function.resolved_block_size(tile):
         return None
-    cg = state.codegen
-    # A free arange maps onto a synthetic thread axis either directly
-    # (``synthetic_arange_axes`` key -> axis, coord ``thread_idx()[axis]``)
-    # or, when it overflows the thread budget, onto a lane loop whose coordinate
-    # is cached in ``synthetic_arange_lane_exprs``.
-    codegen_state = cute_codegen_state(cg)
-    axes = codegen_state.synthetic_arange_axes
-    lane_exprs = codegen_state.synthetic_arange_lane_exprs
-    if not axes and not lane_exprs:
-        return None
-    fx_node = getattr(state, "fx_node", None)
-    if fx_node is None or len(fx_node.args) < 2:
-        return None
-    subscript_arg = fx_node.args[1]
-    if not isinstance(subscript_arg, (list, tuple)) or subscript_pos >= len(
-        subscript_arg
-    ):
-        return None
-    idx_node = subscript_arg[subscript_pos]
-    if not isinstance(idx_node, torch.fx.Node):
-        return None
-    from ..iota_utils import cute_free_arange_indexed_dim_key
-    from ..iota_utils import cute_free_arange_lanes
-
-    # ``key`` is ``(lane class, length)`` (``_cute_free_arange_axis_expr``) or,
-    # outside the modeled ops, ``(dim_key, length, start, step)``. The bound
-    # masks lanes beyond this arange's own extent, which is its ``length`` --
-    # independent of ``start``/``step`` -- so match on the class or ``dim_key``.
-    root = cute_free_arange_lanes(cg).root(idx_node)
-    if root is not None:
-
-        def _match(key: object) -> bool:
-            return isinstance(key, tuple) and len(key) == 2 and key[0] == root
-
-    else:
-        dim_key = cute_free_arange_indexed_dim_key(idx_node, cg)
-        if dim_key is None:
-            return None
-
-        def _match(key: object) -> bool:
-            return isinstance(key, tuple) and len(key) == 4 and key[0] == dim_key
-
-    coord = None
-    length: object = None
-    for key, axis in axes.items():
-        if _match(key):
-            coord = f"cutlass.Int32(cute.arch.thread_idx()[{axis}])"
-            length = key[1]
-            break
-    if coord is None:
-        for key, expr in lane_exprs.items():
-            if _match(key):
-                coord = expr
-                length = key[1]
-                break
-    if coord is None:
-        return None
-    return f"({coord}) < {length}"
+    return f"({_get_block_local_coord(state.codegen, tile)}) < {lanes}"
 
 
 def _cute_tensor_dim_size_expr(

@@ -112,6 +112,7 @@ from helion._compiler.cute.indexing import is_cute_shape_chain_target
 from helion._compiler.cute.indexing import match_cute_affine_range_iota
 from helion._compiler.cute.indexing import match_cute_duplicate_stack_reshape_rhs
 from helion._compiler.cute.indexing import match_cute_stack_reshape_rhs
+from helion._compiler.cute.iota_utils import RangeLanes
 from helion._compiler.cute.lane_loops.markers import _create_lane_loop
 from helion._compiler.cute.lane_loops.markers import _lane_loop_iter
 from helion._compiler.cute.matmul_fallback import _emit_cute_grouped_sum_reduction
@@ -125,6 +126,7 @@ from helion._compiler.cute.reduction_emitter import CutePersistentReductionStrat
 from helion._compiler.cute.repeated_block_ids import _is_matmul_operand_load
 from helion._compiler.cute.state import CuteCodegenState
 from helion._compiler.cute.state import CuteEnvState
+from helion._compiler.cute.state import cute_codegen_state
 from helion._compiler.cute.strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -14641,7 +14643,9 @@ class TestCuteLowerings(unittest.TestCase):
         cg.codegen_graphs = [
             ForLoopGraphInfo(graph_id=0, graph=graph, node_args=[], block_ids=[1])
         ]
-        cg.active_device_loops = {1: [SimpleNamespace(strategy=strategy)]}
+        cg.active_device_loops = {
+            1: [SimpleNamespace(strategy=strategy, block_thread_axes={1: 0})]
+        }
         cg.current_grid_state = None
         ctx = SimpleNamespace(
             cg=cg,
@@ -14695,6 +14699,9 @@ class TestCuteLowerings(unittest.TestCase):
         cg.active_device_loops = {}
         cg.current_grid_state = None
         cg.codegen_graphs = []
+        cute_codegen_state(cg).range_lanes = [
+            RangeLanes([iota], {(iota, "value", 0)}, set(), set(), set(), {}, set())
+        ]
         ctx = SimpleNamespace(
             cg=cg,
             to_ast=lambda value: ast.Constant(value=value),
@@ -21568,7 +21575,9 @@ class TestCuteRepeatedBlockIdGuard(unittest.TestCase):
                 "helion._compiler.cute.computed_fragment.codegen_computed_fragment_root",
                 return_value=False,
             ),
-            self.assertRaisesRegex(exc.BackendUnsupported, "two axes"),
+            self.assertRaisesRegex(
+                exc.BackendUnsupported, "another dim beside it on one lane"
+            ),
         ):
             causal_mask(x)
         code, out = code_and_output(causal_mask, (x,), block_sizes=[1])
