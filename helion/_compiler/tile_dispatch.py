@@ -4,6 +4,7 @@ from collections import Counter
 import functools
 import math
 from typing import TYPE_CHECKING
+from typing import cast
 
 import sympy
 import torch
@@ -1806,6 +1807,25 @@ class TileStrategyDispatch:
         if result == [":"]:
             return ""
         return f"[{', '.join(result)}]"
+
+    def jagged_tile_mask(
+        self, mask: str, block_id: int, shape: ShapeLike, position: int
+    ) -> str:
+        """``mask``, that of the jagged tile ``block_id``, laid out for dim ``position`` of a
+        value of ``shape``.
+
+        A reshape can merge the tile with tiles of one element, also with those its mask
+        depends on.  The mask of ``x[row, k].reshape(-1)`` with a block of 1 for ``row`` is
+        ``tl.reshape(mask, [row * k])``."""
+        env = CompileEnvironment.current()
+        mask_shape = env.jagged_tile_mask_shapes[block_id]
+        if merged := env.merged_blocks(shape[position]):
+            parents = [s for s in mask_shape[:-1] if env.get_block_id(s) not in merged]
+            apart = len(parents) == len(mask_shape) - 1
+            mask_shape = [*parents, cast("torch.SymInt", shape[position])]
+            if not apart:
+                mask = env.backend.reshape_expr(mask, self.shape_str(mask_shape))
+        return f"({mask}{self.jagged_tile_expand_str(mask_shape, shape, position)})"
 
     def jagged_tile_expand_str(
         self,

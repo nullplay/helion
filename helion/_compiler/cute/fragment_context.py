@@ -1109,6 +1109,10 @@ class FragmentContext:
                         offset = f"cutlass.Int64({offset})"
                     size = self.df.resolved_block_size(origin.block_id)
                     if isinstance(origin, TileExtentOrigin):
+                        if self.df.counts_whole_block(
+                            origin.block_id, origin.merged_with
+                        ):
+                            return str(size)
                         # Nested fragment loops own their lexical end. A partial
                         # tile contributes only the lanes before that end.
                         return self.tile_live_extent(

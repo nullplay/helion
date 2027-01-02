@@ -65,6 +65,7 @@ from .variable_origin import TileExtentOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from ..runtime.config import Config
     from ..runtime.config import IndexingLiteral
@@ -1071,6 +1072,32 @@ class DeviceFunction:
         env = CompileEnvironment.current()
         return env.block_sizes[block_id].from_config(self.config)
 
+    def block_of_dim(self, size: object) -> int | None:
+        """The block whose tile a dim of ``size`` elements is, or None.
+
+        A dim that merges several tiles is that of ``only_wide_block``."""
+        env = CompileEnvironment.current()
+        blocks = env.merged_blocks(size)
+        return self.only_wide_block(blocks) if blocks else env.resolve_block_id(size)
+
+    def only_wide_block(self, blocks: Sequence[int]) -> int | None:
+        """The one of ``blocks``, those of the tiles that a reshape merged into one dim, that
+        is wider than 1, or None if more or none are.
+
+        ``x[a, b].reshape(-1)`` with a block of 1 for ``b`` has the elements of ``a``, and
+        ends where ``a`` does.  (A jagged tile counts as wider, as one of 1 can be empty.)
+        If more blocks are wider, a sum or maximum counts all elements of the blocks, in
+        reference mode as well (``_Fold`` in ``runtime/ref_mode.py``).  So does a mean here,
+        but not in reference mode (KNOWN_GAPS.md,
+        ``mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size``)."""
+        env = CompileEnvironment.current()
+        wide = [
+            block
+            for block in blocks
+            if self.resolved_block_size(block) != 1 or env.is_jagged_tile(block)
+        ]
+        return wide[0] if len(wide) == 1 else None
+
     def proven_sublane_alignment(self, block_id: int) -> int | None:
         """The sublane alignment that block_id's offsets are proven to satisfy.
 
@@ -1504,7 +1531,7 @@ class DeviceFunction:
             if type(origin.origin) is TileBeginOrigin:
                 return self.codegen.tile_begin_var(resolved)
             if type(origin.origin) is TileExtentOrigin:
-                return self.tile_extent_expr(resolved)
+                return self.tile_extent_expr(resolved, origin.origin.merged_with)
             # Render through the origin so each derived edge keeps its own
             # formula, but on the resolved live loop: host_str() reads
             # offset_var and active_device_loops by block_id, and an aliased
@@ -1513,7 +1540,13 @@ class DeviceFunction:
             return f"({derived.host_str()})"
         return self.expr_arg(expr, origin.origin).name
 
-    def tile_extent_expr(self, block_id: int) -> str:
+    def counts_whole_block(self, block_id: int, merged_with: Sequence[int]) -> bool:
+        """Whether a dim that merges the tile of ``block_id`` with those of ``merged_with``
+        counts its whole block, past the tile's end too (``only_wide_block``)."""
+        blocks = (block_id, *merged_with)
+        return bool(merged_with) and self.only_wide_block(blocks) != block_id
+
+    def tile_extent_expr(self, block_id: int, merged_with: Sequence[int] = ()) -> str:
         """The elements the current tile of ``block_id`` holds, as device code.
 
         The block size when the loop needs no mask (the block divides the
@@ -1534,7 +1567,9 @@ class DeviceFunction:
         block_size = self.block_size_var(env.canonical_block_id(block_id))
         if block_size is None:
             block_size = "1"
-        if self.codegen.mask_var(block_id) is None:
+        if self.codegen.mask_var(block_id) is None or self.counts_whole_block(
+            block_id, merged_with
+        ):
             return block_size
         info = self.codegen.active_device_loops[block_id][-1].block_id_to_info[block_id]
         if info.end_var_name is None:
