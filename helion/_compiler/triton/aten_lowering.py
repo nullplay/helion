@@ -57,6 +57,7 @@ from ..device_function import find_block_size_symbols
 from ..inductor_lowering import to_symint
 from ..matmul_utils import emit_tl_dot_with_padding
 from ..node_masking import cached_masked_value
+from ..roll_reduction import is_one_value
 from ..view_order import regrouped_literals
 from ..view_order import viewed_shape
 from .tracing_ops import _tile_mask_expr
@@ -848,7 +849,14 @@ def codegen_gather(ctx: LoweringContext, node: Node) -> object:
 
     result_var = fn.new_var("gather_result")
 
-    axis = fn.tile_strategy.physical_dim([*input_tensor.size()], dim)
+    sizes = [*input_tensor.size()]
+    axis = fn.tile_strategy.physical_dim(sizes, dim)
+    if fn.tile_strategy.runs_in_chunks(sizes[dim]) and is_one_value(
+        input_node, dim - ndim, fn.codegen.codegen_graphs
+    ):
+        # ``x[r, 1].expand(512)`` has 8 lanes beside a row in chunks of 8, and place 500
+        # is past them.  Each lane holds the value.
+        index_ast = expr_from_string("tl.zeros_like({index})", index=index_ast)
     ctx.cg.add_statement(
         statement_from_string(
             f"{result_var} = tl.gather({{input}}, {{index}}.to(tl.int32), axis={axis})",

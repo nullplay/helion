@@ -589,6 +589,13 @@ class TileStrategyDispatch:
             output.append(shape)
         return output
 
+    def runs_in_chunks(self, size: object) -> bool:
+        """Whether ``size`` is that of a reduction dim which a loop runs over."""
+        block_id = CompileEnvironment.current().resolve_block_id(size)
+        return block_id is not None and isinstance(
+            self.block_id_to_strategy.get_any(block_id), LoopedReductionStrategy
+        )
+
     def _dim_groups(self, dim_block_ids: Sequence[Sequence[int]]) -> list[list[int]]:
         """``compacted_dim_groups`` over the runs of every strategy."""
         return compacted_dim_groups(

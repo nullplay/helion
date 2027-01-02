@@ -18,6 +18,9 @@ from ...language import _decorators
 from ...language.reduce_ops import _reduce
 from ...language.reduce_ops import histogram
 from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
+from ..compile_environment import CompileEnvironment
+from ..roll_reduction import is_one_value
 
 if TYPE_CHECKING:
     from ..device_function import DeviceFunction
@@ -185,7 +188,6 @@ def _mask_input(
     ``_mask_to`` masks its lanes already.  hl.reduce is never rolled, so its
     reduction is persistent."""
     from ...language._tracing_ops import _mask_to
-    from ..compile_environment import CompileEnvironment
     from ..indexing_strategy import _padded_iota_dims
     from .tracing_ops import _typed_mask_select
 
@@ -287,15 +289,48 @@ def _(state: CodegenState) -> ast.AST:
     result a layout), counting the given mask's elements that a lane of the
     values holds: not the lanes past the end of a tile or of a padded literal
     extent."""
+    from .scan_ops import _literal_scan_mask
     from .scan_ops import _scanned_lanes_valid
 
     num_bins = state.proxy_arg(1)
-    masks = ["{mask}"] if state.proxy_arg(2) is not None else []
-    if (valid := _scanned_lanes_valid(state, state.proxy_tensor_arg(0), 0)) is not None:
-        masks.append(valid)
+    values = state.proxy_tensor_arg(0)
+    env = CompileEnvironment.current()
+    if env.backend_name != "gluon" and values.dtype not in (torch.int32, torch.uint32):
+        # Triton's own error does not name the cast.  (This code may be in an arm that the
+        # config does not take, as under ``if c.block_size > 64:``.)
+        message = (
+            f"hl.histogram of {values.dtype} values: cast them, "
+            "hl.histogram(values.to(torch.int32), ...)"
+        )
+        state.add_statement(
+            statement_from_string(
+                "tl.static_assert(False, {message})", message=ast.Constant(message)
+            )
+        )
+    size = values.size(0)
+    operands = {"value": state.ast_arg(0)}
+    masks = []
+    if state.proxy_arg(2) is not None:
+        operands["mask"] = state.ast_arg(2)
+        masks.append("{mask}")
+    scale = ""
+    assert state.fx_node is not None
+    if state.tile_strategy.runs_in_chunks(size) and all(
+        is_one_value(operand, -1, state.codegen.codegen_graphs)
+        for operand in state.fx_node.all_input_nodes
+    ):
+        # ``label[r].expand(512)`` has 8 lanes beside a row in chunks of 8.  Each holds
+        # the value, so a count of 8 stands for 512.
+        scale = f" // {{value}}.shape[0] * {size}"
+    else:
+        # (A stack of 6 beside a row of 6 in chunks has 8 lanes, and there is no mask of
+        # the 6.)
+        valid = _scanned_lanes_valid(state, values, 0) or _literal_scan_mask(
+            state, values, 0
+        )
+        if valid is not None:
+            masks.append(valid)
     mask = " & ".join(f"({m})" for m in masks) if masks else "None"
     return expr_from_string(
-        f"tl.histogram({{value}}, {num_bins}, mask={mask})",
-        value=state.ast_arg(0),
-        **({"mask": state.ast_arg(2)} if state.proxy_arg(2) is not None else {}),
+        f"tl.histogram({{value}}, {num_bins}, mask={mask}){scale}", **operands
     )

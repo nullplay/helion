@@ -210,6 +210,529 @@ def test_a_branch_inside_the_rows_loop_adds_its_chunk(
     assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
 
 
+def _add_at_stacked_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        hl.atomic_add(q, [r, torch.stack([i[3], i[1], i[0], i[2]])], 1.0)
+
+
+def _add_at_a_view_of_stacked_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[3], i[1], i[0], i[2]]) + 0
+        hl.atomic_add(q, [r, places[None, :]], 1.0)
+
+
+def _add_at_an_unsqueezed_stack(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[3], i[1], i[0], i[2]]).unsqueeze(1)
+        hl.atomic_add(q, [r, places], 1.0)
+
+
+def _add_at_a_stack_of_columns(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[3][None], i[1][None], i[0][None], i[2][None]], 1)
+        hl.atomic_add(q, [r, places], 1.0)
+
+
+def _flip_bits_at_stacked_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        hl.atomic_xor(q, [r, torch.stack([i[3], i[1], i[0], i[2]])], 5)
+
+
+def _add_at_gathered_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[3], i[1], i[0], i[2]])
+        hl.atomic_add(q, [r, torch.gather(places, 0, places)], 1.0)
+
+
+def _add_at_a_part_of_joined_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[3], i[1], i[0], i[2]])
+        hl.atomic_add(q, [r, hl.split(hl.join(places, places))[0]], 1.0)
+
+
+def _add_at_places_that_an_arm_changed(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        places = torch.stack([i[2], i[1], i[0], i[1]])
+        if x[r, 0] > 0:
+            places = places + 1
+        hl.atomic_add(q, [r, places], 1.0)
+
+
+def _add_at_places_that_the_arms_stack(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        if x[r, 0] > 0:
+            places = torch.stack([i[3], i[1], i[0], i[2]])
+        else:
+            places = torch.stack([i[2], i[3], i[1], i[0]])
+        hl.atomic_add(q, [r, places], 1.0)
+
+
+def _store_old_values_at_stacked_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        places = torch.stack([i[3], i[1], i[0], i[2]])
+        s[r, :] = x[r, :] * 2
+        s[r, places] = hl.atomic_max(q, [r, places], 1.0)
+
+
+def _add_at_places_beside_a_pinned_length(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, 0] = x[r, i[2].expand(4)].sum(0)
+        places = torch.stack([i[3], i[1], i[0], i[2]])
+        hl.atomic_add(q, [r, places[None, :]], 1.0)
+        q[r, :] = x[r, :] * 2 + q[r, :]
+
+
+@pytest.mark.parametrize(
+    ("fn", "static_shapes"),
+    [
+        # Each of the chunks would add at all four places.
+        (_add_at_stacked_places, True),
+        (_add_at_a_view_of_stacked_places, True),
+        (_add_at_an_unsqueezed_stack, True),
+        (_add_at_a_stack_of_columns, True),
+        (_flip_bits_at_stacked_places, True),
+        (_add_at_gathered_places, True),
+        (_add_at_a_part_of_joined_places, True),
+        (_add_at_places_that_an_arm_changed, True),
+        (_add_at_places_that_the_arms_stack, True),
+        # (The load at one place ties the row's length to the 4.)
+        (_add_at_places_beside_a_pinned_length, False),
+        # The second chunk would return what the first one stored.
+        (_store_old_values_at_stacked_places, True),
+    ],
+)
+def test_a_row_stays_whole_if_each_chunk_would_add_all_of_a_stack(
+    fn: Callable[..., None],
+    static_shapes: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dtype = torch.int32 if fn is _flip_bits_at_stacked_places else torch.float32
+    q = torch.zeros(5, 4, dtype=dtype)
+    args = (_numbers(5, 4), torch.zeros(5, 4), q, torch.arange(4))
+    bound = _assert_runs_as_eager(
+        fn,
+        args,
+        tmp_path,
+        monkeypatch,
+        static_shapes=static_shapes,
+        reduction_loops=[2],
+    )
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [True]
+
+
+def _add_at_the_counts_of_bins(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        counts = hl.histogram((i[:] % 4).to(torch.int32), 4)
+        hl.atomic_add(q, [r, counts], 1.0)
+
+
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_a_row_stays_whole_if_each_chunk_would_add_all_bins_of_a_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(8))
+    bound = _assert_runs_as_eager(
+        _add_at_the_counts_of_bins, args, tmp_path, monkeypatch, reduction_loops=[2]
+    )
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [True]
+
+
+def _add_a_stack_to_a_tile(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+    for t in hl.tile(q.size(0), block_size=4):
+        hl.atomic_add(q, [t], torch.stack([i[3], i[1], i[0], i[2]]).float())
+
+
+def _add_the_counts_of_bins_to_a_tile(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+    for t in hl.tile(q.size(0), block_size=4):
+        hl.atomic_add(q, [t], hl.histogram((i[:] % 3).to(torch.int32), 4).float())
+
+
+def _check_a_row_rolls_beside_a_tile_of_its_length(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The tile has no loop over the row, and adds once.
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(12), torch.arange(8))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def test_a_row_rolls_beside_a_tile_of_its_length_that_takes_a_whole_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _check_a_row_rolls_beside_a_tile_of_its_length(
+        _add_a_stack_to_a_tile, tmp_path, monkeypatch
+    )
+
+
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_a_row_rolls_beside_a_tile_of_its_length_that_takes_all_bins_of_a_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _check_a_row_rolls_beside_a_tile_of_its_length(
+        _add_the_counts_of_bins_to_a_tile, tmp_path, monkeypatch
+    )
+
+
+def _add_in_an_arm_beside_a_row_with_stacked_places(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    p: torch.Tensor,
+    z: torch.Tensor,
+    q: torch.Tensor,
+    i: torch.Tensor,
+) -> None:
+    for r in hl.tile(x.size(0)):
+        if x[0, 0] > 99:
+            x[r, :] = x[r, :] * 2
+        else:
+            hl.atomic_add(z, [r], x[r, 0])
+        p[r, :] = x[r, 0][:, None].expand(-1, y.size(1))
+    for r in hl.grid(y.size(0)):
+        y[r, :] = y[r, :] * 2
+        places = torch.stack([i[3], i[1], i[0], i[2], i[7], i[5], i[4], i[6]])
+        hl.atomic_add(q, [r, places], 1.0)
+
+
+def test_a_narrower_row_stays_whole_beside_one_with_stacked_places(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The store to ``p`` needs a loop over the 8, in a body that the loop over the 4 would
+    # change.  Without that loop the 4 would roll, and its ``else`` add once per chunk.
+    zeros = (torch.zeros(5, 8), torch.zeros(5), torch.zeros(5, 8))
+    args = (torch.ones(5, 4), _numbers(5, 8), *zeros, torch.arange(8))
+    bound = _assert_runs_as_eager(
+        _add_in_an_arm_beside_a_row_with_stacked_places,
+        args,
+        tmp_path,
+        monkeypatch,
+        reduction_loops=[2, 4],
+    )
+    pins = {slot.size_hint: slot.pinned for slot in bound.config_spec.reduction_loops}
+    assert pins == {4: True, 8: True}
+
+
+def _store_a_number_at_stacked_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        q[r, torch.stack([i[3], i[1], i[0], i[1]])] = 1.0
+
+
+def _add_the_sum_of_a_stack(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        total = torch.stack([x[r, 3], x[r, 1], x[r, 0], x[r, 2]]).sum(0)
+        hl.atomic_add(q, [r, slice(None)], x[r, :] + total)
+
+
+def _add_the_sum_of_two_rows(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        rows = torch.stack([x[r, :], x[r, :] + 1])
+        hl.atomic_add(q, [r, slice(None)], rows.sum(0))
+
+
+def _add_what_a_gather_reads_of_a_stack(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        values = torch.stack([x[r, 3], x[r, 1], x[r, 0], x[r, 2]])
+        places = x[r, :].abs().to(torch.int64) % 4
+        hl.atomic_add(q, [r, slice(None)], torch.gather(values, 0, places))
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        # It stores the same in each chunk, and tiles of 16 rows may need the chunks.
+        _store_a_number_at_stacked_places,
+        _add_the_sum_of_a_stack,
+        _add_the_sum_of_two_rows,
+        _add_what_a_gather_reads_of_a_stack,
+    ],
+)
+def test_a_row_rolls_beside_a_stack_that_each_chunk_may_take_whole(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(4))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _count_one_value(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        value = (i[1] + 1).to(torch.int32).expand(4)
+        q[r, 0] = hl.histogram(value, 16).amax(0).to(torch.float32)
+
+
+def _gather_from_one_value(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        q[r, 0] = torch.gather(x[r, 1].expand(4), 0, i[3][None]).sum(0)
+
+
+def _count_stacked_values(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        values = torch.stack([i[3], i[1], i[0], i[2]]).to(torch.int32)
+        q[r, 0] = hl.histogram(values, 16).amax(0).to(torch.float32)
+
+
+def _count_six_stacked_values(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        values = torch.stack([i[3], i[1], i[3], i[2], i[1], i[3]]).to(torch.int32)
+        q[r, 0] = hl.histogram(values, 16).sum(0).to(torch.float32)
+
+
+def _count_one_value_by_one_mask(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        value, one = (i[1] + 1).to(torch.int32), x[r, 2] > 0
+        counts = hl.histogram(value[None].expand(4), 16, mask=one.expand(4))
+        q[r, 0] = counts.amax(0).to(torch.float32)
+
+
+@pytest.mark.parametrize("fn", [_count_one_value, _count_one_value_by_one_mask])
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_a_count_of_one_value_beside_a_rows_chunks_has_all_its_places(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Beside chunks of 2 the 4 in the text has 2 lanes: a count of 2 for 4.
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(4))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+@pytest.mark.parametrize(
+    ("fn", "columns"), [(_count_stacked_values, 4), (_count_six_stacked_values, 6)]
+)
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_a_count_beside_a_rows_chunks_reads_the_whole_stack(
+    fn: Callable[..., None],
+    columns: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A stack of 6 has 8 lanes, and there is no mask of the 6 in chunks of 2.
+    shape = (5, columns)
+    args = (_numbers(*shape), torch.zeros(shape), torch.zeros(shape), torch.arange(6))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _count_one_value_as_long_as_a_large_row(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        counts = hl.histogram((i[1] + 1).to(torch.int32).expand(2097152), 16)
+        q[r, 0] = counts.amax(0).to(torch.float32)
+
+
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_a_count_beside_a_row_that_no_tile_holds_has_the_lanes_of_a_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shape = (1, 2097152)
+    args = (_numbers(*shape), torch.zeros(shape), torch.zeros(1, 1), torch.arange(4))
+    _assert_runs_as_eager(
+        _count_one_value_as_long_as_a_large_row,
+        args,
+        tmp_path,
+        monkeypatch,
+        reduction_loops=[2**19],
+    )
+
+
+def _gather_from_one_value_that_an_arm_changed(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        value = x[r, 1].expand(4)
+        if x[r, 0] > 0:
+            value = value + 1
+        q[r, 0] = torch.gather(value, 0, i[3][None]).sum(0)
+
+
+@pytest.mark.parametrize(
+    "fn", [_gather_from_one_value, _gather_from_one_value_that_an_arm_changed]
+)
+def test_a_gather_from_one_value_beside_a_rows_chunks_reads_a_lane_of_it(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Beside chunks of 2 the value has 2 lanes, and place 3 is past them.
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(4))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _count_one_value_by_a_stacked_mask(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        mask = torch.stack([x[r, 1] > 0, x[r, 0] > 0, x[r, 3] > 0, x[r, 2] > 0])
+        value = (i[1] + 1).to(torch.int32).expand(4)
+        q[r, 0] = hl.histogram(value, 16, mask=mask).amax(0).to(torch.float32)
+
+
+@skipIfTileIR("hl.histogram does not lower on TileIR")
+def test_the_lanes_of_one_value_matter_only_beside_a_loop() -> None:
+    args = (torch.ones(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(4))
+    with cpu_render_target():
+        codes = [
+            bound.to_code(helion.Config(reduction_loops=[size]))
+            for fn in (
+                _gather_from_one_value,
+                _count_one_value,
+                _count_one_value_by_a_stacked_mask,
+            )
+            for bound in [cpu_bind(helion.kernel(fn, static_shapes=True), args)]
+            for size in (None, 2)
+        ]
+    assert "tl.gather(expand, subscript.to(" in codes[0]
+    # (The place of a lane past the end of a tile may be -1.)
+    assert "tl.gather(expand, tl.zeros_like(subscript).to(" in codes[1]
+    scaled = [".shape[0] * 4" in code for code in codes]
+    # The mask of the last one is not one value: Triton refuses its 4 lanes beside 2.
+    assert scaled == [False, False, False, True, False, False]
+
+
+def _gather_along_the_stack_in_a_matrix(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        row = torch.stack([x[r, 2], x[r, 0], x[r, 1], x[r, 3]])
+        matrix = x[r, 1].expand(4)[:, None] * row[None, :]
+        q[r, 0] = torch.gather(matrix, 1, i[3].expand(4, 1)).amax((0, 1))
+
+
+def _gather_along_the_stack_in_columns(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        column = torch.stack([x[r, 2], x[r, 0], x[r, 1], x[r, 3]])
+        matrix = column[:, None] * hl.full([1, 4], 2.0)
+        q[r, 0] = torch.gather(matrix, 0, i[3].expand(1, 4)).amax((0, 1))
+
+
+@pytest.mark.parametrize(
+    "fn", [_gather_along_the_stack_in_a_matrix, _gather_along_the_stack_in_columns]
+)
+def test_a_gather_along_a_stack_in_a_matrix_of_its_size_keeps_its_place(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the other dim is one value: place 3 is not place 1.
+    args = (_numbers(5, 4), torch.zeros(5, 4), torch.zeros(5, 4), torch.arange(4))
+    bound = _assert_runs_as_eager(
+        fn,
+        args,
+        tmp_path,
+        monkeypatch,
+        static_shapes=False,
+        reduction_loops=[2],
+    )
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _gather_from_a_stack(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        s[r, :] = x[r, :] * 2
+        row = torch.stack([x[r, 2], x[r, 0], x[r, 1], x[r, 3], x[r, 1], x[r, 3]])
+        q[r, 0] = torch.gather(row, 0, i[3].expand(6)).sum(0)
+
+
+def _gather_from_a_stack_at_the_rows_places(
+    x: torch.Tensor, s: torch.Tensor, q: torch.Tensor, i: torch.Tensor
+) -> None:
+    for r in hl.grid(x.size(0)):
+        row = torch.stack([x[r, 2], x[r, 0], x[r, 1], x[r, 3], x[r, 1], x[r, 3]])
+        q[r, :] = torch.gather(row, 0, x[r, :].abs().to(torch.int64) % 6)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        # The stack has all of its lanes there, and the 6 places have those of a chunk.
+        _gather_from_a_stack,
+        # In the loop each chunk may read all of the stack, not its part of it.
+        _gather_from_a_stack_at_the_rows_places,
+    ],
+)
+def test_a_row_rolls_beside_a_gather_from_a_stack(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = (_numbers(5, 6), torch.zeros(5, 6), torch.zeros(5, 6), torch.arange(6))
+    bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[2])
+    assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
 def _store_the_places_of_a_sort(
     x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, p: torch.Tensor
 ) -> None:
@@ -988,7 +1511,7 @@ def _count_one_value_as_long_as_the_row(
         y[r, :] = y[r, :] * 2
 
 
-def _add_at_stacked_places(
+def _add_at_places_beside_a_wider_row(
     x: torch.Tensor,
     y: torch.Tensor,
     s: torch.Tensor,
@@ -1023,14 +1546,15 @@ def _check_a_row_stays_whole_beside_a_count(
 @pytest.mark.usefixtures("rows_that_no_tile_holds")
 @skipIfTileIR("hl.histogram does not lower on TileIR")
 def test_a_row_stays_whole_beside_a_count_of_one_value_as_long_as_it() -> None:
-    # Beside chunks of 2 the 4 in the text has 2 lanes, and the count is 2 for 4.
+    # (``computes_the_same_rolled`` knows nothing of a histogram, whose 4 has 2 lanes
+    # beside chunks of 2.)
     _check_a_row_stays_whole_beside_a_count(_count_one_value_as_long_as_the_row, 4)
 
 
 @pytest.mark.usefixtures("rows_that_no_tile_holds")
 def test_a_row_stays_whole_beside_an_atomic_at_stacked_places() -> None:
     # Each of the two chunks would add at all four places.
-    _check_a_row_stays_whole_beside_a_count(_add_at_stacked_places, 1)
+    _check_a_row_stays_whole_beside_a_count(_add_at_places_beside_a_wider_row, 1)
 
 
 def _sums_beside_a_wider_row(

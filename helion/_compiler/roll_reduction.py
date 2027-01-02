@@ -19,6 +19,8 @@ from ..language._tracing_ops import _host_tensor
 from ..language._tracing_ops import _if
 from ..language._tracing_ops import _while_loop
 from ..language._tracing_ops import is_for_loop_target
+from ..language.atomic_ops import atomic_add
+from ..language.atomic_ops import atomic_xor
 from ..language.creation_ops import full
 from ..language.matmul_ops import dot as hl_dot
 from ..language.matmul_ops import dot_scaled as hl_dot_scaled
@@ -56,9 +58,11 @@ from .utils import dim_subscripts
 if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from .compile_environment import BlockSizeInfo
     from .device_ir import DeviceIR
+    from .device_ir import GraphInfo
     from .device_ir import RolledReductionInfo
 
 _duplicate_ops: tuple[object, ...] = (
@@ -165,6 +169,32 @@ def rebuilt_per_chunk(node: torch.fx.Node, size: int) -> set[torch.fx.Node] | No
             return None
         pending.extend(sources)
     return needed
+
+
+def is_one_value(value: torch.fx.Node, axis: int, graphs: Sequence[GraphInfo]) -> bool:
+    """Whether ``value`` is one element all along ``axis``, counted from the last:
+    ``x[r, 1].expand(4) * 2``, also where an arm or a loop changes it."""
+    env = CompileEnvironment.current()
+    reads = LaneReads(graphs)
+    seen, pending = set[torch.fx.Node](), [value]
+    while pending:
+        node = pending.pop()
+        val = node.meta.get("val")
+        if node in seen or not isinstance(val, (torch.Tensor, list, tuple)):
+            continue
+        if isinstance(val, torch.Tensor) and (
+            val.ndim < -axis or env.known_equal(val.shape[axis], 1)
+        ):
+            continue
+        seen.add(node)
+        if not isinstance(val, torch.Tensor) or not (
+            ReductionRoller._is_pointwise(node)
+            or node.op == "placeholder"
+            or node.target in (operator.getitem, _tracing_ops._phi)
+        ):
+            return False
+        pending += reads.read_inputs(node)
+    return True
 
 
 class ReductionRoller:
@@ -658,10 +688,10 @@ class ReductionRoller:
         - a value with a second dim of that length, as ``v[:, :, None].expand(-1, -1, 64)``
           of a row of 64: its tile has one chunk for both;
         - a value from outside it with a dim of that length, which only the kernel's text
-          says: ``label[r].expand(64)`` has the lanes of a chunk there, which
-          ``hl.histogram`` would count, and ``torch.stack`` has all its members in each
-          chunk.  But pointwise operations, loads, stores and atomics may take one value
-          along the row or a view of it, also as a mask or as the place of each element;
+          says: ``label[r].expand(64)`` has the lanes of a chunk there, and
+          ``torch.stack`` has all its members in each chunk.  But pointwise operations,
+          loads, stores and atomics may take one value along the row or a view of it, also
+          as a mask or as the place of each element;
         - a store of elements that another access can reach in another chunk
           (rolled-sweep-interleaves-overlapping-views): any access of the tensor if one of
           the two goes by places, ``x[r, places]``, also the same one in another trip;
@@ -836,8 +866,8 @@ class ReductionRoller:
 
         There, a selection that anything but a store reads is refused, and its store
         covers the row.  Elsewhere a sum rebuilds the stack for each chunk
-        (``_reduction_arg``), ``follower_refusal`` finds the one that is stored, and any
-        other use of its literal lanes in the loop refuses the config."""
+        (``_reduction_arg``), ``follower_refusal`` finds the one that is stored, and
+        ``adds_all_of_a_stack`` the one that an atomic takes."""
         env = CompileEnvironment.current()
         dim: object
         if env.backend.runs_rolled_stores_by_lane():
@@ -858,6 +888,58 @@ class ReductionRoller:
             value.ndim > 0
             and env.resolve_block_id(value.shape[dim]) == self.rdim.block_id
         )
+
+    def adds_all_of_a_stack(self) -> bool:
+        """Whether an atomic of the loop over the dim takes a ``torch.stack`` with a row
+        for each place along the dim, or an ``hl.histogram`` with a bin for each, and adds
+        or returns something else if it runs again.  The stack has all of its rows in each
+        chunk, here 4 places for the 2 of a chunk:
+
+            for roffset_1 in tl.range(0, 4, 2):
+                tl.atomic_add(q + stacked_result, 1.0)
+
+        ``q[r, places] = 1.0`` stores the same in each chunk, and keeps its loop."""
+        env = CompileEnvironment.current()
+
+        def is_along(size: object) -> bool:
+            return env.resolve_block_id(size) == self.rdim.block_id
+
+        graphs = self.device_ir.graphs
+        reads = LaneReads(graphs)
+        seen: set[torch.fx.Node] = set()
+        pending = [
+            node
+            for graph_id in self.graph_id_to_info
+            for node in graphs[graph_id].graph.nodes
+            if memory_write_target(node) is not None
+            and (node.users or node.target in (atomic_add, atomic_xor))
+            # (A tile as long as the row may take all of a stack in a loop of its own.)
+            and self.should_go_in_inner_graph(node)
+        ]
+        while pending:
+            node = pending.pop()
+            # (``torch.gather`` may read any row of a stack, and has the lanes of its
+            # places.)
+            gathers = node.target is torch.ops.aten.gather.default
+            for value in [node.args[2]] if gathers else reads.read_inputs(node):
+                assert isinstance(value, torch.fx.Node)
+                val = value.meta.get("val")
+                # (``hl.split`` has two values.)
+                if value in seen or not isinstance(val, (torch.Tensor, list, tuple)):
+                    continue
+                if isinstance(val, torch.Tensor):
+                    if not any(map(is_along, val.shape)):
+                        continue
+                    if value.target is histogram:
+                        return True
+                    if value.target is torch.ops.aten.stack.default:
+                        dim = value.args[1] if len(value.args) > 1 else 0
+                        assert isinstance(dim, int)
+                        if is_along(val.shape[dim]):
+                            return True
+                seen.add(value)
+                pending.append(value)
+        return False
 
     def _is_one_element_along(self, value: object, axis: int) -> bool:
         """Whether ``value`` is known to be one element all along ``axis``, counted from

@@ -2268,6 +2268,10 @@ class _RdimRollAnalysis(NamedTuple):
 
 
 _REGROUPED_REASON = "a view splits or merges a literal dim of this length"
+_ALL_OF_A_STACK_REASON = (
+    "an atomic would take all of a stack or of a histogram in each chunk of a loop over "
+    "the reduction dim"
+)
 _PLACES_REASON = (
     "a loop over the reduction dim takes a sort's or a stack's result from outside it"
 )
@@ -2795,6 +2799,7 @@ class DeviceIR:
                 or env.backend.runs_rolled_stores_by_lane()
             ):
                 self._pin_unplaced_followers(rdims)
+                self._pin_rows_beside_stacks(rdims)
                 self.fusible_reduction_block_ids = {
                     rdim.block_id for rdim, _, _, fusible, _ in rdim_results if fusible
                 }
@@ -2931,6 +2936,22 @@ class DeviceIR:
                 or computes_the_same(spec)
             ):
                 spec.persistent_reason = _OTHER_VALUES_REASON
+
+    def _pin_rows_beside_stacks(self, rdims: list[BlockSizeInfo]) -> None:
+        """Pin the reduction_loops slot of each dim in whose loop an atomic would add all
+        of a stack or of a histogram once per chunk
+        (``ReductionRoller.adds_all_of_a_stack``).
+
+        Behind ``_pin_unplaced_followers``: a narrower row that stays whole beside this
+        one (``_ANOTHER_DIMS_LOOP_REASON``) would roll there if this one could not."""
+        rdims_by_block = {rdim.block_id: rdim for rdim in rdims}
+        for spec in CompileEnvironment.current().config_spec.reduction_loops:
+            if spec.pinned:
+                continue
+            infos = self._rolled_infos(spec.block_id)
+            roller = ReductionRoller(self, rdims_by_block[spec.block_id], infos)
+            if roller.adds_all_of_a_stack():
+                spec.persistent_reason = _ALL_OF_A_STACK_REASON
 
     def _no_tile_holds_the_rows(self) -> bool:
         """Whether Triton refuses each config with the pinned rows whole: a tile that the

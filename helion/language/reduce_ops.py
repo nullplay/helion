@@ -459,7 +459,8 @@ def histogram(
     lie in ``[0, num_bins)``: an element outside it lands in an unspecified bin
     (mask it off).  The op has no memory effects.
 
-    Lowers to ``tl.histogram`` on the Triton backend and to ``gl.histogram`` on
+    Lowers to ``tl.histogram`` on the Triton backend, which takes int32 and uint32
+    values only (``values.to(torch.int32)``), and to ``gl.histogram`` on
     the Gluon backend, whose result takes Triton's default layout for its
     shape; other backends refuse it.
 
