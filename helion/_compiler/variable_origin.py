@@ -432,12 +432,20 @@ class TileExtentOrigin(GridOrigin):
     The block size, clamped to the loop end on the last tile of a dim the
     block does not divide (``tile.end - tile.begin``); a mean over the tile
     divides by it rather than by the padded block.
+
+    ``merged_with`` holds the blocks of the tiles that a reshape merged with this
+    one.  If one of them is wider than 1, the merged dim counts whole blocks
+    (``DeviceFunction.block_of_dim``).
     """
+
+    merged_with: tuple[int, ...] = ()
 
     def host_str(self) -> str:
         from .device_function import DeviceFunction
 
-        return DeviceFunction.current().tile_extent_expr(self.block_id)
+        return DeviceFunction.current().tile_extent_expr(
+            self.block_id, self.merged_with
+        )
 
 
 @dataclasses.dataclass

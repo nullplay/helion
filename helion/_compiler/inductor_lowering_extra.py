@@ -699,6 +699,8 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
     size is the block itself or derived from it (``torch.cat([v, v], dim=1)``
     along the jagged dim sizes its dim ``2 * block``).  The tile cannot be
     flattened into a sibling loop afterwards, as for ``tile.end``.
+    A dim that merges several tiles, ``x[a, b].reshape(-1)``, holds the product
+    of their extents, or whole blocks (``TileExtentOrigin.merged_with``).
     """
     from ..language.tile_ops import _disable_flatten_get_tile
     from .compile_environment import CompileEnvironment
@@ -707,6 +709,18 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
     if padded_length is not None:
         return sympy.Integer(padded_length)
     env = CompileEnvironment.current()
+
+    def tile_extent(block: int, merged_with: tuple[int, ...] = ()) -> sympy.Symbol:
+        var = env.block_sizes[block].var
+        extent = env.cached_create_unbacked_symint(
+            ("tile_extent", var, *merged_with)
+        )._sympy_()
+        assert isinstance(extent, sympy.Symbol)
+        HostFunction.current().expr_to_origin[extent] = SymbolOrigin(
+            TileExtentOrigin(block, merged_with)
+        )
+        return extent
+
     if not isinstance(size, sympy.Symbol):
         if any(
             (block_id := env.get_block_id(symbol)) is not None
@@ -714,7 +728,12 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
             for symbol in size.free_symbols
         ):
             raise exc.InvalidJaggedTileUsage(_JAGGED_MEAN_UNSUPPORTED)
-        return size
+        blocks = env.merged_blocks(size)
+        extents = [
+            tile_extent(block, (*blocks[:i], *blocks[i + 1 :]))
+            for i, block in enumerate(blocks)
+        ]
+        return sympy.prod(extents) if extents else size
     block_id = env.get_block_id(size)
     if block_id is None:
         return size
@@ -723,13 +742,8 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
         return size
     if env.is_jagged_tile(block_id):
         raise exc.InvalidJaggedTileUsage(_JAGGED_MEAN_UNSUPPORTED)
-    extent = env.cached_create_unbacked_symint(("tile_extent", info.var))._sympy_()
-    assert isinstance(extent, sympy.Symbol)
-    HostFunction.current().expr_to_origin[extent] = SymbolOrigin(
-        TileExtentOrigin(block_id)
-    )
     _disable_flatten_get_tile(info.var)
-    return extent
+    return tile_extent(block_id)
 
 
 def _divided_by_count(total: TensorBox, count: ir.IRNode) -> TensorBox:
