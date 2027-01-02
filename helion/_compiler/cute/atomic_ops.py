@@ -55,6 +55,8 @@ from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
 from .iota_utils import ATOMIC_RANGE_COPIES
+from .iota_utils import access_dims
+from .iota_utils import cute_block_held_along
 from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import refuse_row_of_ranks
@@ -1456,6 +1458,29 @@ def _cute_atomic_indexed_blocks(
                             "cute",
                             "atomic slice and update value use distinct tile axes",
                         )
+
+    # In ``hl.atomic_add(out, [t, j[:]], x[t, :] + hl.arange(8))`` the trace has 8 for
+    # the symbolic length of ``j``: only the range says on which threads its elements are.
+    if state.fx_node is not None:
+        slots, operands = access_dims(state.fx_node)
+        for entry, dim in (slot for _, index in slots.values() for slot in index):
+            held = cute_block_held_along(state.codegen, entry, dim)
+            if held is not None:
+                has_block_size_index = True
+                indexed_block_ids.add(
+                    env.resolve_codegen_block_id(held, state.codegen, fx_graph)
+                )
+        # In ``hl.atomic_add(out, [t, slice(None)], x[t, r])`` the range ``r`` can have
+        # the lanes of a tile that it masks: each would add its element to a whole row.
+        for _, _, (operand, dim) in operands:
+            held = cute_block_held_along(state.codegen, operand, dim)
+            if held is not None and (
+                env.resolve_codegen_block_id(held, state.codegen, fx_graph)
+                not in indexed_block_ids
+            ):
+                raise exc.BackendUnsupported(
+                    "cute", "an hl.arange() added along a slice that has other lanes"
+                )
 
     uniform_value_blocks = _cute_uniform_index_value_blocks(state, index)
     if uniform_value_blocks is not None:

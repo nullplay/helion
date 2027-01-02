@@ -124,6 +124,8 @@ class DivergentCalls(NamedTuple):
     holding: frozenset[torch.fx.Node] = frozenset()
     # What ``elements_beside_dims`` gives.
     elements: Mapping[torch.fx.Node, frozenset[int]] = MappingProxyType({})
+    # What ``elements_deciding_on`` gives.
+    deciding: Mapping[torch.fx.Node, frozenset[int]] = MappingProxyType({})
 
 
 def divergent_loops(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
@@ -206,6 +208,17 @@ def elements_beside_dims(codegen: GenerateAST, node: torch.fx.Node) -> frozenset
     with such masks, a root loop goes without (``CuteRegeneration``).
     """
     return _divergent_calls(codegen).elements.get(node, frozenset())
+
+
+def elements_deciding_on(codegen: GenerateAST, node: torch.fx.Node) -> frozenset[int]:
+    """The blocks whose elements decide on the store or atomic ``node``, although no dim of its index and operands runs along them.
+
+    For this store that is the block of ``u``::
+
+        if ids[u] < 3:
+            hl.store(out, [t, hl.arange(8)], a[t][:, None].expand(t, 8))
+    """
+    return _divergent_calls(codegen).deciding.get(node, frozenset())
 
 
 def _may_meet(access: torch.fx.Node, store: torch.fx.Node) -> bool:
@@ -299,6 +312,7 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
                 ),
                 holding,
                 values.elements_beside_dims(bool(holding)),
+                values.elements_deciding_on(),
             )
     return state.divergent_calls
 
@@ -593,6 +607,17 @@ class _Values(Dependence[_Fact]):
                     found[node] = found.get(node, frozenset()) | blocks
         return found
 
+    def elements_deciding_on(self) -> dict[torch.fx.Node, frozenset[int]]:
+        """``elements_deciding_on`` of each store and atomic."""
+        found: dict[torch.fx.Node, frozenset[int]] = {}
+        for node in self._nodes:
+            if node.target is memory_ops.store or node.target in ATOMIC_OPS:
+                operands = [*map(_value, _nodes_of(node.args[2:]))]
+                dims = self._dims_of(node.args[1]) | self._held(operands)
+                beside = self._decides(node) - dims
+                found[node] = frozenset(b for b in beside if isinstance(b, int))
+        return found
+
     def _decides(self, node: torch.fx.Node) -> frozenset[_Fact]:
         """What decides on the store, load or loop ``node``: whether it runs, and on its place and operands or its iterations."""
         around = self._around(node.graph)
@@ -604,7 +629,11 @@ class _Values(Dependence[_Fact]):
         """The blocks whose masks the store, load or loop ``node`` has from the dims in its subscript."""
         if node.target not in (memory_ops.store, memory_ops.load):
             return frozenset()
-        index = [_value(entry) for entry in cast("Sequence[object]", node.args[1])]
+        return self._dims_of(node.args[1])
+
+    def _dims_of(self, subscript: object) -> frozenset[_Fact]:
+        """The blocks of the dims in a subscript."""
+        index = [_value(entry) for entry in cast("Sequence[object]", subscript)]
         # (The size of a tile stands for the tile in it, ``c.begin`` for no element of it.)
         return self._held(index) | {
             self._env.canonical_block_id(block)

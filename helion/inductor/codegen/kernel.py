@@ -2751,6 +2751,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             )
         ):
             return span
+        if output and (row := self.row_subscript(buffer, index, axes)):
+            return row
         return self.flat_subscript(buffer, index, axes, output=output)
 
     def tiled_subscript(
@@ -3134,6 +3136,76 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             value_axes,
             output=output,
         )
+
+    def row_subscript(
+        self, buffer: IRNode, index: sympy.Expr, axes: Sequence[str]
+    ) -> tuple[HelionTensorArg, list[str], TileShape] | None:
+        """Under CuTe, the parameter, subscript and shape that write a whole rdim, or a
+        segment of it, at an index that no view of the tiles has: through a view
+        [rows, r] of the storage, the row a value of the other tiles. For
+            out.index_copy_(0, i, torch.cat((-x, x), 1) * y.sum(-1, True))
+        with 128 values a row, at r + 128*tmp7, tmp7 = i[tile_x]:
+            out0[tmp7, 0:64] = tmp21
+            out0[tmp7, 64:128] = tmp29
+        The CuTe backend has no threads for a flat index of a part beside a sum over all
+        128, and refuses every config of
+            out0[hl.arange(64) + 128*tmp7.reshape([tile_x, 1])] = tmp21"""
+        if (
+            helion_config.backend != "cute"
+            or not self.persistent_reduction
+            or "r0_" not in axes
+        ):
+            return None
+        r = self.symbols["r0_"]
+        extent = int(self.extents["r0_"])
+        segment = None if self.reduce_segments else self.segment
+        if segment is not None:
+            extent = self.rdim_extent
+        lo, hi = segment or (0, extent)
+        expanded = sympy.expand(index)
+        stride = expanded.coeff(r)
+        start, rest = (expanded - stride * r).as_coeff_Add()
+        low, end = storage_range(buffer)
+        steps = [term.as_coeff_Mul()[0] for term in sympy.Add.make_args(rest)]
+        others = [axis for axis in axes if axis != "r0_"]
+        numbers = stride, start, low, end, *steps
+        if (
+            not all(isinstance(number, sympy.Integer) for number in numbers)
+            or r in rest.free_symbols
+            or stride <= 0
+            or self.index_axes(rest) != others
+        ):
+            return None
+        step = abs(sympy.gcd_list(steps))  # 128 in -128*tile_x.index
+        begin = low + (start - low) % step
+        written = (end - 1 - begin - (hi - lo - 1) * stride) // step + 1
+        # The part at its place in the rdim, or, of rolled columns, in the row: with
+        # out[i, 64:128] stored first, a view from 64 on ends ahead of the last row, and
+        # CuTe leaves out a store past the end of its view.
+        for first in (lo, int((begin - low) // stride) % extent):
+            offset = begin - first * stride
+            rows = (end - 1 - offset - (extent - 1) * stride) // step + 1
+            if offset >= low and first + hi - lo <= extent and rows >= written:
+                break
+        else:
+            return None
+        # No two rows share an element: they follow each other, or lie side by side.
+        if step < extent * stride and stride < rows * step:
+            return None
+        row = sympy.Symbol("row", integer=True, nonnegative=True)
+        code = self.index_tensor_expr((rest + start - begin) / step, others)
+        with self.rdim_state(extent, None):
+            found = self.leading_subscript(
+                buffer,
+                offset + step * row + stride * r,
+                axes,
+                (row, rows, code),
+                others,
+                output=True,
+            )
+        if found is not None and segment is not None:
+            found[1][-1] = f"{first}:{first + hi - lo}"
+        return found
 
     def note_rdim(self, arg: HelionTensorArg, coordinates: list[str]) -> None:
         """Keep the first full rdim of an input (in0[tile_x, :]) as the rdim

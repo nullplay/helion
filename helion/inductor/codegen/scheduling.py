@@ -1389,16 +1389,14 @@ class HelionScheduling(SIMDScheduling):
             return [kernel]
         self.probe(kernel_features, kernel)
         if kernel.scatters_rdim and not kernel.reduces_rdim:
-            # The sum of a row of one value, and a store of that row at a loaded index:
+            # The sum of a row of one value, and an add of that row at flipped columns,
+            # which no view of the rows has:
             #     rdim = hl.zeros([tile_x, 512]).size(1)
             #     tmp4 = tmp2 + tmp3  # tmp0 * 512.0 + 0.0
-            #     out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])] = ...
+            #     hl.atomic_add(out0, [511 - hl.arange(rdim) + 512*tile_x.index...], ...)
             # Without a reduction, the CuTe backend has no threads for hl.arange(512) in
-            # a store. For a tile_x of 1024 rows it takes the range for
-            # tile_x.index // 2, and each row stores one element (KNOWN_GAPS.md,
-            # cute-free-range-matched-to-a-tile-by-size). It refuses an hl.atomic_add()
-            # at such an index. So the sum stays a reduction, and comparisons keep the r
-            # that gives it threads.
+            # an hl.atomic_add(), and refuses it. So the sum stays a reduction, and
+            # comparisons keep the r that gives it threads.
             kernel_kwargs = {
                 **kernel_kwargs,
                 "keeps_reductions": True,

@@ -72,6 +72,7 @@ from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import unit_tile_scalar_origin
 from ..indexing_strategy import value_dim_positions
 from ..lane_loop_context import lane_context
+from ..rebound_dims import block_extent
 from ..runtime_tensor_guards import _prepared_guard_source
 from ..utils import compute_slice_size
 from ..utils import indexed_dims
@@ -171,6 +172,7 @@ from .indexing import match_cute_flat_row_tile_index
 from .indexing import match_cute_lane_remainder
 from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
+from .iota_utils import cute_block_held_along
 from .iota_utils import cute_free_arange_lanes
 from .lane_memory_order import unversioned_aot_holds_the_code
 from .scalar_integer import _integer_expression
@@ -201,6 +203,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Hashable
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
     from collections.abc import Set as AbstractSet
@@ -1734,7 +1737,9 @@ def _store_index_blocks(
 
     def reserve(entry: object, value: torch.Tensor) -> None:
         for axis, size in enumerate(value.shape):
-            block = env.resolve_block_id(size)
+            block = cute_block_held_along(state.codegen, entry, axis)
+            if block is None:
+                block = env.resolve_block_id(size)
             if block is None or env.known_equal(value.stride(axis), 0):
                 continue
             if complete_tile is None:
@@ -1778,12 +1783,8 @@ def _store_tile_covers_slice(state: CodegenState, block: int, slice_block: int) 
     assume that the destination, value and mask stay the same across
     them. Even the control flow can depend on the tile.
     Require one live, zero-based tile covering the entire slice, with
-    no other index using its element coordinate.
+    no other index using its element coordinate (``tile_covers_slice``).
     """
-    from ..reduction_strategy import PersistentReductionStrategy
-    from ..tile_strategy import PerThreadNDTileStrategy
-    from ..tile_strategy import _stepped_grid_block
-
     node = state.fx_node
     if node is None or node.target is not store:
         return True
@@ -1791,6 +1792,16 @@ def _store_tile_covers_slice(state: CodegenState, block: int, slice_block: int) 
     assert isinstance(index, (list, tuple))
     if sum(isinstance(entry, slice) for entry in index) < 2:
         return True
+    return tile_covers_slice(state, block, slice_block)
+
+
+def tile_covers_slice(state: CodegenState, block: int, slice_block: int) -> bool:
+    """Whether the lanes of this tile are one whole slice, and no index of the store or
+    the atomic has an element of its own on each, as ``i[t]`` has."""
+    from ..reduction_strategy import PersistentReductionStrategy
+    from ..tile_strategy import PerThreadNDTileStrategy
+    from ..tile_strategy import _stepped_grid_block
+
     env = CompileEnvironment.current()
     width = state.device_function.resolved_block_size(block)
     strategy = _cute_lane_strategy(state, block)
@@ -1833,6 +1844,10 @@ def _store_slice_loops(
 ) -> _SliceLoops:
     """Give broadcast slices sharing a lane independent store coordinates.
 
+    A slice shares its lane with another slice, or with an index tensor of its length:
+    in ``out[i[:], :] = s`` and ``hl.store(out, [slice(None), hl.arange(8)], s)`` both
+    run over one reduction block of 8.
+
     Look at the address *after* the store's rewrites. Equal slices can
     already have different blocks, or a split view, a pointer table or topk
     can supply a coordinate of its own. Keep each available lane (and its
@@ -1840,15 +1855,14 @@ def _store_slice_loops(
     the innermost dim when both are constant. The remaining dims walk their
     exact slice lengths.
     """
-    slices: dict[int, list[CuteDimResolution]] = {}
-    for dim in resolution.dims:
-        if (
-            dim.kind in ("slice", "replica", "partial_slice")
-            and dim.block_id is not None
-            and dim.index_expr == index_exprs[dim.tensor_dim]
-        ):
-            slices.setdefault(dim.block_id, []).append(dim)
-    if sum(map(len, slices.values())) < 2:
+    dims = [
+        dim
+        for dim in resolution.dims
+        if dim.kind in ("slice", "replica", "partial_slice")
+        and dim.block_id is not None
+        and dim.index_expr == index_exprs[dim.tensor_dim]
+    ]
+    if not dims:
         return ()
 
     env = CompileEnvironment.current()
@@ -1859,10 +1873,11 @@ def _store_slice_loops(
     indexed = None
     positions = value_dim_positions(subscript)
 
-    def varying_blocks(dim: CuteDimResolution) -> list[int | None]:
+    def varying_operands(
+        dim: CuteDimResolution,
+    ) -> Iterator[tuple[torch.fx.Node, torch.Tensor, int]]:
         # Each operand broadcasts from the right against the region.
         offset = positions.index(dim.pos) - len(positions)
-        blocks: list[int | None] = []
         for operand in node.args[2:4]:
             if not isinstance(operand, torch.fx.Node):
                 continue
@@ -1870,11 +1885,62 @@ def _store_slice_loops(
             if not isinstance(value, torch.Tensor):
                 continue
             axis = offset + value.ndim
-            if axis < 0 or _cute_constant_along(operand, axis):
-                continue
+            if axis >= 0 and not _cute_constant_along(operand, axis):
+                yield operand, value, axis
+
+    # In ``out[t, :, :] = (a[t][:, None] + hl.arange(8))[:, None, :]`` the first slice can
+    # have the lanes of the range, and the second those of a tile of 8: they change places.
+    for i in range(len(dims)):
+        dim = dims[i]
+        held: set[int | None] = set()
+        exchanged = False
+        assert dim.block_id is not None
+        one_element = (
+            env.block_sizes[dim.block_id].is_tile
+            and block_extent(env, state.config, dim.block_id) == 1
+        )
+        for operand, value, axis in varying_operands(dim):
+            own = env.get_block_id(value.shape[axis])
+            if own is None:
+                held.add(cute_block_held_along(state.codegen, operand, axis))
+            elif not one_element:
+                # An exchange has brought this dim to the lanes of the slice.
+                exchanged = True
+            elif block_extent(env, state.config, own) != 1:
+                # None runs for a slice on a tile of one element (``rebound_block_dims``).
+                held.add(own)
+        held -= {None, dim.block_id}
+        if not held:
+            continue
+        k = next((k for k, other in enumerate(dims) if {other.block_id} == held), None)
+        # (An operand that an exchange has brought here can't move to the other slice.)
+        if k is None or exchanged:
+            raise exc.BackendUnsupported(
+                "cute", "an hl.arange() stored along a slice that has other lanes"
+            )
+        turned = [(i, dims[k])]
+        if not any(varying_operands(dims[k])):
+            turned.append((k, dim))
+        for place, source in turned:
+            moved = dims[place]
+            idx = subscript[moved.pos]
+            assert isinstance(idx, slice) and source.block_id is not None
+            lane = _cute_active_index_var(state, source.block_id)
+            assert lane is not None
+            index_exprs[moved.tensor_dim] = _cute_slice_index_expr(state, idx, lane)
+            dims[place] = dataclasses.replace(moved, block_id=source.block_id)
+    slices: dict[int, list[CuteDimResolution]] = {}
+    for dim in dims:
+        slices.setdefault(cast("int", dim.block_id), []).append(dim)
+
+    def varying_blocks(dim: CuteDimResolution) -> list[int | None]:
+        blocks: list[int | None] = []
+        for operand, value, axis in varying_operands(dim):
             # A tile of one element broadcasts its current element over a
             # slice, even when its traced size is a block symbol.
-            block = env.resolve_block_id(value.shape[axis])
+            block = cute_block_held_along(state.codegen, operand, axis)
+            if block is None:
+                block = env.resolve_block_id(value.shape[axis])
             if (
                 block is not None
                 and env.block_sizes[block].is_tile
@@ -1905,7 +1971,7 @@ def _store_slice_loops(
                 continue
             # Even with a complete tile for the second slice, the first
             # can share its lane with a range or a table index of the
-            # same length. Loop over it only for such a pair of slices.
+            # same length.
             peer = next(
                 (
                     slices[b][0]
@@ -1914,8 +1980,6 @@ def _store_slice_loops(
                 ),
                 None,
             )
-            if peer is None:
-                continue
         else:
             peer = group[1]
         if indexed is None:
@@ -1926,7 +1990,9 @@ def _store_slice_loops(
         if env.block_sizes[block].is_tile:
             occupied = not _store_tile_covers_slice(state, block, block)
         keep: CuteDimResolution | None = None
-        description = describe_store_slices(node, group[0].tensor_dim, peer.tensor_dim)
+        description = describe_store_slices(
+            node, group[0].tensor_dim, None if peer is None else peer.tensor_dim
+        )
         for dim in group:
             blocks = varying_blocks(dim)
             if not blocks:
@@ -5633,12 +5699,11 @@ def _codegen_cute_store_expand_broadcast_tile(
         loaded = value_dim_positions(load_subscript_proxy)
         if not lanes.complete and not load_along_tile:
             # Loaded columns: the value has no dim along the tile.  Outside
-            # the lane model an index tensor of the load gets its thread axis
-            # by its size, which can be this tile's (KNOWN_GAPS.md,
-            # cute-free-range-matched-to-a-tile-by-size): the load's
-            # coordinate would then walk the tile.  Decided from the load's
-            # side, ahead of the pairing below, whose filters are no way
-            # around it: on a dim of the value that an index tensor of the
+            # the lane model an index tensor of the load can have the lanes of
+            # this tile, and this refuses also where it has others: the load's
+            # coordinate would else walk the tile.  Decided from
+            # the load's side, ahead of the pairing below, whose filters are no
+            # way around it: on a dim of the value that an index tensor of the
             # load makes, the store may have no index tensor of any shape
             # (the same range, another, a tensor of several dims).  Through
             # a slice there the load's range takes the slice's coordinate.

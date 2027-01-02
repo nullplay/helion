@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     from .host_zero_fills import ZeroFill
     from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
+    from .iota_utils import RangeLanes
     from .loop_lengths import DivergentCalls
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
@@ -142,6 +143,9 @@ if TYPE_CHECKING:
 
 
 CUTE_MASK_COLUMN_VALUES = "cute_mask_column_values"
+# For a load through a pointer table whose mask a thread holds for all columns: how many
+# there are, and the mask's dim along them.
+CUTE_MEMBER_MASK_COLUMN = "cute_member_mask_column"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -461,6 +465,8 @@ class CuteCodegenState:
     # Positional lane classes of the free ``hl.arange`` dims, the synthetic
     # axis keys when they cover the kernel (``cute/iota_utils.py``).
     free_arange_lanes: FreeArangeLanes | None = None
+    # The ranges that need the same lanes (``cute_range_lanes``).
+    range_lanes: list[RangeLanes] | None = None
     # ``(load/store node, synthetic axis key) -> index position``: one
     # synthetic lane may address only one index dim of a given access.
     synthetic_arange_access_positions: dict[tuple[Node, object], int] = (

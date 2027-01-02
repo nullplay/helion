@@ -20,6 +20,7 @@ from torch.fx import Node
 from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
+from ..._utils import next_power_of_2
 from ...language import _tracing_ops
 from ..ast_extension import statement_from_string
 from ..device_ir import ForLoopGraphInfo
@@ -747,6 +748,16 @@ class FragmentMemoryEmitter(FragmentContext):
             )
         )
 
+    def tile_holds(self, dim: int | torch.SymInt, size: int) -> bool:
+        """Whether ``dim`` is that of a tile over ``size`` elements, or over 6 that are
+        padded to 8."""
+        block = self.env.get_block_id(dim)
+        rows = None if block is None else self.env.block_sizes[block].size
+        if not isinstance(rows, (int, torch.SymInt)):
+            return False
+        rows = self.env.size_hint(rows)
+        return size in (rows, next_power_of_2(rows))
+
     def memory(
         self,
         node: Node,
@@ -783,11 +794,29 @@ class FragmentMemoryEmitter(FragmentContext):
         )
         # A scalar or broadcast value does not describe the indexed write
         # domain. Use the same destination shape rule as fake tensor loads.
-        shape = self.shape(
-            SubscriptIndexing.node_shape(node) if store else output.shape
-        )
+        accessed = SubscriptIndexing.node_shape(node) if store else output.shape
+        shape = self.shape(accessed)
         extra_mask = node.args[3] if store else node.args[2]
         mask_value = values[extra_mask] if isinstance(extra_mask, Node) else extra_mask
+        stored = values.get(cast("Node", node.args[2])) if store else None
+        for name, operand in (("mask", mask_value), ("value", stored)):
+            # ``hl.store(out, [t], a[t], extra_mask=hl.arange(8) < 5)`` with a ``t`` of one.
+            # (A dim of 17 can have 32 lanes, and a tile of 16 over 8 rows holds them
+            # all.)
+            if isinstance(operand, Fragment) and any(
+                size != 1
+                and next_power_of_2(size) != next_power_of_2(own)
+                and not (size < own and self.tile_holds(dim, size))
+                for size, own, dim in zip(
+                    reversed(operand.shape),
+                    reversed(shape),
+                    reversed(accessed),
+                    strict=False,
+                )
+            ):
+                raise exc.BackendUnsupported(
+                    "cute", f"a {name} of {operand.shape} at an access of {shape}"
+                )
         if isinstance(tensor, Fragment):
             if (
                 not store
