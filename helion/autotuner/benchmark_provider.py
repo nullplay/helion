@@ -1820,6 +1820,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # ``worker_kernel_timer_available``'s answer, once asked.
         self._worker_kernel_timer: bool | None = None
         self._last_benchmark_failure_status: Literal["error", "timeout"] | None = None
+        # What ``_benchmark_function`` has timed last, if it got that far.  Under
+        # ``autotune_with_torch_compile_fusion`` it is not the function whose results it
+        # checks: that one is the kernel without the fusion.
+        self._timed_function: CompiledConfig | None = None
         self._no_viable_config_error: Exception | None = None
         # Configs of the batch in progress whose compile has started; read by
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
@@ -6322,6 +6326,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     continue
                 record_started_result(result_index, config_id, compile_time)
                 self._last_benchmark_failure_status = None
+                self._timed_function = None
                 accuracy_failure_count = len(self._accuracy_failure_config_ids)
                 compiler_seed_source = self._is_compiler_seed_config(config) or (
                     source_hash is not None
@@ -6383,7 +6388,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 results[result_index] = BenchmarkResult(
                     config=config,
-                    fn=fn,
+                    # Later rounds time it again.
+                    fn=fn if self._timed_function is None else self._timed_function,
                     perf=perf,
                     status=status,
                     compile_time=compile_time,
@@ -6657,6 +6663,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # Defensive: if `capture_output().__enter__` itself raises, the except
         # handler below still needs `_captured_output` bound.
         _captured_output: list[str] = [""]
+        launched = [fn]
+        outer = sys.exc_info()[1]
         try:
             # TODO(jansel): early exit with fewer trials if early runs are slow
             self.log.debug(lambda: f"Running {config} at {datetime.datetime.now()}")
@@ -6694,10 +6702,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 return inf
 
             with capture_output() as _captured_output:
-                with _searching_candidates():
-                    benchmark_function = self.kernel.bench_compile_config(
-                        config, allow_print=False
-                    )
+                benchmark_function, error = self._function_to_time(
+                    config, fn, working_args
+                )
+            if error is not None:
+                raise error
+            if benchmark_function is None:
+                self.log.debug(lambda: f"Compiling {config!r} failed on a peer rank")
+                return inf
+            self._timed_function = benchmark_function
+            if benchmark_function is not fn:
+                launched.append(benchmark_function)
+
+            with capture_output() as _captured_output:
                 benchmark_function(*working_args)  # warmup benchmark kernel
 
                 t1 = time.perf_counter()
@@ -6748,7 +6765,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # e.__traceback__ holds references to all local variables in the call stack frames.
             # When a Triton kernel fails, the output tensors allocated by the Helion kernel function
             # were being held by the traceback, preventing them from being freed.
-            e.__traceback__ = None
+            # (Not by assignment: an exception can be a frozen dataclass.)
+            BaseException.with_traceback(e, None)
             maybe_dump_triton_failure(
                 self.kernel,
                 config,
@@ -6766,22 +6784,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     error=f"{type(e).__qualname__}: {message}",
                     isolation=self._in_process_benchmark_reason(),
                 ) from e
-            _backend = getattr(getattr(self, "config_spec", None), "backend", None)
-            action = (
-                _backend.classify_autotune_exception(e)
-                if _backend is not None
-                else None
-            ) or classify_triton_exception(e)
-            if (
-                action == "raise"
-                and dist.is_initialized()
-                and not self.kernel.takes_launcher
-            ):
-                # A callable given to ``helion.autotuner.autotune`` may raise any error
-                # for a config that it cannot run. The benchmark worker, which does not
-                # run with torch.distributed, skips the config then.
-                action = "warn"
-            if self.settings.autotune_ignore_errors:
+            action = self._action_on(e)
+            if action is None:
                 pass
             elif action == "raise":
                 decorator = self.kernel.format_kernel_decorator(config, self.settings)
@@ -6822,9 +6826,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.kernel.maybe_log_repro(self.log.debug, self.args, config)
 
             self._record_compile_failure(config, e)
+            # The errors that it followed have frames with tensors, too, and the next
+            # config needs the memory.
+            _detach_error(e, outer)
             return inf
         finally:
-            self._clear_jit_fast_path_caches(fn)
+            for function in launched:
+                self._clear_jit_fast_path_caches(function)
 
     def _benchmark_function_subprocess(
         self,
@@ -7387,6 +7395,68 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             ):
                 raise
             return (), e
+
+    def _action_on(self, error: Exception) -> str | None:
+        """What a search does when a config ends in ``error``: "raise" it, or skip the
+        config with a message ("warn", "debug") or without one (None)."""
+        if self.settings.autotune_ignore_errors:
+            return None
+        backend = getattr(getattr(self, "config_spec", None), "backend", None)
+        action = (
+            backend.classify_autotune_exception(error) if backend is not None else None
+        ) or classify_triton_exception(error)
+        if (
+            action == "raise"
+            and dist.is_initialized()
+            and not self.kernel.takes_launcher
+        ):
+            # A callable given to ``helion.autotuner.autotune`` may raise any error
+            # for a config that it cannot run. The benchmark worker, which does not
+            # run with torch.distributed, skips the config then.
+            return "warn"
+        return action
+
+    def _function_to_time(
+        self, config: Config, checked: CompiledConfig, args: Sequence[object]
+    ) -> tuple[CompiledConfig | None, Exception | None]:
+        """``bench_compile_config``, or the error with which it failed on this rank.
+        Neither of them if it failed on another rank only.
+
+        With torch.compile's fusion it is not ``checked``, which has run on ``args``.  The
+        tensors that it makes to run on, or its results, may not fit on each device, and
+        a rank that launched alone could wait there for the others.  So the ranks of a
+        process group agree once its host code has run up to the launch.  If the error of
+        a rank ends the search there, each of the others gets one that does.
+
+        The error is for the caller to raise, outside of ``capture_output``: a context
+        manager sets the traceback of an error, which one with read-only attributes
+        refuses by another error, on this rank only."""
+        group = self.kernel.env.process_group_name
+        function: CompiledConfig | None = None
+        error: Exception | None = None
+        try:
+            with _searching_candidates():
+                function = self.kernel.bench_compile_config(config, allow_print=False)
+            if group is not None and function is not checked:
+                error = _triton_compile(function, args, config, self.kernel)
+        except Exception as e:
+            error = e
+        if error is not None and match_unrecoverable_runtime_error(error):
+            # (Without the others: the device may be in a bad state.)
+            return None, error
+        ends_here = error is not None and self._action_on(error) == "raise"
+        failures = [
+            failure
+            for failure in all_gather_object(
+                None if error is None else (runtime_error_message(error), ends_here),
+                process_group_name=group,
+            )
+            if failure is not None
+        ]
+        for message, ends in failures:
+            if ends and not ends_here:
+                return None, exc.AutotuneError(f"on a peer rank, {message}")
+        return (None, error) if failures else (function, None)
 
     def _ready_on_all_ranks(self, config: Config, error: Exception | None) -> bool:
         """Whether no rank failed to get ready for the launch of ``config``, this one with

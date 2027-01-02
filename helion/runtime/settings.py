@@ -1632,7 +1632,10 @@ class Settings(_Settings):
         "autotune_with_torch_compile_fusion": (
             "If True, autotuning benchmarks the fused kernel (with epilogue/prologue) "
             "to pick configs optimal for the actual fused workload. Default False. "
-            "Has no effect unless torch_compile_fusion is also True. "
+            "Has no effect unless torch_compile_fusion is also True, or on a backend "
+            "that fuses nothing. If no config of the fused kernel runs in the "
+            "benchmark, for example for lack of memory, the kernel is tuned alone, with "
+            "a warning. "
             "Set HELION_AUTOTUNE_WITH_TORCH_COMPILE_FUSION=1 to enable globally."
         ),
         "autotune_log_search_space": (

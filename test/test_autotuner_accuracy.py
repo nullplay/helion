@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextlib import nullcontext
 from contextlib import redirect_stderr
 import csv
 import dataclasses
@@ -2448,7 +2449,149 @@ class TestAutotuneIgnoreErrors(TestCase):
             result = search.benchmark_provider._benchmark_function("cfg", compiled_fn)
 
         self.assertEqual(result, 1.25)
-        clear.assert_called_once_with(compiled_fn)
+        # The function whose results are checked, and the one that is timed.
+        self.assertEqual(
+            [call.args for call in clear.call_args_list], [(compiled_fn,), (bench_fn,)]
+        )
+
+    @pytest.mark.cpu_only
+    def test_a_result_has_the_function_that_was_timed(self):
+        """Later rounds of a search time it again.  With torch.compile's fusion it is
+        not the function whose results are checked, which a config that fails keeps."""
+        settings = Settings(
+            autotune_accuracy_check=False,
+            autotune_ignore_errors=True,
+            autotune_precompile=None,
+            autotune_log_level=logging.CRITICAL,
+        )
+        search = mock_search(settings, ("arg0",))
+        checked, timed = Mock(return_value=None), Mock(return_value=None)
+        fails = Mock(side_effect=RuntimeError("no launch"))
+        both = Mock(return_value=None)
+        search.kernel.env = SimpleNamespace(process_group_name=None, device=DEVICE)
+        search.kernel.compile_config = Mock(side_effect=[checked, fails, both])
+        search.kernel.bench_compile_config = Mock(side_effect=[timed, both])
+        cleared = []
+        search.benchmark_provider._clear_jit_fast_path_caches = cleared.append
+        with (
+            patch("helion.autotuner.benchmark_provider.synchronize_device"),
+            patch("helion.autotuner.benchmark_provider.do_bench", return_value=1.25),
+        ):
+            result, failed, alike = search.benchmark_batch(
+                [helion.Config(block_sizes=[size]) for size in (1, 2, 4)]
+            )
+
+        self.assertEqual(result.perf, 1.25)
+        self.assertIs(result.fn, timed)
+        self.assertEqual(failed.status, "error")
+        self.assertIs(failed.fn, fails)
+        self.assertIs(alike.fn, both)
+        # Each function may hold the tensors of its last launch.
+        self.assertEqual(cleared, [checked, timed, fails, both])
+
+    @pytest.mark.cpu_only
+    def test_the_ranks_agree_on_the_function_to_time(self):
+        """With torch.compile's fusion it makes tensors to run on and results, which may
+        not fit on each device.  A rank that launched alone would wait for the others.  An
+        error that no config is expected to end in ends the search on all ranks."""
+        no_memory = torch.OutOfMemoryError("CUDA out of memory.")
+        bug = TypeError("a bug here")
+        fault = RuntimeError("CUDA error: an illegal memory access was encountered")
+
+        @dataclasses.dataclass(frozen=True)
+        class ReadOnlyError(RuntimeError):
+            reason: str
+
+        read_only = ReadOnlyError("CUDA out of memory.")
+        module = "helion.autotuner.benchmark_provider"
+        # (this rank's error, whether its host code has it, and the other rank's with
+        # whether that one ends its search)
+        for error, in_launch, peer, ends in (
+            (None, False, None, "timed"),
+            (no_memory, False, None, "skipped"),
+            (no_memory, True, None, "skipped"),
+            (read_only, True, None, "skipped"),
+            (None, False, ("CUDA out of memory.", False), "skipped"),
+            (bug, False, None, "TypeError: a bug here"),
+            (bug, True, None, "TypeError: a bug here"),
+            (None, False, ("a bug", True), "on a peer rank, a bug"),
+            (no_memory, False, ("a bug", True), "on a peer rank, a bug"),
+            (bug, False, ("another bug", True), "TypeError: a bug here"),
+            (fault, True, None, "illegal memory access"),
+        ):
+            with self.subTest(error=error, in_launch=in_launch, peer=peer):
+                settings = Settings(
+                    autotune_accuracy_check=False,
+                    autotune_ignore_errors=False,
+                    autotune_precompile=None,
+                    autotune_log_level=logging.CRITICAL,
+                )
+                search = mock_search(settings, ("arg0",))
+                checked, timed = Mock(return_value=None), Mock(return_value=None)
+                search.kernel.env = SimpleNamespace(
+                    process_group_name="ranks", device=DEVICE
+                )
+                search.kernel.bench_compile_config = Mock(
+                    side_effect=[timed if error is None or in_launch else error]
+                )
+                asked = []
+
+                def gather(mine, process_group_name, asked=asked, peer=peer):
+                    asked.append(mine)
+                    # (Both ranks made their copies and accept the results.)
+                    return [mine, mine if len(asked) < 3 else peer]
+
+                with (
+                    patch(f"{module}.synchronize_device"),
+                    patch(f"{module}.do_bench", return_value=1.25),
+                    patch(f"{module}.all_gather_object", gather),
+                    patch(
+                        f"{module}._triton_compile",
+                        return_value=error if in_launch else None,
+                    ) as prepare,
+                    nullcontext()
+                    if ends in ("timed", "skipped")
+                    else self.assertRaisesRegex(Exception, ends),
+                ):
+                    config = helion.Config(block_sizes=[1])
+                    perf = search.benchmark_provider._benchmark_function(
+                        config, checked
+                    )
+                    self.assertEqual(perf, 1.25 if ends == "timed" else math.inf)
+                # Its host code runs up to the launch ahead of the agreement.
+                prepared = [call.args[:2] for call in prepare.call_args_list]
+                made = error is None or in_launch
+                self.assertEqual(prepared, [(timed, ("arg0",))] if made else [])
+                # (The device may be unusable after a fault, so that it asks no one.)
+                own = None if error is None else (str(error), error is bug)
+                self.assertEqual(asked, [True, True] + [own] * (error is not fault))
+                checked.assert_called_once()
+                self.assertEqual(timed.call_count, int(ends == "timed"))
+
+    @pytest.mark.cpu_only
+    def test_the_function_that_was_checked_is_not_compiled_twice(self):
+        """Without a fusion, ``bench_compile_config`` gives the same one again."""
+        settings = Settings(
+            autotune_accuracy_check=False,
+            autotune_precompile=None,
+            autotune_log_level=logging.CRITICAL,
+        )
+        search = mock_search(settings, ("arg0",))
+        checked = Mock(return_value=None)
+        search.kernel.env = SimpleNamespace(process_group_name="ranks", device=DEVICE)
+        search.kernel.bench_compile_config = Mock(return_value=checked)
+        module = "helion.autotuner.benchmark_provider"
+        with (
+            patch(f"{module}.synchronize_device"),
+            patch(f"{module}.do_bench", return_value=1.25),
+            patch(f"{module}.all_gather_object", lambda mine, **_: [mine, mine]),
+            patch(f"{module}._triton_compile") as prepare,
+        ):
+            perf = search.benchmark_provider._benchmark_function(
+                helion.Config(block_sizes=[1]), checked
+            )
+        self.assertEqual(perf, 1.25)
+        prepare.assert_not_called()
 
     def test_benchmark_function_clears_jit_fast_path_caches_on_error(self):
         settings = Settings(
