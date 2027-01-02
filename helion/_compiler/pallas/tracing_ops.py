@@ -6619,7 +6619,7 @@ def _tile_mask_expr(
     env = CompileEnvironment.current()
     backend = env.backend
     for dim, size in enumerate(input_sizes):
-        index = env.resolve_block_id(size)
+        index = state.device_function.block_of_dim(size)
         if index is None or (
             block_ids is not None and env.canonical_block_id(index) not in block_ids
         ):
@@ -6634,16 +6634,13 @@ def _tile_mask_expr(
             mask_terms.extend(
                 f"(({index_var}) < ({bound}))" for bound in physical_bounds
             )
-        expand = state.tile_strategy.expand_str(input_sizes, dim)
-        if env.is_jagged_tile(index):
-            mask_shape = env.jagged_tile_mask_shapes[index]
-            expand = state.tile_strategy.jagged_tile_expand_str(
-                mask_shape, input_sizes, dim
-            )
         # Cast bool mask to float before expanding — Mosaic cannot
         # reshape bool vectors (e.g. vector<32xi1> → vector<32x1xi1>).
-        mask = " & ".join(f"({term})" for term in mask_terms)
-        expr = f"(({mask}).astype(jnp.float32){expand})"
+        mask = f"({' & '.join(f'({term})' for term in mask_terms)}).astype(jnp.float32)"
+        if env.is_jagged_tile(index):
+            expr = state.tile_strategy.jagged_tile_mask(mask, index, input_sizes, dim)
+        else:
+            expr = f"({mask}{state.tile_strategy.expand_str(input_sizes, dim)})"
         if expr not in mask_exprs:
             mask_exprs.append(expr)
     if not mask_exprs:
