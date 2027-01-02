@@ -44,6 +44,7 @@ import inspect
 import itertools
 import math
 import operator
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -349,6 +350,15 @@ def execute_thread_program(
         pointer.store(old + val)
         return old
 
+    shared: dict[tuple[tuple[int, ...], int], list[float]] = {}
+
+    def alloc_smem(dtype: object, size: int) -> list[float]:
+        # One allocation of the CTA for each place in the code.
+        key = (current["block"], sys._getframe(1).f_lineno)
+        if key not in shared:
+            shared[key] = [math.nan] * size
+        return shared[key]
+
     def launcher(
         function: Callable[..., Any],
         grid: tuple[int, ...],
@@ -368,6 +378,7 @@ def execute_thread_program(
             threads.reverse()
         for cta in ctas:
             current["block"] = (*cta, *((0,) * (3 - len(cta))))
+            shared.clear()
             if not inspect.isgeneratorfunction(function):
                 for thread in threads:
                     current["thread"] = thread
@@ -428,7 +439,10 @@ def execute_thread_program(
                 block_idx=lambda: current["block"],
                 thread_idx=lambda: current["thread"],
                 atomic_add=atomic_add,
+                alloc_smem=alloc_smem,
             ),
+            # Of one dimension.
+            make_tensor=lambda memory, shape: memory,
             crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
             # A thread's own array of one dimension, which starts with zeros here.
             make_rmem_tensor=lambda size, dtype: (

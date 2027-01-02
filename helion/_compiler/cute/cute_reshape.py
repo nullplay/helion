@@ -479,6 +479,16 @@ def _flattened_coord_period(
     return 1
 
 
+def flattened_coord_is_exact(cg: GenerateAST, block_id: int) -> bool:
+    """Whether ``_get_block_local_coord`` counts the elements of the unflattened tile."""
+    strategy = flattened_tile_strategy(cg, block_id)
+    size = cg.device_function.resolved_block_size(block_id)
+    return strategy is None or (
+        isinstance(size, int)
+        and _flattened_coord_period(cg, strategy, block_id) % size == 0
+    )
+
+
 def check_flattened_view_coord(
     cg: GenerateAST, info: Mapping[object, object], description: str
 ) -> None:
@@ -2377,11 +2387,13 @@ def cute_lane_loops_active(cg: GenerateAST) -> bool:
     )
 
 
-def describe_store_slices(node: Node, first: int, second: int) -> str:
+def describe_store_slices(node: Node, first: int, second: int | None) -> str:
     target = node.args[0]
     name = (
         f"stack tensor like {target[0]}" if isinstance(target, tuple) else str(target)
     )
+    if second is None:
+        return f"store to {name} along dim {first} and an index of its length"
     return f"store to {name} along dims {first} and {second}"
 
 
@@ -2725,13 +2737,21 @@ def codegen_cute_rebound_exchange(
         for size in value_val.shape
         if (block_id := env.get_block_id(size)) is not None
     }
+
+    def thread_axis(block_id: int) -> int | None:
+        loops = cg.active_device_loops.get(block_id)
+        return loops[-1].block_thread_axes.get(block_id) if loops else None
+
+    # The row and the range in ``x[t, :] - (x[t, :].sum(-1)[:, None] + hl.arange(6))`` can
+    # have two blocks on one thread axis: each thread stages its element, not only the first.
+    value_axes = {thread_axis(block_id) for block_id in value_blocks} - {None}
     stage_terms = [_in_tile_predicate(own_coords, value_shape)]
     for block_id in dict.fromkeys(
         env.canonical_block_id(block_id)
         for block_id in consumer_block_ids
         if block_id is not None
     ):
-        if block_id in value_blocks:
+        if block_id in value_blocks or thread_axis(block_id) in value_axes:
             continue
         coord = _get_block_local_coord(cg, block_id)
         if coord is not None:
