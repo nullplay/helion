@@ -35,6 +35,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 
 from .. import exc
+from .._compat import supports_triton_stage_hooks
 from .._compiler.zero_fill_kernels import helper_kernel_names
 from .._process_state import with_variables_here
 from ..runtime.precompile_shim import already_compiled
@@ -962,6 +963,8 @@ def _stage_passes() -> tuple[str, ...]:
     order (``helion.runtime.triton.stage_hooks``: ``hl.prefetch_code``'s, the
     TMA cache policies' and Gluon's SLP switch, imported by the first kernel
     that needs one); a spawned child installs them only when told."""
+    if not supports_triton_stage_hooks():
+        return ()
     from triton import knobs
 
     from ..runtime.triton.stage_hooks import stage_passes

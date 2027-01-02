@@ -399,6 +399,13 @@ def get_triton_version() -> version.Version:
     return version.parse(triton.__version__)
 
 
+def supports_triton_stage_hooks() -> bool:
+    """Whether the installed Triton has ``knobs.runtime.add_stages_inspection_hook``,
+    which Helion's compiler stage passes (``runtime.triton.stage_hooks``) need: 3.6 or
+    later."""
+    return triton_is_available() and get_triton_version().release[:2] >= (3, 6)
+
+
 def supports_tensor_descriptor(
     capability: tuple[int, int] | None = None,
     device: torch.device | None = None,

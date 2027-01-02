@@ -35,6 +35,7 @@ from test._autotuner_test_utils import AutotunerTestCase
 
 import helion
 from helion import exc
+from helion._compat import get_triton_version
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import assert_close_with_mismatch_tolerance
@@ -3337,6 +3338,9 @@ class TestBaselinePrecompileCache(TestCase):
         # pipeline to the kernel's specialization in JITFunction.run(); the
         # precompile has to compile that same specialization.
         from triton import knobs
+
+        if get_triton_version().release < (3, 7):
+            self.skipTest("run() adds the pipeline since Triton 3.7")
 
         def hook(*args: object) -> tuple[str, str] | None:
             return None if args else ("stages-hook", "stages-hook")

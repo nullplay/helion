@@ -6,10 +6,13 @@ import unittest
 import pytest
 import torch
 
+from helion._compat import supports_triton_stage_hooks
 from helion.runtime.settings import _get_backend
 
 if _get_backend() not in ("triton", "tileir"):
     raise unittest.SkipTest("triton not available")
+if not supports_triton_stage_hooks():
+    raise unittest.SkipTest("the pass needs a hook of Triton 3.6")
 
 import triton
 import triton.language as tl
