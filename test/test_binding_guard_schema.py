@@ -5001,6 +5001,7 @@ def test_the_search_of_a_lowering_stays_at_its_binding(
             frozenset(),
         )
         template._cloned_inputs, template._shared_views = frozenset(), False
+        template._fusion_metadata = None
         ends = _Rendered if found else helion.exc.NoConfigFound
         if keyed:
             ends = AssertionError

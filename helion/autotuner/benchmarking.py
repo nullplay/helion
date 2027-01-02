@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import gc
 import glob
+import inspect
 import itertools
 import logging
 import math
@@ -1577,8 +1578,10 @@ def clear_jit_fast_path_caches(
     fn: Callable[..., object],
     log: logging.Logger | AutotuningLogger | None = None,
 ) -> None:
-    """Clear Triton JIT fast-path caches for a generated Helion wrapper."""
+    """Clear Triton JIT fast-path caches for a generated Helion wrapper, or for what
+    wraps one (``__wrapped__``)."""
     try:
+        fn = inspect.unwrap(fn)
         fn_name = getattr(fn, "__name__", None)
         fn_globals = getattr(fn, "__globals__", None)
         if fn_name is None or fn_globals is None:

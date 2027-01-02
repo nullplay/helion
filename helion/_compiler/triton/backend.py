@@ -2065,9 +2065,42 @@ class TritonBackend(Backend):
 
     @staticmethod
     def reserved_launch_param_names() -> frozenset[str]:
-        return frozenset(
-            {"grid", "warmup", "num_warps", "num_stages", "enable_reflect_ftz"}
-        )
+        # A kernel gets its arguments by position and the options of the launch by name.
+        # Triton makes a function of the kernel's signature for that. For arguments
+        # ``debug`` and ``params``:
+        #     def dynamic_func(debug, params, **options):
+        #         params = {'debug': debug, 'params': params}
+        #         specialization = [specialize_impl(backend, debug, ..), ..]
+        # The launch fails, as ``JITFunction.run`` passes ``debug`` as an option: "got
+        # multiple values for argument 'debug'". And the second one is the dict by then.
+        # So the kernel's own parameters are ``debug_1`` and ``params_1``. (The launch
+        # passes them by position, under the names that the host has.)
+        from ...autotuner.config_spec import BACKEND_TUNABLE_KEYS
+
+        return BACKEND_TUNABLE_KEYS | {
+            # The names in ``dynamic_func``.
+            "backend",
+            "options",
+            "params",
+            "specialize_impl",
+            # ``JITFunction.run`` takes the first two, and passes the others.
+            "grid",
+            "warmup",
+            "debug",
+            "fpsan_homomorphic_casts",
+            "instrumentation_mode",
+            "sanitize_overflow",  # (fbtriton's)
+            # Helion's launch (``build_launcher_args``, ``default_launcher``).
+            "enable_fp_fusion",
+            "enable_reflect_ftz",
+            "generate_native_code",
+            "launch_cooperative_grid",
+            "launch_pdl",
+            "maxnreg",
+            "num_stages",
+            "num_warps",
+            "ptx_options",
+        }
 
 
 class GluonBackend(TritonBackend):
@@ -3109,9 +3142,3 @@ class TileIRBackend(TritonBackend):
             "num_ctas": PowerOfTwoFragment(1, 2, 1),
             "occupancy": PowerOfTwoFragment(1, 8, 1),
         }
-
-    @staticmethod
-    def reserved_launch_param_names() -> frozenset[str]:
-        return frozenset(
-            {"grid", "warmup", "num_warps", "num_stages", "num_ctas", "occupancy"}
-        )
