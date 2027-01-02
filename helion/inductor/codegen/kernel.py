@@ -1618,14 +1618,20 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.keeps_one_tile = False
         # The sizes by which an index that no view reads divides each axis or
         # takes it modulo them (note_axis_divisors()), those of stores alone,
-        # those of paired contiguous packet-aligned loads alone, the element
+        # those of paired contiguous packet-aligned loads alone, those of loads
+        # contiguous along the quotient alone with the indices of these, the
+        # element sizes of the tensors at the index of each load, the element
         # sizes of the tensors any index reads along each axis with a unit
-        # stride (note_unit_strides()), and each split tile with the axis it
-        # splits and its step there (split_axes()).
+        # stride and the axes along which a store has one (note_unit_strides()),
+        # and each split tile with the axis it splits and its step there
+        # (split_axes()).
         self.axis_divisors: dict[str, OrderedSet[int]] = {}
         self.store_divisors: dict[str, OrderedSet[int]] = {}
         self.load_divisors: dict[str, OrderedSet[int]] = {}
+        self.quotient_divisors: dict[str, dict[int, OrderedSet[sympy.Expr]]] = {}
+        self.loaded: dict[sympy.Expr, dict[str, int]] = {}
         self.unit_stride_axes: dict[str, OrderedSet[int]] = {}
+        self.stored_along: OrderedSet[str] = OrderedSet()
         self.splits: list[tuple[str, str, int]] = []
         self.axis_segments: tuple[str, list[tuple[int, int]]] | None = None
         self.axis_segment: tuple[str, int] | None = None
@@ -1753,23 +1759,95 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         can be shorter."""
         return (self.numels["x"] + self.rsplit_size - 1) // self.rsplit_size
 
-    def note_unit_strides(self, index: sympy.Expr, itemsize: int) -> None:
-        """Keep the element size, `itemsize` bytes, of a tensor that `index`
-        reads along an axis with a unit stride, as the run x % 513 of
-        513*(x // 513) + x % 513, the plain x of 16*z + x or tile_x of a view
-        in2[..., tile_x]: split at K, such an axis holds runs of K elements
-        (axis_splits()). subscript() and flat_subscript() note every index,
-        a view's too."""
+    def unit_strides(self, index: sympy.Expr) -> OrderedSet[str]:
+        """The axes that `index` reads with a unit stride: x for the run x % 513 of
+        513*(x // 513) + x % 513, for 16*z + x and for 16*z - x."""
         axis_of = {symbol: axis for axis, symbol in self.symbols.items()}
+        axes: OrderedSet[str] = OrderedSet()
         for rest, coefficient in sympy.expand(index).as_coefficients_dict().items():
             if abs(coefficient) != 1:
                 continue
             if isinstance(rest, ModularIndexing) and rest.args[1] == 1:
                 rest = rest.args[0]
             if rest in axis_of:
-                self.unit_stride_axes.setdefault(axis_of[rest], OrderedSet()).add(
-                    itemsize
+                axes.add(axis_of[rest])
+        return axes
+
+    def note_unit_strides(self, index: sympy.Expr, itemsize: int, output: bool) -> None:
+        """Keep the element size, `itemsize` bytes, of a tensor that `index`
+        reads along an axis with a unit stride, tile_x of a view
+        in2[..., tile_x] as well: split at K, such an axis holds runs of K
+        elements (axis_splits()). subscript() and flat_subscript() note every
+        index, a view's too."""
+        for axis in self.unit_strides(index):
+            self.unit_stride_axes.setdefault(axis, OrderedSet()).add(itemsize)
+            if output:
+                self.stored_along.add(axis)
+
+    def elements_read(self, index: sympy.Expr) -> int:
+        """How many elements of its tensor a load at `index` reads, each counted once, at
+        most: 57 * 10 * 2048 at 2048*x + 116736*(z % 10) + z // 10, though each of 41 rows
+        y reads them again, and 41 * 10 * 57 at 570*y + 57*(z % 10) + x. An axis counts in
+        full where the index has it outside of such parts, too, as in z // (x + 1), or
+        holds a value over it: y of 2337*z + 57*i[y] + x."""
+        held = OrderedSet(
+            axis
+            for value in self.indirect_vars(index).values()
+            for axis in tile_axes(value.shape)
+        )
+        elements = 1
+        for axis in self.index_axes(index):
+            symbol, extent = self.symbols[axis], int(self.extents[axis])
+            parts = {
+                part: sympy.Dummy()
+                for part in index.atoms(FloorDiv, ModularIndexing, sympy.Mod)
+                if part.args[0] == symbol
+                and all(size.is_Integer and size > 0 for size in part.args[1:])
+            }
+            if axis in held or index.xreplace(parts).has(symbol):
+                elements *= extent
+                continue
+            values = 1
+            for part in parts:
+                # z % m is (z // 1) % m, and z // k has no modulus.
+                sizes = part.args[1:]
+                divisor, modulus, *_ = (
+                    (1, *sizes) if isinstance(part, sympy.Mod) else (*sizes, extent)
                 )
+                values *= min(-(-extent // int(divisor)), int(modulus))
+            elements *= min(extent, values)
+        return elements
+
+    def outweighs(self, axis: str, asking: Collection[sympy.Expr]) -> bool:
+        """Whether the loads at the indices `asking`, which a split of `axis` makes
+        contiguous along one of its tiles, count for more than the others:
+
+        - One of them reads as many elements as any load. Beside two loads of
+          [64, 640, 10], the sizes 128 and 5 of a small one, which all 10 columns read
+          again, took 4.6 us where y = 640 had taken 2.6.
+        - Together they read at least as many bytes as the loads that are contiguous
+          along another axis than this one and those of the stores. Such a load is read
+          in runs by tiles that are long there, and a search found worse ones among the
+          tiles of one more axis. An fp16 load that asked beside an fp32 one of
+          [16, 57, 4096] that is contiguous along y took 20.6 us where x = 4096 had
+          taken 12.4, and beside one of fp16 a split was 1.2 times as fast (B200, each
+          after a quick search)."""
+        elements = {index: self.elements_read(index) for index in self.loaded}
+        others = [
+            index
+            for index in self.loaded
+            if (along := self.unit_strides(index))
+            and not along & (self.stored_along | {axis})
+        ]
+
+        def bytes_read(indices: Collection[sympy.Expr]) -> int:
+            return sum(
+                elements[index] * sum(self.loaded[index].values()) for index in indices
+            )
+
+        return max(elements[index] for index in asking) == max(
+            elements.values()
+        ) and bytes_read(asking) >= bytes_read(others)
 
     def note_axis_divisors(
         self,
@@ -1798,14 +1876,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         contiguous byte span fills whole 16-byte packets (`K * step * itemsize
         % PACKET_BYTES == 0`): splitting `a` at `K` turns a reshaped
         permute-copy or masked slice-scatter load into a strided view without
-        touching broadcasts (`a % K` alone) or non-contiguous band gathers."""
+        touching broadcasts (`a % K` alone) or non-contiguous band gathers.
+
+        `quotient_divisors` has the sizes K of loads that are contiguous along
+        the quotient instead, in runs of whole packets. This load of a [41, 10,
+        57, 2048] tensor is contiguous along z // 10, in runs of 2048 elements:
+
+            in0[2048*x + 116736*(z % 10) + 1167360*y + z // 10]"""
         axis_of = {symbol: axis for axis, symbol in self.symbols.items()}
         atoms = index.atoms(FloorDiv, ModularIndexing, sympy.Mod)
         if not atoms:
             return
         unsplittable = False
+        sizes_of: dict[str, OrderedSet[int]] = {}
         quotients: dict[str, OrderedSet[int]] = {}
-        remainders: dict[str, list[tuple[int, sympy.Expr]]] = {}
+        remainders: dict[str, OrderedSet[int]] = {}
         for term in atoms:
             base, *args = term.args
             sizes = [int(arg) for arg in args if isinstance(arg, sympy.Integer)]
@@ -1817,13 +1902,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 divisor, modulus = sizes
                 sizes = [divisor, divisor * modulus] if divisor != 1 else [modulus]
                 if divisor == 1:
-                    remainders.setdefault(axis, []).append((modulus, term))
+                    remainders.setdefault(axis, OrderedSet()).add(modulus)
                 else:
                     quotients.setdefault(axis, OrderedSet()).add(divisor)
             elif isinstance(term, FloorDiv):
                 quotients.setdefault(axis, OrderedSet()).add(sizes[0])
             else:
-                remainders.setdefault(axis, []).append((sizes[0], term))
+                remainders.setdefault(axis, OrderedSet()).add(sizes[0])
+            sizes_of.setdefault(axis, OrderedSet()).update(sizes)
             self.axis_divisors.setdefault(axis, OrderedSet()).update(sizes)
             if output:
                 self.store_divisors.setdefault(axis, OrderedSet()).update(sizes)
@@ -1839,21 +1925,57 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             ):
                 if isinstance(candidate, sympy.Integer) and int(candidate) > 0:
                     inner_extents.add(int(candidate))
-        for axis, terms in remainders.items():
-            q_sizes = quotients.get(axis)
-            if not q_sizes:
+
+        def run_from(axis: str, start: int) -> tuple[sympy.Expr, int]:
+            """How far all terms of the index move from `start` * n of the axis to
+            `start` * (n + 1), and for how many n in a row: up to the next larger
+            size, so 3 of them from 16 for (z // 16) % 3."""
+            at_start, at_zero = (
+                index.xreplace({self.symbols[axis]: sympy.Integer(value)})
+                for value in (start, 0)
+            )
+            sizes = (*sizes_of[axis], int(self.extents[axis]))
+            end = min((size for size in sizes if size > start), default=start)
+            return sympy.expand(sympy.Add(at_start, -at_zero)), end // start
+
+        def steps_evenly(expr: sympy.Expr, axis: str) -> bool:
+            """Whether `expr` has the axis only as such, divided or modulo a size. The
+            steps of another function of it, Min(z // 4, 1), differ."""
+            symbol = self.symbols[axis]
+            return all(
+                term == symbol or term in atoms or not term.has(symbol)
+                for term in sympy.expand(expr).as_coefficients_dict()
+            )
+
+        # Along a % K every a // K stands still, whatever function it is in alone.
+        still = {
+            term: sympy.Dummy(integer=True, nonnegative=True)
+            for term in atoms
+            if isinstance(term, FloorDiv)
+            or (isinstance(term, ModularIndexing) and term.args[1] != 1)
+        }
+        for axis, sizes in remainders.items():
+            paired = sizes & quotients.get(axis, OrderedSet())
+            if not paired:
                 continue
-            for size, term in terms:
-                if size not in q_sizes:
-                    continue
-                coeff = coeffs.get(term)
-                if not isinstance(coeff, sympy.Integer):
-                    continue
-                step = int(coeff)
-                if (step == 1 or (axis != innermost and step in inner_extents)) and (
-                    size * step * itemsize
-                ) % PACKET_BYTES == 0:
+            step, run = run_from(axis, 1)
+            contiguous = (
+                (step == 1 or (axis != innermost and step in inner_extents))
+                and run * int(step) * itemsize % PACKET_BYTES == 0
+                and steps_evenly(index.xreplace(still), axis)
+            )
+            for size in paired:
+                if contiguous:
                     self.load_divisors.setdefault(axis, OrderedSet()).add(size)
+                    continue
+                step, run = run_from(axis, size)
+                if (
+                    step == 1
+                    and run * itemsize % PACKET_BYTES == 0
+                    and steps_evenly(index, axis)
+                ):
+                    asked = self.quotient_divisors.setdefault(axis, {})
+                    asked.setdefault(size, OrderedSet()).add(index)
 
     def axis_splits(self) -> list[tuple[str, list[int]]]:
         """The pointwise axes that the kernel's indices no view reads divide,
@@ -1866,9 +1988,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         extent (each divides the next and the extent), each size must come from
         a store's index (`store_divisors`) or, on a pointwise kernel
         (`not self.features.is_reduction()`), from a paired contiguous
-        packet-aligned load split (`load_divisors`), and where an index reads
-        the innermost axis with a unit stride, the smallest size must keep its
-        runs whole 16-byte packets (PACKET_BYTES). The rdim, the runs and an
+        packet-aligned load split (`load_divisors`, `quotient_divisors`), and
+        where an index reads the innermost axis with a unit stride, the smallest
+        size must keep its runs whole 16-byte packets (PACKET_BYTES). Where a
+        size comes from `quotient_divisors` alone, that holds for every axis
+        that splits: the 10 of z // 10 is no run of that load, but another load
+        of the kernel may read z itself in runs. The rdim, the runs and an
         axis whose index is compared with an integer (`axis_cuts`) do not
         count: segments make such an axis affine where they form
         (pointwise_segments()), and where they do not, its masked accesses keep
@@ -1919,9 +2044,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         permute-copy 6.16 -> 5.22 us = 1.18x speedup; `[16, 16, 512, 64]`
         transpose-copy 8.63 -> 5.60 us = 1.54x speedup; `[32, 512, 12, 64]`
         head-permute 14.40 -> 11.75 us = 1.23x speedup; `[512, 256, 4, 36]`
-        masked slice-scatter 18.70 -> 15.42 us = 1.21x speedup)."""
+        masked slice-scatter 18.70 -> 15.42 us = 1.21x speedup). With a
+        contiguous quotient (`quotient_divisors`), [41, 10, 57, 2048] copied to
+        [2048, 10, 41, 57] plus a row ran at 3.6x: no tile of z = 10 * w + z'
+        could read a run of the 2048 elements, and 169.8 us became 47.5. Only loads
+        that count for more than the others ask for that (outweighs())."""
         splits: list[tuple[str, list[int]]] = []
-        innermost = self.outer_axes[-1]
+        by_quotient = False
         # Outermost first, the order split_axes() names the tiles in: the
         # order in which the indices noted the axes can come from a set.
         for axis in self.outer_axes:
@@ -1938,21 +2067,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             allowed = self.store_divisors.get(axis, OrderedSet())
             if not self.features.is_reduction():
                 allowed = allowed | self.load_divisors.get(axis, OrderedSet())
+                by_quotient = by_quotient or not OrderedSet(sizes) <= allowed
+                allowed = allowed | OrderedSet(
+                    size
+                    for size, asking in self.quotient_divisors.get(axis, {}).items()
+                    if self.outweighs(axis, asking)
+                )
             if (
                 sizes[0] <= 1
                 or any(b % a for a, b in itertools.pairwise(radix))
                 or not OrderedSet(sizes) <= allowed
-                or (
-                    axis == innermost
-                    and any(
-                        sizes[0] * itemsize % PACKET_BYTES
-                        for itemsize in self.unit_stride_axes.get(axis, ())
-                    )
-                )
             ):
                 return []
             splits.append((axis, sizes))
-        if sum(len(sizes) for _, sizes in splits) > len(SPLIT_AXES):
+        if sum(len(sizes) for _, sizes in splits) > len(SPLIT_AXES) or any(
+            sizes[0] * itemsize % PACKET_BYTES
+            for axis, sizes in splits
+            if by_quotient or axis == self.outer_axes[-1]
+            for itemsize in self.unit_stride_axes.get(axis, ())
+        ):
             return []
         return splits
 
@@ -2713,7 +2846,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         only `span_subscript()`'s non-innermost views so `load()`'s
         `align(mask, shape)` never needs to reorder mask axes.
         """
-        self.note_unit_strides(index, buffer.get_dtype().itemsize)
+        self.note_unit_strides(index, buffer.get_dtype().itemsize, output)
         if (sliced := self.segment_subscript(buffer, index, axes, output)) is not None:
             return sliced
         extents = {**self.extents, **(bounds or {})}
@@ -3170,7 +3303,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         For x = data[1:], x.as_strided((3,), (1,), 0).flip(0) starts one
         element before x (storage_range()): in0[2 + (-1)*tile_x.index] of a view
         at -1, not in0[1 + (-1)*tile_x.index] of x."""
-        self.note_unit_strides(index, buffer.get_dtype().itemsize)
+        self.note_unit_strides(index, buffer.get_dtype().itemsize, output)
         self.note_axis_divisors(index, output, buffer.get_dtype().itemsize)
         offset, end = storage_range(buffer)
         flat = sympy.Add(index, sympy.Mul(-1, offset))
@@ -3827,6 +3960,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 ),
             )
         index = self.tile_index(index)
+        self.loaded.setdefault(index, {})[name] = buffer.get_dtype().itemsize
         axes = self.index_axes(index)
         if (
             self.is_native_matmul
