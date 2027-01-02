@@ -1790,6 +1790,39 @@ def test_thread_barrier_rules_after_the_loop() -> None:
         ] == ([True, False] if barrier else [False]), statement
 
 
+def test_a_store_that_stands_twice_counts_with_its_threads_at_both_places() -> None:
+    """A nest whose lanes were placed anew may hold one statement at two places.  Each
+    thread stores another element, also at the second place, and every thread loads the
+    first one behind it: that takes a barrier of its own."""
+    store = ast.parse("(x.iterator + indices_1).store(v)").body[0]
+    between = "cute.arch.sync_threads()\nv = v + 1"
+    first = "w = (x.iterator + 0).load()"
+    items: list[ast.AST | LanePlacement] = [
+        store,
+        *ast.parse(between).body,
+        store,
+        *ast.parse(first).body,
+    ]
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=ast.parse(
+            "indices_1 = tile_offset_1 + cutlass.Int32(cute.arch.thread_idx()[0])"
+        ).body,
+        masks=frozenset(),
+    )
+    emitted = [ast.unparse(item) for item in items if isinstance(item, ast.AST)]
+    assert emitted == [
+        ast.unparse(store),
+        *between.split("\n"),
+        ast.unparse(store),
+        "cute.arch.sync_threads()",
+        first,
+    ]
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _flagged_first_column_then_update_all(
     x: torch.Tensor, flags: torch.Tensor

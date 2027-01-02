@@ -83,6 +83,7 @@ from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
 from ._ast_pass_utils import rename_names
+from ._ast_pass_utils import substitute_names
 from .bounded_gather import integer_bounds
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_load_hint
@@ -7612,6 +7613,7 @@ def _(state: CodegenState) -> ast.AST:
                         & vloop_writes
                     ):
                         return None
+                    lane_coord = _cute_text_from_tile_begin(vloop_scope, lane_coord)
                     rebased = [
                         lane_coord if pos == lane_axis_pos else expr
                         for pos, expr in enumerate(site.index_exprs)
@@ -8962,7 +8964,7 @@ class CuteLaneRelocation:
         if not self.statements:
             return
         moved, again = (
-            set().union(*(cute_written_variables(s, fn.variable_aliases) for s in part))
+            _cute_variables_of(part, fn.variable_aliases)
             for part in (self.statements, body)
         )
         position = self.lane_body.index(self.vloop)
@@ -9001,6 +9003,9 @@ class _CuteVloopScope:
             v_1_copy_0 = v_1
             v_3 = 3 - v_1_copy_0
         load = (x.iterator + v_1 * 128 + indices_1).load()
+
+    ``loop`` is the device loop whose body this is, None for a grid, and ``carried``
+    the variables that it updates (``_cute_from_tile_begin``).
     """
 
     body: list[ast.AST]
@@ -9013,6 +9018,8 @@ class _CuteVloopScope:
     index_var: str = dataclasses.field(kw_only=True)
     setup: tuple[ast.AST, ...] = ()
     aliases: Callable[[str], tuple[str, ...]] = _own_name
+    loop: DeviceLoopState | None = None
+    carried: frozenset[str] = frozenset()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -9468,6 +9475,8 @@ def _cute_tile_unroll_vloop_scope(
     unavailable = {vec_lane_var}
     deferred: list[tuple[ast.For, ast.AST, Callable[[], ast.AST | None]]] = []
     relocations: list[CuteLaneRelocation] | None = None
+    loop: DeviceLoopState | None = None
+    carried: frozenset[str] = frozenset()
     if isinstance(owner, DeviceGridState):
         if len(stack) < 2 or stack[-2] is not owner.hoist_parent_statements:
             return None
@@ -9484,6 +9493,12 @@ def _cute_tile_unroll_vloop_scope(
     elif isinstance(owner, DeviceLoopState):
         if body is not owner.inner_statements or vloop.body is not body:
             return None
+        loop = owner
+        carried = frozenset(
+            alias
+            for name in state.codegen.carried_initials[-1]
+            for alias in state.device_function.variable_aliases(name)
+        )
     else:
         return None
     setup = owner.lane_setup_statements if isinstance(owner, DeviceGridState) else body
@@ -9500,6 +9515,8 @@ def _cute_tile_unroll_vloop_scope(
         index_var=strategy.index_var(block_id),
         setup=tuple(setup) if context.flat_multi else (),
         aliases=state.device_function.variable_aliases,
+        loop=loop,
+        carried=carried,
     )
 
 
@@ -9714,6 +9731,13 @@ def cute_written_variables(
     of its names (``_CuteVloopScope.aliases``)."""
     names = {*ReadWrites.from_ast(statement).writes, *binding_names(statement)}
     return {aliases(name)[0] for name in names}
+
+
+def _cute_variables_of(
+    statements: Iterable[ast.AST], aliases: Callable[[str], tuple[str, ...]]
+) -> set[str]:
+    """``cute_written_variables`` of all ``statements``."""
+    return set().union(*(cute_written_variables(s, aliases) for s in statements))
 
 
 def _cute_single_definitions(
@@ -10774,6 +10798,116 @@ def _cute_tile_unroll_uniform_definitions(
     )
 
 
+def _cute_from_tile_begin(scope: _CuteVloopScope, node: ast.AST) -> None:
+    """Give ``node``, which a packet needs outside of the V-loop, the values that the
+    variables of the device loop have where the tile begins.
+
+    A thread runs it once a packet, and by the second one the body has updated them.
+    For ``row = row + 1`` and ``x[row, t]``::
+
+        v_1_first = v_1  # row
+        for lane_1 in range(4):
+            v_1_copy_0 = v_1_first  # with ``v_1``, four rows a tile
+            v_3 = v_1_copy_0 + v_2
+            vec = cute.arch.load(x.iterator + v_3 * 64 + lane_base_1, ...)
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                ...
+                v_1 = v_3
+    """
+    if scope.loop is not None:
+        _cute_read_ahead_of_lanes(scope.loop, node, scope.carried)
+
+
+def _cute_read_ahead_of_lanes(
+    loop: DeviceLoopState, node: ast.AST, variables: AbstractSet[str]
+) -> None:
+    """Let ``node`` read ``variables`` where an iteration of ``loop`` begins."""
+    names = sorted(variables & names_read(node))
+    _cute_read_copies(node, {name: loop.value_ahead_of_lanes(name) for name in names})
+
+
+def _cute_read_copies(node: ast.AST, copies: Mapping[str, str]) -> None:
+    """Let ``node`` read the variables ``copies`` instead of those that they are of."""
+    # (Statements share the nodes of their names: renamed in place, ``v_1`` would become
+    # ``v_1_first`` where it is assigned too.)
+    if copies:
+        mapping = {name: expr_from_string(copy) for name, copy in copies.items()}
+        substitute_names(node, mapping, clone=_cute_clone_expr)
+
+
+def cute_read_carries_from_tile_begin(
+    loop: DeviceLoopState, context: LaneLoopContext
+) -> None:
+    """Let the lanes read the value that a variable of ``loop`` has where the tile
+    begins, if a packet needs the next one ahead of them.
+
+    The merge behind the loop makes one variable of the two.  For ``old = row`` ahead of
+    ``row = rows[s, t.id]`` and ``x[row, t] + old[:, None]``::
+
+        v_1_first = v_1  # row
+        for lane_1 in range(4):
+            v_3 = load + v_2  # ``v_1`` itself in the end
+            vec = cute.arch.load(x.iterator + v_3 * 64 + lane_base_1, ...)
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                v_1_copy = v_1_first  # with ``v_1``, the next row
+    """
+    assert context.vloop is not None
+    aliases = loop.strategy.fn.variable_aliases
+    moved = _cute_variables_of(context.relocated, aliases)
+    carried = {
+        alias
+        for result, initial in loop.carried_names.items()
+        if aliases(result)[0] in moved
+        for alias in aliases(initial)
+    }
+    for statement in context.vloop.body if carried else ():
+        _cute_read_ahead_of_lanes(loop, statement, carried)
+
+
+def cute_keep_flushed_operands(context: LaneLoopContext, fn: DeviceFunction) -> None:
+    """Let the packet of a store take its address and mask from where the store stands,
+    if the complete body of the V-loop assigns their variables behind it.
+
+    For ``out[row, t] = x[row, t]`` ahead of ``if flag > 0: row = row + 1``::
+
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            row_copy_kept = row_copy
+            _tile_store_vals_1_0.append(...)
+            if v_3:
+                row_copy = v_5
+        _cute_store_u32_vec(out.iterator + row_copy_kept * 64 + lane_base_1, ...)
+
+    A row that the body of the V-loop itself computes has its copy already
+    (``_cute_keep_store_operands``).  This one is a packet's, ahead of the V-loop."""
+    assert context.vloop is not None
+    body = context.vloop.body
+    places = {id(statement): index for index, statement in enumerate(body)}
+    for site in reversed(context.vec_stores):
+        # (Where a block has two loops, its context keeps the stores of the first one.)
+        position = places.get(id(site.body_stmt))
+        if position is None:
+            continue
+        later = _cute_variables_of(body[position + 1 :], fn.variable_aliases)
+        kept = {
+            name: fn.new_var(f"{name}_kept")
+            for name in sorted(names_read(site.flush_stmt))
+            if fn.variable_aliases(name)[0] in later
+        }
+        _cute_read_copies(site.flush_stmt, kept)
+        body[position:position] = [
+            statement_from_string(f"{copy} = {name}") for name, copy in kept.items()
+        ]
+
+
+def _cute_text_from_tile_begin(scope: _CuteVloopScope, text: str) -> str:
+    """``_cute_from_tile_begin`` of the expression ``text``."""
+    if not scope.carried or scope.carried.isdisjoint(names_read(ast.parse(text))):
+        return text
+    tree = ast.parse(text, mode="eval")
+    _cute_from_tile_begin(scope, tree)
+    return ast.unparse(tree)
+
+
 def _cute_relocate_above_vloop(scope: _CuteVloopScope, moved: list[ast.AST]) -> None:
     """Move ``moved`` from the V-loop body to just before the V-loop.
 
@@ -10784,6 +10918,8 @@ def _cute_relocate_above_vloop(scope: _CuteVloopScope, moved: list[ast.AST]) -> 
     """
     if not moved:
         return
+    for statement in moved:
+        _cute_from_tile_begin(scope, statement)
     relocation = CuteLaneRelocation(scope.lane_body, scope.vloop, list(moved))
     if scope.relocations is not None:
         scope.relocations.append(relocation)
@@ -13514,9 +13650,13 @@ def _(state: CodegenState) -> object:
                     _cute_relocate_above_vloop(relocation_scope, plan.moved)
                     if not deferred_site:
                         context.relocated.extend(plan.moved)
-                    packet_mask = plan.uniform_mask
+                    from_tile_begin = functools.partial(
+                        _cute_text_from_tile_begin, relocation_scope
+                    )
+                    packet_mask = from_tile_begin(plan.uniform_mask or "") or None
                     lane_base_expr = plan.lane_base_expr or flat_inner_base
-                    packet_exprs = plan.index_exprs
+                    lane_base_expr = from_tile_begin(lane_base_expr or "") or None
+                    packet_exprs = [*map(from_tile_begin, plan.index_exprs)]
                     rows_at_lane_base = plan.rows_at_lane_base or (
                         flat_inner_base is not None
                     )

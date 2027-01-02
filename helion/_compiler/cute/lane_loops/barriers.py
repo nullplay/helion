@@ -1069,6 +1069,7 @@ def add_thread_barriers(
     outer_dims: bool = False,
     tile_masks: Collection[str] = (),
     masks_beside_dims: Collection[str] = (),
+    lifted: list[str] | None = None,
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -1228,6 +1229,9 @@ def add_thread_barriers(
     ``masks_beside_dims`` are those that a store or load has for the elements that decide on
     it (``loop_lengths.elements_beside_dims``).  Where such a mask needs a barrier that this
     run leaves out, it raises ``MasksBesideDimsRefused``.
+
+    ``lifted`` takes a refusal for the reductions beside a node that stands twice
+    (``CuteLaneState.lifted_refusals``).
     """
     asked = _Round.NEWER if later_root is None else _Round.LATER
     if outer_dims:
@@ -1261,26 +1265,44 @@ def add_thread_barriers(
     statements = [leaf.statement for leaf in leaves]
     # The closures run over simple statements: a compound leaf (a device
     # loop) is represented by the statements of its body and takes their
-    # thread axes together.
-    seen: set[int] = set()
+    # thread axes together.  One node may stand at two places of a nest whose
+    # lanes were placed anew::
+    #
+    #     for vec_lane_1 in cutlass.range_constexpr(2):
+    #         indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)
+    #         for lane_2 in range(4):
+    #             indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)  # the packet's
     everything: list[_Statement] = []
+    seen: dict[int, _Statement] = {}
+
+    def analyzed_once(node: ast.AST) -> _Statement:
+        if id(node) not in seen:
+            seen[id(node)] = _analyze(-1, node, rename_groups)
+            everything.append(seen[id(node)])
+        return seen[id(node)]
+
     parts: list[tuple[_Statement, list[_Statement]]] = []
+    repeated: list[tuple[_Statement, list[_Statement]]] = []
     for statement in statements:
         pieces = _simple_statements(statement.node)
-        if pieces == [statement.node]:
-            analyzed = [statement]
+        if pieces != [statement.node]:
+            if lifted is not None and len(set(map(id, pieces)) - seen.keys()) < len(
+                pieces
+            ):
+                lifted.append(
+                    "reduction left in a vector lane loop, beside a statement that a loop "
+                    "over two tiled dims runs at two places: it can be one V lane's "
+                    "partial. Use packets of one element, or a tile loop a dim"
+                )
+            parts.append((statement, [analyzed_once(piece) for piece in pieces]))
+        elif id(statement.node) in seen:
+            repeated.append((statement, [seen[id(statement.node)]]))
         else:
-            analyzed = [_analyze(-1, piece, rename_groups) for piece in pieces]
-            parts.append((statement, analyzed))
-        for piece_statement in analyzed:
-            if id(piece_statement.node) not in seen:
-                seen.add(id(piece_statement.node))
-                everything.append(piece_statement)
+            seen[id(statement.node)] = statement
+            everything.append(statement)
     for node in definitions:
         for piece in _simple_statements(node):
-            if id(piece) not in seen:
-                seen.add(id(piece))
-                everything.append(_analyze(-1, piece, rename_groups))
+            analyzed_once(piece)
     # What the loops around the body carry depends on what the output does.
     carry_links = [_analyze(-1, node, rename_groups) for node in carries]
     everything.extend(carry_links)
@@ -1417,7 +1439,7 @@ def add_thread_barriers(
             [(part.reads, part.writes) for part in read], own, masks
         )
         axes = {id(part): along for part, along in zip(everything, found, strict=True)}
-        for statement, analyzed in parts:
+        for statement, analyzed in (*parts, *repeated):
             axes[id(statement)] = set().union(*(axes[id(piece)] for piece in analyzed))
         return axes, of_names
 
@@ -1449,11 +1471,12 @@ def add_thread_barriers(
     # program's value whatever the threads' order.
     reduced_axes = older_reduced_axes = None
     if _HELION_LANE_REDUCE_MARKER in placeholders:
+        analyzed_parts = [*parts, *repeated]
         reduced_axes = _reduced_thread_axes(
-            statements, parts, everything, beside_buffers, axis_reads
+            statements, analyzed_parts, everything, beside_buffers, axis_reads
         )
         older_reduced_axes = _reduced_thread_axes(
-            statements, parts, everything, everything, own_axis_reads
+            statements, analyzed_parts, everything, everything, own_axis_reads
         )
         # (No packet holds a reduction.)
         reduced_axes |= {id(packet): packet.thread_axes for packet in packets.values()}

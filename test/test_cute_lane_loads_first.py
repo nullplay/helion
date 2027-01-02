@@ -127,6 +127,91 @@ def test_a_load_of_lane_arithmetic_moves_with_it() -> None:
         assert _stores(code, base=3) == _stores(source, base=3)
 
 
+def test_a_load_that_no_lane_changes_runs_once_ahead_of_them() -> None:
+    # Over 4 lanes, and over 8 in rolled trips of 4.  Read from a list for each lane,
+    # the row was a value of the lane to ``fold_lane_reductions``.
+    for lanes in (4, 8):
+        source = textwrap.dedent(
+            f"""
+            for lane in range({lanes}):
+                at = base + 2
+                row = (x.iterator + at).load()
+                first = base
+                v = (x.iterator + first + row + lane).load()
+                (out.iterator + lane).store(v + row)
+            """
+        )
+        code, fired = _unroll(source)
+        assert fired
+        ahead, load_phase, compute_phase = code.split("in cutlass.range_constexpr(4):")
+        row = "row = (x.iterator + at).load()"
+        assert row in ahead and code.count(row) == 1, code
+        assert "row = " not in load_phase + compute_phase, code
+        # (Only the lanes' loads read it: ``stash_sibling_lane_loads`` looks there.)
+        assert "first = base" in load_phase and "first" not in ahead, code
+        assert code.count("_lane_unroll_loads_") == 3, code
+        assert _stores(code, base=3) == _stores(source, base=3)
+
+
+@pytest.mark.parametrize("context", [ast.Store(), ast.Load()])
+def test_a_load_whose_name_the_lane_assigns_again_stays_in_the_lanes(
+    context: ast.expr_context,
+) -> None:
+    # The final rename makes ``row`` of ``row_1``: bound ahead of the lanes alone, the
+    # second lane would read what the first one left in it.  (A generated target may
+    # carry Load context.)
+    source = textwrap.dedent(
+        """
+        for lane in range(4):
+            row = (x.iterator + base).load()
+            (out.iterator + lane).store(row)
+            row_1 = row + lane + 1
+        """
+    )
+    body = ast.parse(source).body
+    setattr(body[0], HELION_LANE_LOOP_VAR_ATTR, "lane")
+    body[0].body[-1].targets[0].ctx = context  # type: ignore[attr-defined]
+    new_body, fired = unroll_lane_loads(
+        body, 4, lambda name: name, rename_groups={"row_1": "row"}
+    )
+    code = "\n".join(map(ast.unparse, new_body)).replace("row_1", "row")
+    assert fired and _stores(code, base=3)[:5] == [4, 4, 4, 4, 0], code
+
+
+def test_a_v_loop_load_that_only_the_outer_lane_changes_runs_once_a_lane() -> None:
+    source = textwrap.dedent(
+        """
+        for lane in range(4):
+            for vec_lane_0 in cutlass.range_constexpr(4):
+                row = (x.iterator + lane).load()
+                v = (x.iterator + row * 4 + vec_lane_0).load()
+                (out.iterator + lane * 4 + vec_lane_0).store(v + row)
+        """
+    )
+    code, fired = _unroll(source, vloops=True)
+    assert fired
+    load_phase = code.split("for lane in cutlass.range_constexpr(4):")[1]
+    rows, _, packets = load_phase.partition("for vec_lane_0 in")
+    assert "row = (x.iterator + lane).load()" in rows, code
+    assert "row = " not in packets, code
+    assert "row = _lane_unroll_loads_0[lane]" in code, code
+    assert _stores(code) == _stores(source)
+
+
+def test_a_v_loop_may_lose_its_only_statement_to_the_lanes_around_it() -> None:
+    source = textwrap.dedent(
+        """
+        for lane in range(4):
+            for vec_lane_0 in cutlass.range_constexpr(4):
+                row = (x.iterator + base).load()
+            (out.iterator + lane).store(row)
+        """
+    )
+    code, fired = _unroll(source, vloops=True)
+    assert fired and code.count(".load()") == 1, code
+    assert _stores(code, base=3) == _stores(source, base=3)
+
+
 _LOAD_READ_BEFORE_IT = """
     for lane in range(LANES):
         acc = acc + v

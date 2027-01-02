@@ -1183,6 +1183,12 @@ class CuteLaneState:
     # that of a kept full-slice dim's reduction strategy
     # (``out[tile, :] = x[tile, :, :].sum(-1)`` with vector lanes on the row).
     unfoldable_vec_lanes: set[str] = dataclasses.field(default_factory=set)
+    # What lets a lane loop nest of this function compile that would be refused without
+    # it: copies of values from where a tile begins, or a statement that stands there
+    # twice (``lane_loops/nest_check.py``).  Such a kernel keeps no reduction in its lanes
+    # but where ``hoist_warp_reduce.py`` has found it right there
+    # (``refuse_reductions_left_in_their_lanes``).
+    lifted_refusals: list[str] = dataclasses.field(default_factory=list)
     # Matmul ``dot_acc`` running sums whose K-loop carry is only exact
     # once ``hoist_lane_invariant_chunk_recurrence`` restructures it to
     # update once per tile (``cute/matmul_fallback.py``); a nest the pass

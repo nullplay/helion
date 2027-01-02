@@ -66,7 +66,8 @@ Every lane-dependent statement must be a pure register computation, load or
 register-cache store; one that no fold reads is dropped when dead and
 otherwise re-run once per lane in a trailing lane loop (a two-pass kernel's
 row cache for its second device loop), unless an invariant it reads is
-redefined later in the body.  A reduction nested in control flow, a reduce
+redefined later in the body.  A lane's value that the tile loop carries to
+the next tile, a reduction nested in control flow, a reduce
 that is not a recorded site, a side effect in the lane body, or a reduction
 that no fold knows (``_FOLD_OPS``) rejects the config
 (``BackendUnsupported``) rather than keeping the per-lane form.
@@ -676,10 +677,10 @@ def _lane_carries(
     other does not: the split loops need not leave the value the last lane
     did.  (No statement the fold leaves out of the lane loops touches a name
     a kept statement binds as ``fold_loop`` says, so it holds no such read
-    either.)"""
+    either, and an ``if`` among them leaves what it leaves for all lanes.)"""
     conditional: set[str] = set()
-    for statement in body:
-        if isinstance(statement, ast.If):
+    for statement, kept in zip(body, dependent, strict=True):
+        if kept and isinstance(statement, ast.If):
             # Straight-line blocks: a block binds every name it stores.
             conditional |= _stored_names(statement.body) ^ _stored_names(
                 statement.orelse
@@ -769,7 +770,7 @@ def _reject(reason: str) -> exc.BackendUnsupported:
 _PURE_CALLS = frozenset(
     {
         # Packed fp32 pair arithmetic (``factor_affine_reductions``), the
-        # direct exp2 and a per-thread register fragment: register computations
+        # direct exp2, an offset and a per-thread register fragment: register computations
         # the relocatable-call proof of ``tile_strategy`` does not list.
         "cute.arch.add_packed_f32x2",
         "cute.arch.sub_packed_f32x2",
@@ -777,6 +778,7 @@ _PURE_CALLS = frozenset(
         "cute.arch.fma_packed_f32x2",
         "cute.arch.exp2",
         "cute.arch.rcp_approx",
+        "cute.crd2idx",
         "cute.make_rmem_tensor",
     }
 )
@@ -1331,7 +1333,9 @@ class _LaneFolder:
         rename_groups: Mapping[str, str],
         memory: MemoryFacts,
         unlisted: frozenset[str] = frozenset(),
+        lifted: list[str] | None = None,
     ) -> None:
+        self.lifted = [] if lifted is None else lifted
         self.sites_by_lane = sites_by_lane
         self.new_var = new_var
         self.rename_groups = rename_groups
@@ -1545,10 +1549,15 @@ class _LaneFolder:
             # of the lane loop that holds ``members``: one that assigns a name a
             # member before it reads would hand that member its new value on
             # every lane, where the lane body's order gives the earlier one.
+            # (``scale_1 = scale + 1`` assigns ``scale``: the final rename makes one
+            # name of both.)
             for member in members:
                 for other in ahead:
                     late = (
-                        writes[other] & check_reads[member] if other > member else set()
+                        set(map(self.canonical, writes[other]))
+                        & set(map(self.canonical, check_reads[member]))
+                        if other > member
+                        else set()
                     )
                     if late:
                         raise _reject(
@@ -1671,6 +1680,19 @@ class _LaneFolder:
 
         def line(index: int) -> str:
             return ast.unparse(body[index]).splitlines()[0]
+
+        # A value that the tile loop carries has two names until the final rename:
+        # ``total_1 = ...`` here is the ``total`` that the next tile reads.  Each lane
+        # assigns it once, so one lane loop has to hold the statement.
+        carried_reads = {self.canonical(name) for name in all_reads}
+        for index in range(len(body)):
+            if dependent[index] and sum(index in loop for loop in lane_loops) != 1:
+                unread = {self.canonical(name) for name in writes[index] - all_reads}
+                if unread & carried_reads:
+                    raise _reject(
+                        f"{line(index)} depends on {lane} and assigns "
+                        f"{min(unread & carried_reads)}, which the tile loop carries"
+                    )
 
         def assigned_by(index: int) -> set[str]:
             # The names a statement binds and the tensors it stores into.
@@ -1917,10 +1939,11 @@ class _LaneFolder:
                 ):
                     raise _reject(f"{ast.unparse(stmt)} inside {lane} has effects")
             elif not isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                raise _reject(
-                    f"{ast.unparse(stmt).splitlines()[0]} inside {lane} is not "
-                    "a plain assignment"
-                )
+                reason = f"{line(index)} inside {lane} is not a plain assignment"
+                # (Register work under a test that no lane changes runs once as well.)
+                if not isinstance(stmt, ast.If) or not _is_pure(stmt, caches):
+                    raise _reject(reason)
+                self.lifted.append(str(_reject(reason)))
             elif any(
                 isinstance(node, ast.Call)
                 and node.func is not None
@@ -2529,6 +2552,7 @@ def fold_lane_reductions(
     new_var: Callable[[str], str],
     rename_groups: Mapping[str, str] | None = None,
     memory: MemoryFacts | None = None,
+    lifted: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Fold the recorded per-lane reductions (lane variable -> the
     ``fold_site_key`` of each reduce recorded in its loop) across their
@@ -2536,7 +2560,9 @@ def fold_lane_reductions(
     maps a name to the name the final rename gives it; ``memory`` holds the
     device function's tensor arguments and the pairs of them proven
     disjoint (without it no store is proven apart from the kernel's other
-    tensors, and a store behind the reductions rejects the config)."""
+    tensors, and a store behind the reductions rejects the config).
+    ``lifted`` takes why a loop would be rejected if an ``if`` could not run
+    once for its lanes (``refuse_reductions_left_in_their_lanes``)."""
     if not sites:
         return body
     caches = _register_caches(body)
@@ -2547,5 +2573,6 @@ def fold_lane_reductions(
         rename_groups or {},
         memory or MemoryFacts.of(body),
         _unlisted_caches(body, caches),
+        lifted,
     )
     return folder.visit_block(body)

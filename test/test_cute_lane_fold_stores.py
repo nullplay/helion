@@ -869,6 +869,54 @@ def test_a_scalar_load_with_a_cache_hint_is_no_register() -> None:
     )
 
 
+def test_a_list_of_words_holds_registers() -> None:
+    """The packet of four fp8 elements is one word, and the lane unroll keeps the words
+    of a thread's packets in a list. A list that takes a tensor holds none."""
+    words = "views = []\nword = cute.arch.load(x.iterator + k, cutlass.Uint32)\n"
+    body = ast.parse(words + "views.append(word)\nv = views[lane]").body
+    assert register_names(body, {"x"}) == {"views", "v"}
+    # The lanes read the word back under its own name.
+    back = ast.parse(words + "views.append(word)\nword = views[lane]").body
+    assert "views" in register_names(back, {"x"})
+    other = ast.parse(words + "word = x\nviews.append(word)\nv = views[lane]").body
+    assert not {"views", "v"} & register_names(other, {"x"})
+    # Here ``word`` is a tensor argument, which the list takes ahead of the load.
+    taken = ast.parse(
+        "views = []\nviews.append(word)\n"
+        "word = cute.arch.load(x.iterator + k, cutlass.Uint32)\nv = views[lane]"
+    ).body
+    assert not {"views", "v"} & register_names(taken, {"x", "word"})
+    # A part of a list is a list, and ``part`` takes a tensor.
+    part = ast.parse(
+        "source = []\npart = source[:]\npart.append(out)\n"
+        "views = []\nviews.append(part)\nv = views[0][0][0]"
+    ).body
+    assert not {"views", "v"} & register_names(part, {"out"})
+    # ... and so may a second name of the part.
+    part = ast.parse(
+        "source = []\nword = cute.arch.load(x.iterator + k, cutlass.Uint32)\n"
+        "source.append(word)\npart = source[:]\nalias = part\nalias.append(out)\n"
+        "v = part[1][0]"
+    ).body
+    assert not {"part", "v"} & register_names(part, {"x", "out"})
+
+
+def test_a_list_of_words_holds_no_registers_if_a_word_shares_its_name() -> None:
+    """The final rename makes one name of a loaded word and of the address of ``out``,
+    which the list may take, so an element of the list may read ``out``."""
+    body = ast.parse(
+        "views = []\nword = cute.arch.load(x.iterator + k, cutlass.Uint32)\n"
+        "p = out.iterator\nviews.append(word)\nv = views[lane]\nw = v[0]"
+    ).body
+    tensors = frozenset({"x", "out"})
+    apart = MemoryFacts.of(body, tensors)
+    assert apart.registers >= {"views", "v"}
+    assert apart.reads(body[-1]) == []
+    shared = MemoryFacts.of(body, tensors, renames={"p": "word"})
+    assert not shared.registers
+    assert shared.reads(body[-1]) == [None]
+
+
 def test_a_subscript_of_a_call_that_is_no_device_index_reads_memory() -> None:
     """``max(p, q)[k]`` subscripts whatever the call returns (a pointer:
     CuTe's ``pointer[k]`` is a load); only the components of the device's

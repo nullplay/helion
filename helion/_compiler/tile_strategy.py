@@ -313,11 +313,39 @@ class DeviceLoopState(DeviceLoopOrGridState):
     # names the phi after the loop merges into one variable (set once the
     # body is complete, before ``check_lane_loop_nest``).
     carried_names: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The statements that keep the value of a variable ahead of the lane loops, by the
+    # variable (``value_ahead_of_lanes``).
+    values_ahead_of_lanes: dict[str, ast.Assign] = dataclasses.field(
+        default_factory=dict
+    )
 
     def lane_index_definitions(self) -> tuple[list[ast.AST], frozenset[str]]:
         return _lane_index_definitions(
-            self.outer_prefix, self.lane_setup_statements, self.vec_lane_wrappers
+            [*self.outer_prefix, *self.values_ahead_of_lanes.values()],
+            self.lane_setup_statements,
+            self.vec_lane_wrappers,
         ), self.tile_masks
+
+    def value_ahead_of_lanes(self, name: str) -> str:
+        """The name of a copy of the variable ``name``, made where an iteration begins,
+        ahead of the per-thread loops around the body."""
+        statement = self.values_ahead_of_lanes.get(name)
+        if statement is None:
+            first = self.strategy.fn.new_var(f"{name}_first")
+            statement = statement_from_string(f"{first} = {name}")
+            assert isinstance(statement, ast.Assign)
+            self.values_ahead_of_lanes[name] = statement
+            loop, before = next(
+                (loop, before)
+                for (loop, before, _after), (inner, *_) in itertools.pairwise(
+                    self._loops_to_body()
+                )
+                if _is_per_thread_loop(inner)
+            )
+            loop.body.insert(len(before), statement)
+        (target,) = statement.targets
+        assert isinstance(target, ast.Name)
+        return target.id
 
     def lane_loop_headers(self) -> list[ast.For]:
         return _lane_loop_headers(self.lane_loops, self.vec_lane_wrappers)
@@ -5508,7 +5536,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             # built; the statements that follow it are known once the loop
             # body is complete.
             device_loop.body_finalizers.append(
-                lambda: env.backend.demote_loop_tile_vec_stores(self, vloop_blocks)
+                lambda: env.backend.demote_loop_tile_vec_stores(
+                    device_loop, vloop_blocks
+                )
             )
         return device_loop
 
