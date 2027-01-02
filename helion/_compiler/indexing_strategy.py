@@ -1269,8 +1269,10 @@ def _operand_dims_in_code(node: torch.fx.Node, arg: torch.fx.Node) -> list[int] 
         and CompileEnvironment.current().backend.expands_broadcast_dims()
     ):
         return None
-    expansion = DeviceFunction.current().tile_strategy.broadcast_expand_dims(
-        tuple(arg_val.shape), output_shape
+    tile_strategy = DeviceFunction.current().tile_strategy
+    expansion = tile_strategy.broadcast_expand_dims(
+        tile_strategy.dims_beside_flattened_tiles(tuple(arg_val.shape), output_shape),
+        output_shape,
     )
     placed = [dim for dim, entry in enumerate(expansion) if entry == ":"]
     # The expansion has a dim for each dim of the code: where a flattened
@@ -1727,6 +1729,7 @@ def _padded_iota_mask(
     index_position: int,
     masked: dict[int, set[int]],
     in_code: Callable[[torch.fx.Node], tuple[bool, ...] | None],
+    shape: ShapeLike | None = None,
 ) -> str | None:
     """Mask the padding lanes of a padded-iota index at the given position.
 
@@ -1749,6 +1752,7 @@ def _padded_iota_mask(
             use for that walk keeps it, and its assertions, out of every
             kernel without a padded range; a caller that has asked for
             the other masks the index brings hands its answer on
+        shape: The dims that the index broadcasts to, if not its own
 
     Returns:
         The mask expression if the index is a padded iota, None otherwise
@@ -1767,8 +1771,14 @@ def _padded_iota_mask(
         return None
     val = index_node.meta.get("val")
     known = in_code(index_node)
+    # Tiles that a flattened loop holds in one dim are one dim of the index too.
+    shape = index_node.meta["val"].shape if shape is None else shape
+    first = len(shape) - len(dims)
+    groups = [g for g in state.tile_strategy.operand_groups(shape) if g[-1] >= first]
     terms = [
-        padded_lanes_mask(length, dim, len(dims))
+        padded_lanes_mask(
+            length, [first + dim in g for g in groups].index(True), len(groups)
+        )
         for dim, length in enumerate(dims)
         if length is not None
         and not (
@@ -3387,21 +3397,15 @@ def operand_without_leading_ones(
 
     if all(one(size) for size in trailing):
         return with_dims_ahead(operand)
-    target: list[int | torch.SymInt] = []
-    reshaped = extra > 0
-    for group in groups[ahead:]:
-        sizes = [trailing[position - first] for position in group if position >= first]
-        if len(sizes) > 1 and all(one(size) for size in sizes):
-            target.append(1)
-            reshaped = True
-        else:
-            target.extend(sizes)
-    if not reshaped:
+    held = state.tile_strategy.dims_beside_flattened_tiles(
+        trailing, region, every_dim=False, groups=groups
+    )
+    if not extra and held is trailing:
         return with_dims_ahead(operand)
     # One dim for each dim of the pointer, those ahead of the operand's
     # too: Triton 3.7's atomics take no value of fewer dims than their
     # pointer.
-    shape = state.tile_strategy.shape_str([1] * ahead + target)
+    shape = state.tile_strategy.lanes_str([1] * ahead + [*held])
     backend = CompileEnvironment.current().backend
     return expr_from_string(backend.reshape_expr("{value}", shape), value=operand)
 
@@ -6026,14 +6030,14 @@ class SubscriptIndexing(NamedTuple):
 
         group = env.tensor_indexer_broadcast_group(index)
         assert group is None or not squeeze
+        broadcast_shape: ShapeLike = ()
         tensor_indexer_broadcast_dims = 0
         # Track dimensions where we need to broadcast from size-1 to block_size
         size1_broadcast_dims: list[tuple[int, int | torch.SymInt]] = []
         if group is not None:
             _, tensor_indexers = group
-            tensor_indexer_broadcast_dims = len(
-                env.tensor_indexer_broadcast_shape(tensor_indexers)
-            )
+            broadcast_shape = env.tensor_indexer_broadcast_shape(tensor_indexers)
+            tensor_indexer_broadcast_dims = len(broadcast_shape)
             # The rule that gives the value its shape
             # (``tensor_indexer_broadcast_sources``): several 1-D indexers
             # get a dim each, any other set aligns at the last dim.
@@ -6407,6 +6411,7 @@ class SubscriptIndexing(NamedTuple):
                 position,
                 {dim: masked_at.get(axis, set()) for dim, axis in lanes.items()},
                 lambda _index: in_code,
+                broadcast_shape,
             )
             if iota_mask is not None:
                 new_masks.setdefault(f"({iota_mask}{expand})")
@@ -6649,8 +6654,13 @@ class SubscriptIndexing(NamedTuple):
                     block_dims.append(False)
                     index_values.append(f"({index_var})")
                     continue
+                index_ast = ast_index[n]
+                if group is not None:
+                    index_ast, _ = state.tile_strategy.beside_flattened_tiles(
+                        index_ast, k.shape, broadcast_shape, every_dim=False
+                    )
                 index_var = _indexer_in_index_dtype(
-                    state, k, state.codegen.lift(ast_index[n], prefix="index").id, dtype
+                    state, k, state.codegen.lift(index_ast, prefix="index").id, dtype
                 )
                 # Use broadcast handling for: multiple tensors, or single tensor with ndim > 1
                 if group is not None:

@@ -544,11 +544,12 @@ def codegen_expand(ctx: LoweringContext, node: Node) -> object:
     shape = [*val.size()]
     # pyrefly: ignore [missing-attribute]
     input_val = node.args[0].meta["val"]
-    if input_val.ndim != len(shape):
-        tile_strategy = ctx.cg.device_function.tile_strategy
-        broadcasting = tile_strategy.broadcast_expand_dims(
-            tuple(input_val.shape), tuple(shape)
-        )
+    tile_strategy = ctx.cg.device_function.tile_strategy
+    tensor, dims = tile_strategy.beside_flattened_tiles(
+        tensor, tuple(input_val.shape), shape
+    )
+    if len(dims) != len(shape):
+        broadcasting = tile_strategy.broadcast_expand_dims(dims, tuple(shape))
         if broadcasting:
             tensor = expr_from_string(
                 f"{{tensor}}[{', '.join(broadcasting)}]", tensor=tensor

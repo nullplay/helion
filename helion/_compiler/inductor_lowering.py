@@ -102,6 +102,7 @@ from .inductor_lowering_extra import fp32_operands
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import int_past_a_double
 from .inductor_lowering_extra import names_a_carried_value
+from .inductor_lowering_extra import padding_to_mask
 from .inductor_lowering_extra import power_keeps_eagers_steps
 from .inductor_lowering_extra import scaled_add
 from .inductor_lowering_extra import settled_by_the_config
@@ -1308,18 +1309,19 @@ class InductorLowering(Lowering):
                     ast_val = backend.cast_where_arm(
                         ast_val, torch.bfloat16, torch.float32
                     )
+                ast_val, dims = tile_strategy.beside_flattened_tiles(
+                    ast_val, tuple(fake_val.shape), output_shape
+                )
                 # Don't expand scalars (0-D tensors) - let Triton handle broadcasting naturally
                 # Expanding scalars with [None, None] creates incorrect broadcast shapes
                 # The expands_broadcast_dims() check lets FlyDSL skip the
                 # Triton-style [None, :] expand its per-thread vectors don't need.
                 if (
-                    fake_val.ndim < ndim
+                    len(dims) < ndim
                     and fake_val.ndim > 0
                     and CompileEnvironment.current().backend.expands_broadcast_dims()
                 ):
-                    expand = tile_strategy.broadcast_expand_dims(
-                        tuple(fake_val.shape), output_shape
-                    )
+                    expand = tile_strategy.broadcast_expand_dims(dims, output_shape)
                     if expand:
                         ast_val = expr_from_string(
                             "{tensor}[" + ", ".join(expand) + "]",
@@ -2224,9 +2226,14 @@ class ReductionLowering(InductorLowering):
         )
         if (emitter := strategy.emitter) is not None:
             emitter.record_reduction(state)
+        # (Not at module level: these imports are circular.)
+        from .reduction_strategy import LoopedReductionStrategy
         from .reduction_strategy import PersistentReductionStrategy
 
-        if isinstance(strategy, PersistentReductionStrategy):
+        if isinstance(strategy, PersistentReductionStrategy) or (
+            isinstance(strategy, LoopedReductionStrategy)
+            and strategy.takes_a_whole_value(node)
+        ):
             output_name = self._mask_padded_range_lanes(
                 ctx,
                 node,
@@ -2234,7 +2241,7 @@ class ReductionLowering(InductorLowering):
                 reduction,
                 dims[0],
                 repr_input,
-                env.block_sizes[strategy.block_index].size,
+                strategy.block_index,
             )
         result_ast = strategy.codegen_reduction(
             state,
@@ -2250,10 +2257,6 @@ class ReductionLowering(InductorLowering):
         # the strategy's outer_suffix. Casting at this point would reference the
         # result before it is defined. The strategy is responsible for casting
         # to the final dtype in that case.
-        from .reduction_strategy import (
-            LoopedReductionStrategy,
-        )  # local import to avoid cycles
-
         if isinstance(strategy, LoopedReductionStrategy):
             # Mark this node as having a delayed result so downstream codegen can
             # avoid emitting an early assignment or dtype assert.
@@ -2294,7 +2297,7 @@ class ReductionLowering(InductorLowering):
         reduction: Reduction,
         dim: int,
         fake_input: torch.Tensor,
-        block_size: object,
+        block_id: int,
     ) -> str:
         """The reduction's input with the lanes of a padded ``hl.arange``
         past its length set to the reduction's identity.
@@ -2308,15 +2311,15 @@ class ReductionLowering(InductorLowering):
         (``Backend.mask_padded_range_lanes``).  ``codegen`` takes reductions
         of one tensor input, whose fake value ``fake_input`` is.
         """
-        from .inductor_lowering_extra import padded_range_lengths
-
         (value,) = [
             arg
             for arg in node.all_input_nodes
             if isinstance(arg.meta["val"], torch.Tensor)
         ]
-        lengths = padded_range_lengths(value, fake_input.ndim)
-        if (length := lengths[dim]) is None or block_size == length:
+        padding = padding_to_mask(
+            ctx.cg.device_function.tile_strategy, value, fake_input.shape, dim, block_id
+        )
+        if padding is None:
             return input_name
         identity = Reduction.default_accumulator(
             reduction.reduction_type, reduction.src_dtype
@@ -2324,7 +2327,7 @@ class ReductionLowering(InductorLowering):
         # A scalar, as ``add_input_mask`` asserts of every reduction.
         assert isinstance(identity, (bool, int, float))
         masked = CompileEnvironment.current().backend.mask_padded_range_lanes(
-            input_name, length, dim, fake_input.ndim, constant_repr(identity)
+            input_name, *padding, constant_repr(identity)
         )
         if masked is None:
             return input_name
@@ -3905,6 +3908,14 @@ class CodegenState(NamedTuple):
             rv = ast.Constant(value=rv)
         assert isinstance(rv, ast.AST), "TODO: convert nested/defaults"
         return rv
+
+    def operand(self, i: int, shape: Sequence[int | torch.SymInt]) -> ast.AST:
+        """Argument ``i`` as an operand of an elementwise op with a result of ``shape``
+        (``TileStrategyDispatch.beside_flattened_tiles``)."""
+        value, val = self.ast_arg(i), self.proxy_args[i]
+        if not isinstance(val, torch.Tensor):
+            return value
+        return self.tile_strategy.beside_flattened_tiles(value, val.shape, shape)[0]
 
     @property
     def fake_value(self) -> object:

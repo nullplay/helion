@@ -306,6 +306,9 @@ class DeviceLoopState(DeviceLoopOrGridState):
     lane_setup_statements: list[ast.AST] = dataclasses.field(default_factory=list)
     # The tile masks among those definitions (``LaneScope.masks``).
     tile_masks: frozenset[str] = frozenset()
+    # The loop runs one chunk, masked off, for a reduction dim of length 0
+    # (``LoopedReductionStrategy._run_a_chunk_of_an_empty_row``).
+    runs_for_an_empty_row: bool = False
     # Run once the loop body is complete (CuTe: restore the tile-vector stores
     # whose deferred flush a later access of their tensor would observe).
     body_finalizers: list[Callable[[], None]] = dataclasses.field(default_factory=list)

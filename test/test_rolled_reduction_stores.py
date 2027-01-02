@@ -5,6 +5,8 @@ nothing else along the row gets no ``reduction_loops`` slot for it.  Beside a us
 that rolls, it gets a loop of its own.  Without one it covered the first chunk of the
 row only.  Where it is not known that a loop can run it, the dim keeps its slot, pinned
 persistent, so that saved configs load.
+
+A sum along the rolled dim of a value that no chunk cuts counts it once.
 """
 
 from __future__ import annotations
@@ -116,6 +118,130 @@ def test_a_row_of_one_value_is_written_in_every_chunk(
     args = (_numbers(5, 24), torch.zeros(5, 24), _numbers(5, 24, seed=1))
     bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[8])
     assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _sum_beside_a_constant(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        s[r] = x[r, 0:32].sum(-1) + hl.full([32], 2.0).sum()
+
+
+def _sum_beside_a_range(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        scaled = x[r, 0:1] * hl.arange(32).to(torch.float32)
+        s[r] = x[r, 0:32].sum(-1) + scaled.sum(-1)
+
+
+def _product_beside_a_constant(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        s[r] = x[r, 0:16].sum(-1) + hl.full([16], 1.5).prod()
+
+
+def _sum_beside_a_padded_range(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        s[r] = x[r, 0:24].sum(-1) + hl.arange(24).sum() + hl.arange(24).amax()
+
+
+def _place_in_a_padded_range(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        place = (hl.arange(24) // 2).argmax(0)
+        s[r] = x[r, 0:24].sum(-1) + place.to(torch.float32)
+
+
+def _product_of_stacked_values(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.tile(x.size(0)):
+        stacked = torch.stack([x[r, 0], x[r, 1], x[r, 2]], dim=-1)
+        s[r] = x[r, 0:3].sum(-1) + stacked.prod(-1)
+
+
+def _sum_beside_a_load_through_a_padded_range(x: torch.Tensor, s: torch.Tensor) -> None:
+    for r in hl.grid(x.size(0)):
+        row = hl.load(x, [r, hl.arange(24)]) + 1.0
+        s[r] = x[r, 0:32].sum() + row.sum(-1)
+
+
+# The columns of each call.  A constant counts for a row that has none, too, and the
+# kernels that load their second value need the columns that they load.
+_WHOLE_VALUES = {
+    _sum_beside_a_constant: (40, 9, 0),
+    _sum_beside_a_range: (40, 9, 1),
+    _product_beside_a_constant: (40, 9, 0),
+    _sum_beside_a_padded_range: (40, 9, 0),
+    _place_in_a_padded_range: (40, 9, 0),
+    _product_of_stacked_values: (40, 9, 3),
+    _sum_beside_a_load_through_a_padded_range: (40, 25, 24),
+}
+
+
+@pytest.mark.parametrize("fn", _WHOLE_VALUES)
+def test_a_constant_as_long_as_the_row_is_added_once(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each chunk added all elements of the constant.  The range of 24 has 32 lanes, and the
+    # 8 past it were added, too, or Triton refused it.
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(fn, static_shapes=False, autotune_effort="none"),
+            (_numbers(5, 40), torch.zeros(5)),
+        )
+        default = bound.config_spec.default_config().config
+        codes = [
+            bound.to_code(helion.Config.from_dict({**default, "reduction_loops": [n]}))
+            for n in (None, 2)
+        ]
+    assert _pins(bound) == [False]
+    for columns in _WHOLE_VALUES[fn]:
+        x, want = _numbers(5, columns), torch.zeros(5)
+        helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, want)
+        for index, code in enumerate(codes):
+            got = torch.zeros(5)
+            module = tmp_path / f"kernel_{columns}_{index}.py"
+            interpret_triton_selection(code, (x, got), module, monkeypatch)
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def _sum_of_a_range_beside_two_tiles(x: torch.Tensor, s: torch.Tensor) -> None:
+    for i, j in hl.tile([x.size(0), x.size(1)], block_size=[2, 2]):
+        row = hl.load(x, [i, j, hl.arange(5)]) + 1.0
+        s[i, j] = x[i, j, 0:5].sum(-1) + row.sum(-1)
+
+
+@pytest.mark.parametrize("chunk", [None, 2])
+def test_the_mask_of_a_range_has_one_dim_for_a_flattened_tile(
+    chunk: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_runs_as_eager(
+        _sum_of_a_range_beside_two_tiles,
+        (_numbers(4, 6, 8), torch.zeros(4, 6)),
+        tmp_path,
+        monkeypatch,
+        static_shapes=False,
+        flatten_loops=[True],
+        reduction_loops=[chunk],
+    )
+
+
+def _sums_beside_two_rows(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, t: torch.Tensor
+) -> None:
+    for r in hl.tile(x.size(0)):
+        s[r] = x[r, 0:24].sum(-1) + hl.arange(24).sum()
+    for r in hl.tile(y.size(0)):
+        t[r] = y[r] + hl.full([32], 2.0).sum()
+
+
+def test_the_lanes_of_a_range_are_not_the_chunk_of_another_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The range's 32 lanes are the length of the second row, which goes in chunks of 8.
+    args = (_numbers(5, 40), _numbers(7), torch.zeros(5), torch.zeros(7))
+    _assert_runs_as_eager(
+        _sums_beside_two_rows,
+        args,
+        tmp_path,
+        monkeypatch,
+        static_shapes=False,
+        reduction_loops=[8, 8],
+    )
 
 
 def _row_sums_along_the_rows(x: torch.Tensor, p: torch.Tensor) -> None:

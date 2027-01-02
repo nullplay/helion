@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch._inductor.utils import triton_type
@@ -24,6 +25,8 @@ from ..inline_asm_constraints import input_constraint_codes
 from ..inline_asm_constraints import output_constraint_codes
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ..inductor_lowering import CodegenState
 
 # NVPTX register classes. On ROCm, Triton's AMD backend logs an LLVM error for
@@ -69,7 +72,14 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     raw_args = state.ast_args[2]
     if isinstance(raw_args, (list, tuple)):
         # FX containers are immutable; AST transforms mutate their list fields.
-        args_ast = create(ast.List, elts=list(raw_args), ctx=ast.Load())
+        operands = cast("Sequence[torch.Tensor]", state.proxy_args[2])
+        result = cast("Sequence[torch.Tensor]", state.fake_value)
+        shape = (result if isinstance(result, torch.Tensor) else result[0]).shape
+        elts = [
+            state.tile_strategy.beside_flattened_tiles(value, operand.shape, shape)[0]
+            for value, operand in zip(raw_args, operands, strict=True)
+        ]
+        args_ast = create(ast.List, elts=elts, ctx=ast.Load())
     else:
         # Preserve an argument that is already represented by an AST expression.
         args_ast = raw_args

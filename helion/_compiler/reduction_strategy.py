@@ -30,6 +30,7 @@ from .host_function import HostFunction
 from .inductor_lowering import install_inductor_kernel_handlers
 from .per_thread_planning import fit_rolled_threads
 from .roll_reduction import FREE_IOTA_REDUCTION_META
+from .roll_reduction import whole_in_every_chunk
 from .tile_strategy import CuteLaneAxis
 from .tile_strategy import DeviceGridState
 from .tile_strategy import DeviceLoopState
@@ -691,9 +692,14 @@ class ReductionStrategy(TileStrategy):
         # The value may hold a flattened tile's dims in one dimension.
         physical_dim = self.fn.tile_strategy.physical_dim([*fake_input.size()], dim)
         if backend.is_indexed_reduction(reduction_type):
+            positions = self.own_positions(fake_input, dim, self._position_type())
+            if positions is None:
+                positions = self.broadcast_str(
+                    self.argreduce_position_var(), fake_input, dim
+                )
             return self.call_indexed_reduction(
                 input_name,
-                self.broadcast_str(self.argreduce_position_var(), fake_input, dim),
+                positions,
                 reduction_type,
                 physical_dim,
                 fake_output,
@@ -804,6 +810,29 @@ class ReductionStrategy(TileStrategy):
             source_shape=size,
             target_shape=[*fake_output.size()],
             target_shape_expr=shape,
+        )
+
+    def own_positions(self, value: torch.Tensor, dim: int, dtype: str) -> str | None:
+        """The positions along ``dim`` of a value that has lanes of its own there, and not
+        the reduction block's, with the dims of ``value``; else None.
+
+        Beside ``x[row, 0:24]`` with dynamic shapes, ``hl.arange(24).argmax(0)`` has 32
+        lanes, and the block ``next_power_of_2(min(24, x.size(1)))`` or one chunk."""
+        env = CompileEnvironment.current()
+        backend = env.backend
+        size = value.shape[dim]
+        if (
+            backend.max_reduction_threads() is not None
+            or not isinstance(size, int)
+            or env.resolve_block_id(size) is not None
+        ):
+            return None
+        tiles = self.fn.tile_strategy
+        sizes = [*value.size()]
+        places = backend.arange_index_expr(str(backend.static_rdim_size(size)), dtype)
+        return backend.broadcast_to_expr(
+            f"({places}){tiles.expand_str(sizes, dim)}",
+            f"[{', '.join(tiles.lanes(tiles.shape_dims(sizes)))}]",
         )
 
     def broadcast_str(self, base: str, fake_input: torch.Tensor, dim: int) -> str:
@@ -1533,6 +1562,35 @@ class LoopedReductionStrategy(ReductionStrategy):
             device_loop.body_finalizers.append(emitter.finish_lane_loop_body)
         return device_loop
 
+    def takes_a_whole_value(self, reduction: torch.fx.Node) -> bool:
+        """Whether ``reduction`` takes all of a value in every chunk
+        (``whole_in_every_chunk``).  Where each thread holds one element, the backend gives
+        the thread its element of the value."""
+        return self._thread_count == 0 and whole_in_every_chunk(
+            reduction, self.block_index
+        )
+
+    def _run_a_chunk_of_an_empty_row(self, device_loop: DeviceLoopState) -> None:
+        """Let the loop run once for a row of no columns, with its chunk masked off: what is
+        whole in every chunk counts there, too::
+
+            for roffset_1 in tl.range(0, sym_min + (sym_min == 0), _REDUCTION_BLOCK_1):
+                mask_1 = rindex_1 < sym_min
+        """
+        call = device_loop.for_node.iter
+        assert isinstance(call, ast.Call)
+        stop = call.args[1]
+        if (
+            self._mask_var is None
+            or isinstance(stop, ast.Constant)
+            or device_loop.runs_for_an_empty_row
+        ):
+            return
+        device_loop.runs_for_an_empty_row = True
+        call.args[1] = cast(
+            "ast.expr", expr_from_string("{stop} + ({stop} == 0)", stop=stop)
+        )
+
     def codegen_reduction(
         self,
         state: CodegenState,
@@ -1572,6 +1630,10 @@ class LoopedReductionStrategy(ReductionStrategy):
                 if packed is not None:
                     return packed
             shape_dims = self.fn.tile_strategy.shape_dims([*fake_input.size()])
+            whole = self.takes_a_whole_value(state.fx_node)
+            if whole:
+                shape_dims = self.fn.tile_strategy.lanes(shape_dims)
+                self._run_a_chunk_of_an_empty_row(device_loop)
             acc_dtype = reduction_acc_dtype(reduction_type, fake_input, fake_output)
             default = ir.Reduction.default_accumulator(reduction_type, acc_dtype)
             assert isinstance(default, (float, int, bool))
@@ -1590,8 +1652,13 @@ class LoopedReductionStrategy(ReductionStrategy):
             )
             result = self.fn.new_var(state.fx_node.name, dce=True)
             if not backend.is_indexed_reduction(reduction_type):
+                # A value that is whole in every chunk counts once: each chunk starts from
+                # the identity again.
                 combine_expr = backend.reduction_combine_expr(
-                    reduction_type, acc, input_name, acc_dtype
+                    reduction_type,
+                    f"({acc_full})" if whole else acc,
+                    input_name,
+                    acc_dtype,
                 )
                 state.add_statement(f"{acc} = {combine_expr}")
                 expr = (
@@ -1628,9 +1695,18 @@ class LoopedReductionStrategy(ReductionStrategy):
                 device_loop.outer_prefix.append(
                     statement_from_string(f"{acc_index} = {acc_index_init}")
                 )
-                index = self.broadcast_str(
-                    self.index_var(self.block_index), fake_input, dim
-                )
+                index = None
+                if whole:
+                    # Each chunk finds the same place again, among all lanes.
+                    index = self.own_positions(
+                        fake_input, dim, backend.index_type_str(index_dtype)
+                    )
+                if index is None:
+                    index = self.broadcast_str(
+                        self.index_var(self.block_index), fake_input, dim
+                    )
+                else:
+                    index = self._loop_typed_expr(state, index, loop_extent)
                 for stmt in backend.argreduce_loop_update_statements(
                     reduction_type=reduction_type,
                     acc=acc,

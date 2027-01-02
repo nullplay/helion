@@ -3159,16 +3159,14 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(unsqueezed, x[:, None, None])
         values = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
         w = torch.randn(16, 16, device=DEVICE)
-        # The tiles keep a dim each: a block of two dims beside tiles that
-        # ``flatten_loops`` made one dim is one dim too many (KNOWN_GAPS.md,
-        # load-through-scalars-is-rank-0).
-        _, result = code_and_output(
-            beside_tiles,
-            (values, w, torch.zeros_like(w)),
-            block_sizes=[4, 4],
-            flatten_loops=[False],
-        )
-        torch.testing.assert_close(result, w + 2 * values[3] + 2)
+        for flatten in (False, True):
+            _, result = code_and_output(
+                beside_tiles,
+                (values, w, torch.zeros_like(w)),
+                block_sizes=[4, 4],
+                flatten_loops=[flatten],
+            )
+            torch.testing.assert_close(result, w + 2 * values[3] + 2)
 
     @onlyBackends(["triton"])
     def test_operand_that_broadcasts_over_flattened_tiles(self):

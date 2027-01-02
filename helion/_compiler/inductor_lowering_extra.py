@@ -15,6 +15,7 @@ from typing import Callable
 from typing import Generator
 from typing import NamedTuple
 from typing import Sequence
+from typing import cast
 from unittest import mock
 
 import sympy
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from .device_function import DeviceFunction
     from .device_ir import GraphInfo
     from .device_ir import NodeArgsGraphInfo
+    from .tile_dispatch import TileStrategyDispatch
 
 inductor_lowering_dispatch: dict[Callable[..., Any] | str, Callable[..., Any]] = {}
 
@@ -662,6 +664,52 @@ def padded_range_lengths(value: object, ndim: int) -> tuple[int | None, ...]:
     if dims is None or len(dims) != ndim:
         return none
     return dims
+
+
+def padding_to_mask(
+    strategy: TileStrategyDispatch,
+    value: object,
+    shape: Sequence[int | torch.SymInt],
+    dim: int,
+    block_id: int | None,
+) -> tuple[int, int, int] | None:
+    """How many lanes along ``dim`` of ``value``, typed with ``shape``, hold elements, if
+    others do not and a reduction over the block ``block_id`` has no mask for them; with the
+    dim and the rank that ``value`` has in the code (``Backend.mask_padded_range_lanes``).
+
+    ``hl.arange(24)``, a load through it and 24 stacked values have 32 lanes.  Beside
+    ``x[row, 0:24]``, which has ``min(24, x.size(1))`` columns with dynamic shapes, the
+    block's mask is not on them.  (Stacked values without a ``_mask_to`` need none: the
+    other lanes hold the identity.)"""
+    from ..language import _tracing_ops
+    from .compile_environment import CompileEnvironment
+    from .indexing_strategy import _padded_iota_dims
+
+    source = value
+    while isinstance(source, torch.fx.Node) and source.target is _tracing_ops._mask_to:
+        source = source.args[0]
+    env = CompileEnvironment.current()
+    lengths = _padded_iota_dims(source, through_loads=True) or ()
+    ahead = len(shape) - len(lengths)
+    length = lengths[dim - ahead] if dim >= ahead else None
+    size = shape[dim]
+    masked = block_id is not None and env.resolve_block_id(size) == block_id
+    groups = strategy.physical_dims(shape)
+    (physical,) = [index for index, dims in enumerate(groups) if dim in dims]
+    if length is None:
+        if (
+            masked
+            or source is value
+            or not isinstance(size, int)
+            or groups[physical] != [dim]
+        ):
+            return None
+        length = size
+    elif masked and env.block_sizes[cast("int", block_id)].size == length:
+        return None
+    if length <= 0 or length.bit_count() == 1:
+        return None
+    return length, physical, len(groups)
 
 
 def _padded_range_lengths(ndim: int) -> tuple[int | None, ...]:

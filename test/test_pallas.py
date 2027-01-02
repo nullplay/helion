@@ -378,6 +378,14 @@ def pallas_argmax_reduction(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="pallas", static_shapes=True)
+def pallas_argmax_in_two_tiles(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), x.size(1)], dtype=torch.int32, device=x.device)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = torch.argmax(x[i, j, :], dim=-1).to(torch.int32)
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
 def pallas_max_dim(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     n, _m = x.size()
     values = torch.empty([n], dtype=x.dtype, device=x.device)
@@ -5963,6 +5971,19 @@ class TestPallas(TestCase):
             pallas_argmax_reduction, (x.to(DEVICE),), block_size=8
         )
         self.assertIn("jnp.argmax", code)
+        torch.testing.assert_close(result.cpu(), torch.argmax(x, -1).to(torch.int32))
+
+    def test_argmax_reduction_in_a_flattened_loop(self) -> None:
+        """Pallas keeps a dim for each tile of a flattened loop, so the reduced dim is not
+        the one that it is where the two tiles share a dim."""
+        x = (torch.arange(8 * 128 * 128) * 7919 % 16411).to(torch.float32)
+        x = x.view(8, 128, 128)
+        _code, result = code_and_output(
+            pallas_argmax_in_two_tiles,
+            (x.to(DEVICE),),
+            block_sizes=[8, 128],
+            flatten_loops=[True],
+        )
         torch.testing.assert_close(result.cpu(), torch.argmax(x, -1).to(torch.int32))
 
     @skipIfPallasInterpret(

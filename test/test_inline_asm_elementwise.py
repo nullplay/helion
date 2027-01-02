@@ -15,6 +15,7 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
+from helion._testing import skipUnlessBackends
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -125,6 +126,36 @@ class TestInlineAsmElementwise(RefEagerTestDisabled, TestCase):
         code, out = code_and_output(kernel_singleton_tuple, (x,))
         self.assertIn(_INLINE_ASM_CALL, code)
         torch.testing.assert_close(out, x + 7)
+
+    @pytest.mark.skipif(DEVICE.type != "cuda", reason="inline assembly requires CUDA")
+    @skipIfRocm("PTX inline assembly requires CUDA")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    @skipUnlessBackends(["triton"])
+    def test_inline_asm_operand_beside_flattened_tiles(self):
+        """``row[None, None, :]`` has one dim for the two tiles of a flattened loop.  With
+        two, Triton gave the result a dim more, and the sum added up the tile's rows."""
+
+        @helion.kernel(autotune_effort="none")
+        def rows_times_row(x: torch.Tensor, row: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for a, b in hl.tile([x.size(0), x.size(1)]):
+                product = hl.inline_asm_elementwise(
+                    "mul.f32 $0, $1, $2;",
+                    "=r,r,r",
+                    [x[a, b, :], row[:][None, None, :]],
+                    dtype=torch.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+                out[a, b, :] = product.sum(-1, keepdim=True) + x[a, b, :]
+            return out
+
+        x = torch.arange(192, dtype=torch.float32, device=DEVICE).view(4, 8, 6)
+        row = torch.arange(6, dtype=torch.float32, device=DEVICE)
+        _code, out = code_and_output(
+            rows_times_row, (x, row), block_sizes=[2, 4], flatten_loops=[True]
+        )
+        torch.testing.assert_close(out, (x * row).sum(-1, keepdim=True) + x)
 
     @pytest.mark.skipif(
         DEVICE.type != "cuda", reason="inline_asm_elementwise is only supported on CUDA"

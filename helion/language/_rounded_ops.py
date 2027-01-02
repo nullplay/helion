@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 
@@ -35,8 +36,9 @@ def _(state: CodegenState) -> ast.Name:
     from .._compiler.inductor_lowering import GenerateASTFromInductor
 
     handler = GenerateASTFromInductor(state.codegen, {})
+    shape = cast("torch.Tensor", state.fake_value).shape
     name = handler.mul_rn(
-        handler._lift(state.ast_arg(0)), handler._lift(state.ast_arg(1))
+        handler._lift(state.operand(0, shape)), handler._lift(state.operand(1, shape))
     )
     return ast.Name(id=name, ctx=ast.Load())
 
@@ -60,6 +62,9 @@ def _(state: CodegenState) -> ast.Name:
     from .._compiler.inductor_lowering import GenerateASTFromInductor
 
     handler = GenerateASTFromInductor(state.codegen, {})
-    name = handler.handler_overrides.div_rn(handler, state.ast_arg(0), state.ast_arg(1))
+    shape = cast("torch.Tensor", state.fake_value).shape
+    name = handler.handler_overrides.div_rn(
+        handler, state.operand(0, shape), state.operand(1, shape)
+    )
     assert name is not None
     return ast.Name(id=name, ctx=ast.Load())

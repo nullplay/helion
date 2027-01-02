@@ -11,6 +11,7 @@ from torch.utils._pytree import tree_leaves
 
 from .. import exc
 from .._utils import next_power_of_2
+from ..language._tracing_ops import _host_tensor
 from . import active_blocks
 from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
@@ -119,6 +120,10 @@ def reduction_strategy_block_ids(
         if bs.reduction
         and (active_block_ids is None or bs.block_id in active_block_ids)
     ]
+
+
+def _is_one_element(dims: ShapeLike) -> bool:
+    return all(isinstance(size, int) and size == 1 for size in dims)
 
 
 class TileStrategyDispatch:
@@ -652,6 +657,12 @@ class TileStrategyDispatch:
         compacted_shapes = self.compact_shape(shape)
         return [s.size_str for s in compacted_shapes]
 
+    def lanes(self, dims: Sequence[str]) -> list[str]:
+        """``dims`` of a value in the code (``shape_dims``) in lanes: ``hl.arange(24)`` has
+        32.  A dim with a name there keeps it, as that is its number of lanes."""
+        round_up = CompileEnvironment.current().backend.static_rdim_size
+        return [str(round_up(int(n))) if n.isdecimal() else n for n in dims]
+
     def one_element_block(
         self, value: ast.AST, dims: ShapeLike, shape: ShapeLike
     ) -> ast.AST | None:
@@ -661,7 +672,7 @@ class TileStrategyDispatch:
         typed otherwise, and where the backend's code holds the typed dims
         (``Backend.one_element_block_expr``).
         """
-        if not dims or not all(isinstance(size, int) and size == 1 for size in dims):
+        if not dims or not _is_one_element(dims):
             return None
         text = CompileEnvironment.current().backend.one_element_block_expr(
             "{value}", self.shape_str(shape)
@@ -683,6 +694,115 @@ class TileStrategyDispatch:
         return self._dim_groups(
             [[] if block_id is None else [block_id] for block_id in block_ids]
         )
+
+    def lanes_str(self, shape: ShapeLike) -> str:
+        """``shape_str`` with the lanes of the dims: ``hl.arange(3)`` is typed with 3
+        elements and has 4, and Triton refuses a reshape to 3 ("Shape element 2 must be a
+        power of 2").  A dim with a name in the code keeps it: three stacked rows that a
+        loop sums two at a time have ``_REDUCTION_BLOCK_2`` lanes.
+
+        Not where the code may lack a dim of the type: what Triton refuses there would
+        compile, and an op along a missing dim runs along the next one."""
+        if self._one_element_adds_dims:
+            return self.shape_str(shape)
+        return f"[{', '.join(self.lanes(self.shape_dims(shape)))}]"
+
+    @functools.cached_property
+    def _one_element_adds_dims(self) -> bool:
+        """Whether an op of the kernel takes one element with more dims than its other
+        operands have: ``torch.where(x[a, b] > 0, x[a, b], w[2, 3, None, None, None])``.
+
+        The code may hold that element as a scalar, and its dims are missing in the result
+        then (KNOWN_GAPS.md, load-through-scalars-is-rank-0).  In such a kernel the operands
+        beside a flattened tile keep the dims that they are typed with, as one dim too many
+        can make up for a missing one."""
+
+        def ndim(nodes: Iterable[torch.fx.Node], *, one: bool) -> int:
+            shapes = [node.meta["val"].shape for node in nodes]
+            return max([len(s) for s in shapes if _is_one_element(s) is one], default=0)
+
+        for info in HostFunction.current().device_ir.graphs:
+            for node in info.graph.nodes:
+                if control_flow_child_graph_ids(node):
+                    continue
+                operands = [
+                    arg
+                    for arg in node.all_input_nodes
+                    if isinstance(arg.meta.get("val"), torch.Tensor)
+                    and arg.target is not _host_tensor
+                ]
+                if 0 < ndim(operands, one=False) < ndim(operands, one=True):
+                    return True
+        return False
+
+    def operand_groups(self, shape: ShapeLike) -> list[list[int]]:
+        """The dims of a result of ``shape`` that are one dim of its operands in the code:
+        ``physical_dims``, or each its own (``_one_element_adds_dims``)."""
+        groups = self.physical_dims(shape)
+        if len(groups) < len(shape) and self._one_element_adds_dims:
+            return [[index] for index in range(len(shape))]
+        return groups
+
+    def dims_beside_flattened_tiles(
+        self,
+        dims: ShapeLike,
+        shape: ShapeLike,
+        *,
+        every_dim: bool = True,
+        groups: Sequence[Sequence[int]] | None = None,
+    ) -> ShapeLike:
+        """The dims that an operand typed with ``dims`` gets in the code of a result of
+        ``shape`` (``beside_flattened_tiles``): ``dims`` itself where it keeps its own.
+
+        They are as many as the result has there.  With fewer, they would be placed by
+        their sizes (KNOWN_GAPS.md, lower-rank-operand-placed-at-the-first-dim-of-its-size).
+        Without ``every_dim`` the dims ahead of the operand's are left out."""
+        first = len(shape) - len(dims)
+        if first < 0 or not self.supports_index_rank_expansion():
+            return dims
+        held: list[SymIntLike] = []
+        merges = False
+        for group in self.operand_groups(shape) if groups is None else groups:
+            own = [dims[index - first] for index in group if index >= first]
+            merges |= _is_one_element(own) and len(own) > 1
+            if own or every_dim:
+                held += [1] if _is_one_element(own) else own
+        return held if merges else dims
+
+    def beside_flattened_tiles(
+        self,
+        value: ast.AST,
+        dims: ShapeLike,
+        shape: ShapeLike,
+        *,
+        every_dim: bool = True,
+    ) -> tuple[ast.AST, ShapeLike]:
+        """``value``, typed with ``dims``, as an operand of a result of ``shape``, and the
+        dims that it has then.  For tiles that a flattened loop holds in one dim it has one
+        dim of one element, and not one for each::
+
+            # torch.where(mask[None, None, :], x[b, r, :], 0).sum(-1)
+            where = tl.where(tl.reshape(subscript, [1, _RDIM_SIZE_2]), load, 0)
+            sum_1 = tl.sum(where, 1)
+
+        Without the reshape, ``where`` is ``[1, _BLOCK_SIZE_0_1, _RDIM_SIZE_2]``, and
+        ``tl.sum`` adds up the rows of the tile.  (``operand_without_leading_ones`` is for
+        the operands of a store or an atomic, and for masks.)"""
+        held = self.dims_beside_flattened_tiles(dims, shape, every_dim=every_dim)
+        if len(held) == len(dims) and all(
+            _is_one_element([old]) is _is_one_element([new])
+            for old, new in zip(dims, held, strict=True)
+        ):
+            # Its dims are in their places.  (Not those of ``mask[:, None, None]`` beside
+            # ``x[:, :, a, b]``: ``[4, 1, 1]`` has to be ``[1, 4, 1]``.)
+            return value, held
+        reshape = CompileEnvironment.current().backend.reshape_expr
+        text = reshape("{value}", self.lanes_str(held))
+        if _is_one_element(dims):
+            # A load of one element is a scalar in the code, which goes with any dims, and
+            # ``hl.full([1, 1, 1], 2.0)`` is a block.
+            text = f"{{value}} if len({{value}}.shape) == 0 else {text}"
+        return expr_from_string(text, value=value), held
 
     def physical_keys(self, shape: ShapeLike, keys: Sequence[str]) -> list[str]:
         """``keys``, one per logical dim of ``shape``, for its physical dims:

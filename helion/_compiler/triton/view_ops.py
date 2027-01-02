@@ -9,6 +9,7 @@ same eager timing as before.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import cast
 
 from ...language import _decorators
 from ...language.view_ops import join
@@ -17,6 +18,8 @@ from ..ast_extension import expr_from_string
 
 if TYPE_CHECKING:
     import ast
+
+    import torch
 
     from ..inductor_lowering import CodegenState
 
@@ -32,8 +35,9 @@ def _(state: CodegenState) -> list[ast.AST]:
 
 @_decorators.codegen(join, "triton")
 def _(state: CodegenState) -> ast.AST:
+    shape = cast("torch.Tensor", state.fake_value).shape[:-1]
     return expr_from_string(
         "tl.join({tensor0}, {tensor1})",
-        tensor0=state.ast_arg(0),
-        tensor1=state.ast_arg(1),
+        tensor0=state.operand(0, shape),
+        tensor1=state.operand(1, shape),
     )
