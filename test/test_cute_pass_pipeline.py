@@ -200,6 +200,7 @@ KERNEL_DEF_PASS_NAMES = [
     # reads these lanes as one loop.
     "split_lanes_at_barriers",
     # Last, over final names: the sine and the cosine of one value.
+    "keep_wide_sums_apart",
     "share_sincos",
 ]
 
