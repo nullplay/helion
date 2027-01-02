@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import inspect
 import math
 import operator
 import os
@@ -13,6 +14,7 @@ from typing import Callable
 from typing import NamedTuple
 import unittest
 from unittest.mock import patch
+import weakref
 
 import pytest
 import torch
@@ -29,6 +31,8 @@ from torch._inductor.lowering import lowerings
 from torch._inductor.utils import fresh_cache
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from torch.fx.immutable_collections import immutable_list
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
@@ -54,7 +58,9 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfTileIR
+from helion.autotuner import benchmark_provider
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 
 
 def _scaled(x: torch.Tensor) -> torch.Tensor:
@@ -230,6 +236,35 @@ def k_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def k_add_ref(x, y):  # noqa: FURB118
     return x + y
+
+
+@helion.kernel(autotune_effort="none")
+def k_add_named_as_options(params: torch.Tensor, options: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(params)
+    for tile in hl.tile(params.size()):
+        out[tile] = params[tile] + options[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def k_add_named_as_the_text(
+    xindex: torch.Tensor, _prologue_xindex_source: torch.Tensor
+) -> torch.Tensor:
+    tmp0 = torch.empty_like(xindex)
+    for tile in hl.tile(xindex.size()):
+        tmp0[tile] = xindex[tile] + _prologue_xindex_source[tile]
+    return tmp0
+
+
+@helion.kernel(autotune_effort="none")
+def k_add_named_as_extra_inputs(
+    x: torch.Tensor, _extra_input_1: torch.Tensor
+) -> torch.Tensor:
+    _extra_input_0 = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        _extra_input_2 = x[tile]
+        _extra_input_0[tile] = _extra_input_2 + _extra_input_1[tile]
+    return _extra_input_0
 
 
 class _RowOptions(NamedTuple):
@@ -1185,6 +1220,44 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             kernels_ref=[k_add_ref],
             expected_num_kernels_ref=1,
         )
+
+    @parametrize("allow_torch_compile_fusion", _FUSED_ONLY)
+    @parametrize(
+        "name",
+        [
+            "k_add_named_as_options",
+            "k_add_named_as_the_text",
+            "k_add_named_as_extra_inputs",
+        ],
+    )
+    def test_arguments_named_like_something_else(
+        self, name, allow_torch_compile_fusion
+    ):
+        """Names of Triton's launch, and names in the text of the fused kernels.  An
+        epilogue reads ``x`` as well, as an input of its own, and one source can be that
+        of both inputs."""
+        kernel = globals()[name]
+
+        def first(x: torch.Tensor, y: torch.Tensor, *, _kernels=(kernel,)):
+            return _kernels[0](x * 2.0, y) + x
+
+        def last(x: torch.Tensor, y: torch.Tensor, *, _kernels=(kernel,)):
+            return torch.relu(_kernels[0](x, y * 2.0)) + 1.0
+
+        def both(x: torch.Tensor, y: torch.Tensor, *, _kernels=(kernel,)):
+            doubled = x * 2.0
+            return torch.relu(_kernels[0](doubled, doubled)) + y
+
+        x = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        y = torch.randn(4, 8, device=DEVICE, dtype=torch.float32)
+        for f in (first, last, both):
+            self._run_compile_test(
+                f,
+                (x, y),
+                kernels=[kernel],
+                allow_torch_compile_fusion=allow_torch_compile_fusion,
+                expected_num_kernels=1 if allow_torch_compile_fusion else None,
+            )
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_constant_list_arg(self):
@@ -8194,26 +8267,599 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         result_direct = kernel(x.clone(), y.clone())
         torch.testing.assert_close(result_direct, x + y)
 
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    @parametrize(
+        "case",
+        # What the source of a prologue can differ in from its input, and what the
+        # examples of a graph have to keep of its inputs.
+        (
+            "no_source",
+            "offset",
+            "stride",
+            "dtype",
+            "view",
+            "outside",
+            "outside_behind_a_write",
+            "one_tensor_twice",
+            "misaligned",
+            "misaligned_result",
+            "epilogue_outside",
+            "epilogue_outside_by_index",
+            "dynamic",
+            "dynamic_second_source",
+            "dynamic_misaligned",
+            "dynamic_misaligned_realigned",
+            "dynamic_one_tensor_twice",
+        ),
+    )
+    def test_autotune_with_fusion_passes_what_the_launch_passes(self, case):
+        """A fused kernel reads the source of a prologue, which has other sizes or
+        another dtype than the input, or there is none."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        from helion._compiler._inductor.template_buffer import _FusionAutotuneAdapter
+
+        # Dynamo compiles one function, here the graph of all cases, at most 8 times.
+        torch._dynamo.reset()
+        dynamic = case.startswith("dynamic")
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[block]) for block in (32, 64)],
+            static_shapes=not dynamic,
+            torch_compile_fusion=True,
+            autotune_with_torch_compile_fusion=True,
+            autotune_benchmark_subprocess=False,
+        )
+        def scaled_sum(
+            x: torch.Tensor,
+            scaled: tuple[torch.Tensor, float],
+            /,
+            y: torch.Tensor,
+            shift: float = 1.0,
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + scaled[0][tile] * scaled[1] + y[tile] + shift
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def write_first(x: torch.Tensor, y: torch.Tensor, first: bool) -> torch.Tensor:
+            written = x if first else y
+            for tile in hl.tile(written.size(0)):
+                written[tile] = torch.abs(written[tile])
+            return written
+
+        # The input y of each case, and the shape and dtype of its source.
+        prologue, shape, dtype = {
+            "no_source": (lambda y, w: torch.ones_like(y), (120,), torch.float32),
+            "offset": (lambda y, w: y[8:] * 2, (128,), torch.float32),
+            "stride": (lambda y, w: y[::4] * 2, (480,), torch.float32),
+            "dtype": (lambda y, w: y.float() * 2, (120,), torch.int8),
+            "view": (
+                lambda y, w: (y[::2].float() * 2).view(120),
+                (16, 15),
+                torch.int8,
+            ),
+            # (Starts 12 elements ahead of y, and ends with zeros and a computed index.
+            # The product has the layout of y.)
+            "outside": (
+                lambda y, w: (
+                    torch.nn.functional.pad(
+                        y.as_strided((150,), (1,), 4).roll(5), (7, 0)
+                    )[:120]
+                    * 2
+                ),
+                (120,),
+                torch.float32,
+            ),
+            "dynamic_second_source": (
+                lambda y, w: y.float() * w.float(),
+                (120,),
+                torch.float16,
+            ),
+        }.get(
+            case.removesuffix("_behind_a_write"),
+            (lambda y, w: y * 2, (120,), torch.float32),
+        )
+        # (The kernel gets a view that reads past the end of z.)
+        x, z = torch.randn(120, device=DEVICE), torch.randn(200, device=DEVICE)[:64]
+        w = torch.randn(200, device=DEVICE, dtype=torch.float16)[:120]
+        # (Aligned to 16 bytes, or one element behind such an address.)
+        start = 9 if "misaligned" in case else 16
+        count = math.prod(shape)
+        y = torch.randint(0, 9, (start + count + 80,), device=DEVICE, dtype=dtype)
+        y = y[start : start + count].view(shape)
+        if case.endswith("one_tensor_twice"):
+            y = x
+        # The elements that the fused code reads, where they are not those of the
+        # tensor.
+        outside = {}
+        if case.startswith("outside"):
+            outside[y.data_ptr()] = (-12, 138)
+        if case.startswith("epilogue_outside"):
+            w = w[:64]
+            outside[w.data_ptr()] = (0, 120)
+        picked = torch.arange(120, device=DEVICE).flip(0)
+        timed, launched, addresses = [], [], []
+        into = [launched]
+        launch = helion.runtime.default_launcher
+        compile_fused = _FusionAutotuneAdapter.bench_compile_config
+
+        def launcher(kernel, grid, *args, **options):
+            tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+            addresses[:] = [t.data_ptr() for t in tensors]
+            into[0].append(
+                [
+                    (
+                        (t.shape, t.stride(), t.dtype),
+                        (address % 16, addresses.index(address)),
+                        (
+                            t.storage_offset(),
+                            t.untyped_storage().nbytes() // t.itemsize,
+                        ),
+                    )
+                    for t, address in zip(tensors, addresses, strict=True)
+                ]
+            )
+            return launch(kernel, grid, *args, **options)
+
+        def compile_and_note(adapter, config=None, **options):
+            fused = compile_fused(adapter, config, **options)
+
+            def run(*args):
+                into[0] = timed
+                try:
+                    return fused(*args)
+                finally:
+                    into[0] = launched
+
+            return run
+
+        def graph(x, z, y, w, kernel=scaled_sum):
+            scaled = z.as_strided(x.shape, (1,), 80)
+            # Inductor has another name for y from here on.  (Its values are the same:
+            # none is negative.)
+            if case == "outside_behind_a_write":
+                write_first(y, x, True)
+            if case == "misaligned_result":
+                y = write_first(y, x, True)
+            result = kernel(x, (scaled, 3.0), prologue(y, w))
+            factor = w.as_strided(x.shape, (1,))
+            if case == "epilogue_outside":
+                result = torch.relu(result) * factor
+            if case == "epilogue_outside_by_index":
+                result = result * factor[picked]
+            return result
+
+        expected = graph(x, z, y, w, lambda x, scaled, y: x + scaled[0] * 3 + y + 1)
+        # Then Inductor passes an aligned copy of an input that is not.
+        realigned = case.endswith("realigned")
+        with (
+            fresh_cache(),
+            inductor_config.patch(assume_aligned_inputs=realigned),
+            patch.object(helion.runtime, "default_launcher", launcher),
+            patch.object(
+                _FusionAutotuneAdapter, "bench_compile_config", compile_and_note
+            ),
+        ):
+            result = torch.compile(graph, fullgraph=True, dynamic=dynamic)(x, z, y, w)
+        torch.testing.assert_close(result, expected)
+        # The prologue and the epilogue are fused: the launch passes what they read.
+        if case != "no_source" and not realigned:
+            self.assertIn(y.data_ptr(), addresses)
+        if case == "dynamic_second_source" or case.startswith("epilogue"):
+            self.assertIn(w.data_ptr(), addresses)
+        # Both configs were timed on the same tensors, and these are like the launch's.
+        self.assertEqual(len({str(call) for call in timed}), 1)
+        for address, (layout, place, _), (timed_layout, timed_place, memory) in zip(
+            addresses, launched[-1], timed[-1], strict=True
+        ):
+            self.assertEqual(timed_layout, layout)
+            self.assertEqual(timed_place, place)
+            (size, stride, _), (offset, elements) = timed_layout, memory
+            span = 1 + sum((n - 1) * s for n, s in zip(size, stride, strict=True))
+            first, end = outside.get(address, (0, span))
+            self.assertGreaterEqual(offset + first, 0)
+            self.assertGreaterEqual(elements, offset + end)
+
+    @parametrize("tuned", (False, True))
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_epilogue_reads_what_an_earlier_kernel_wrote(self, tuned):
+        """Inductor has a second name for a tensor after a write to it, which the fused
+        code and its launch must not use."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+
+        @helion.kernel(autotune_effort="none")
+        def double_one(x: torch.Tensor, y: torch.Tensor, first: bool) -> None:
+            chosen = x if first else y
+            for tile in hl.tile(chosen.size(0)):
+                chosen[tile] = chosen[tile] * 2
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[block]) for block in (32, 64)],
+            torch_compile_fusion=True,
+            autotune_with_torch_compile_fusion=tuned,
+            autotune_benchmark_subprocess=False,
+        )
+        def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        addresses = []
+        launch = helion.runtime.default_launcher
+
+        def launcher(kernel, grid, *args, **options):
+            addresses[:] = [t.data_ptr() for t in args if isinstance(t, torch.Tensor)]
+            return launch(kernel, grid, *args, **options)
+
+        def graph(x, y):
+            double_one(x, y, True)
+            return torch.relu(add(y * 2, y)) * x
+
+        x, y = torch.randn(120, device=DEVICE), torch.randn(120, device=DEVICE)
+        doubled = x * 2
+        with (
+            fresh_cache(),
+            patch.object(helion.runtime, "default_launcher", launcher),
+        ):
+            result = torch.compile(graph, fullgraph=True)(x, y)
+        torch.testing.assert_close(x, doubled)
+        torch.testing.assert_close(result, torch.relu(y * 3) * doubled)
+        # (The epilogue is fused: the last launch passes x.)
+        self.assertIn(x.data_ptr(), addresses)
+
+    @parametrize("short_at", ("examples", "launch"))
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_short_of_memory_tunes_the_kernel_alone(
+        self, short_at
+    ):
+        """The examples of a large first call may not fit beside its tensors, or their
+        results may not.  Then the kernel is tuned as without the setting."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        from helion._compiler._inductor import template_buffer
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[block]) for block in (32, 64)],
+            static_shapes=False,
+            torch_compile_fusion=True,
+            autotune_with_torch_compile_fusion=True,
+            autotune_benchmark_subprocess=False,
+        )
+        def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        make_example = template_buffer._buffer_example
+        launch = helion.runtime.default_launcher
+        tune_alone = BoundKernel.ensure_config_exists
+        examples, left = [], []
+
+        def example(name, reads):
+            if short_at == "examples" and examples:
+                raise torch.OutOfMemoryError("CUDA out of memory.")
+            made = make_example(name, reads)
+            examples.append(weakref.ref(made))
+            return made
+
+        def launcher(kernel, grid, *args, **options):
+            if any(made() is arg for made in examples for arg in args):
+                raise torch.OutOfMemoryError("CUDA out of memory.")
+            return launch(kernel, grid, *args, **options)
+
+        def ensure_config_exists(bound, args, **options):
+            left.append([made for made in examples if made() is not None])
+            return tune_alone(bound, args, **options)
+
+        x, y = torch.randn(120, device=DEVICE), torch.randn(120, device=DEVICE)
+        with (
+            fresh_cache(),
+            patch.object(template_buffer, "_buffer_example", example),
+            patch.object(helion.runtime, "default_launcher", launcher),
+            patch.object(BoundKernel, "ensure_config_exists", ensure_config_exists),
+        ):
+            result = torch.compile(
+                lambda x, y: add(x, y * 2), fullgraph=True, dynamic=True
+            )(x, y)
+        torch.testing.assert_close(result, x + y * 2)
+        # By then, the memory of the examples is free.
+        self.assertGreater(len(examples), 0)
+        self.assertEqual(left[:1], [[]])
+
+    @parametrize("before", ("low", "high"))
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_keeps_out_of_the_peak_memory(self, before):
+        """Inductor reads it to place the copies that it tunes its own kernels on, and
+        the application may."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        from helion._compiler._inductor import template_buffer
+
+        megabyte = 2**20
+        make_example = template_buffer._buffer_example
+        memory = torch.accelerator
+        peaks = []
+
+        def example(name, reads):
+            torch.empty(64 * megabyte, dtype=torch.uint8, device=DEVICE)
+            peaks.append(memory.max_memory_allocated())
+            return make_example(name, reads)
+
+        add = self._make_autotune_kernel()
+        x, y = torch.randn(128, device=DEVICE), torch.randn(256, device=DEVICE)
+        with fresh_cache(), patch.object(template_buffer, "_buffer_example", example):
+            memory.reset_peak_memory_stats()
+            if before == "high":
+                torch.empty(32 * megabyte, dtype=torch.uint8, device=DEVICE)
+            in_use, peak = memory.memory_allocated(), memory.max_memory_allocated()
+            result = torch.compile(lambda x, y: add(x, y[::2] * 2), fullgraph=True)(
+                x, y
+            )
+        torch.testing.assert_close(result, x + y[::2] * 2)
+        self.assertGreater(len(peaks), 0)
+        self.assertGreater(min(peaks), in_use + 60 * megabyte)
+        # (The launch and the allocator's blocks need less than a megabyte.)
+        self.assertGreaterEqual(memory.max_memory_allocated(), peak)
+        self.assertLess(memory.max_memory_allocated(), peak + megabyte)
+
+    @pytest.mark.slow
+    @parametrize("is_set", (False, True))
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_a_kernel_tuned_alone_for_lack_of_memory_is_found_again(self, is_set):
+        """A later process looks for the config of the fused kernel first.  One that the
+        application has set is not for that process."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        from helion._compiler._inductor import template_buffer
+
+        def no_memory(name, reads):
+            raise torch.OutOfMemoryError("CUDA out of memory.")
+
+        helion_cache_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, HELION_CACHE_DIR=helion_cache_dir))
+        self.enterContext(patch.object(template_buffer, "_buffer_example", no_memory))
+        x, y = torch.randn(120, device=DEVICE), torch.randn(240, device=DEVICE)
+
+        def compiled(config=None):
+            """The result of a new kernel, which knows nothing of the one before."""
+
+            @helion.kernel(
+                static_shapes=True,
+                torch_compile_fusion=True,
+                autotune_with_torch_compile_fusion=True,
+                autotune_benchmark_subprocess=False,
+                autotune_effort="quick",
+                autotune_budget_seconds=5,
+            )
+            def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile in hl.tile(x.size(0)):
+                    out[tile] = x[tile] + y[tile]
+                return out
+
+            if config is not None:
+                add.bind((x, y[::2].clone())).set_config(config)
+            torch._dynamo.reset()
+            with fresh_cache():
+                return torch.compile(lambda x, y: add(x, y[::2] * 2), fullgraph=True)(
+                    x, y
+                )
+
+        config = helion.Config(block_sizes=[16]) if is_set else None
+        torch.testing.assert_close(compiled(config), x + y[::2] * 2)
+        with patch.dict(os.environ, HELION_ASSERT_CACHE_HIT="1"):
+            if is_set:
+                with self.assertRaisesRegex(InductorError, "Expected cache hit"):
+                    compiled()
+            else:
+                torch.testing.assert_close(compiled(), x + y[::2] * 2)
+
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_starts_each_config_from_the_same_values(self):
+        """All configs are timed on one set of tensors, also of a kernel that writes to
+        them."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        from helion._compiler._inductor import template_buffer
+        from helion._compiler._inductor.template_buffer import _FusionAutotuneAdapter
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[block]) for block in (32, 64)],
+            static_shapes=False,
+            torch_compile_fusion=True,
+            autotune_with_torch_compile_fusion=True,
+            autotune_benchmark_subprocess=False,
+        )
+        def add_to_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                x[tile] = x[tile] + y[tile]
+            return x
+
+        compile_fused = _FusionAutotuneAdapter.bench_compile_config
+        make_example = template_buffer._buffer_example
+        launch = helion.runtime.default_launcher
+        found, places, timed, made = [], [], [], []
+        is_noted = [False]
+
+        def example(name, reads):
+            made.append(name)
+            return make_example(name, reads)
+
+        def launcher(kernel, grid, *args, **options):
+            if is_noted[0]:
+                is_noted[0] = False
+                tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
+                found.append([t.clone() for t in tensors])
+                places.append([t.data_ptr() for t in tensors])
+            return launch(kernel, grid, *args, **options)
+
+        def compile_and_note(adapter, config=None, **options):
+            fused = compile_fused(adapter, config, **options)
+            # The ranks of a process group agree here that each of them has its tensors.
+            self.assertGreater(len(made), 0)
+            # The caches of its kernel can be cleared, which hold the tensors of a
+            # launch.
+            generated = inspect.unwrap(fused)
+            self.assertIn(f"_helion_{generated.__name__}", generated.__globals__)
+            is_noted[0] = True
+
+            def run(*args):
+                result = fused(*args)
+                if fused not in timed:
+                    timed.append(fused)
+                    # In a later round they take turns, on shared copies or their own.
+                    shared = [arg.clone() for arg in args]
+                    turns = [(fn, [arg.clone() for arg in args]) for fn in timed] * 2
+                    turns = [*((fn, shared) for fn in timed), *turns]
+                    for fn, copies in turns if len(timed) == 2 else ():
+                        is_noted[0] = True
+                        fn(*copies)
+                return result
+
+            return run
+
+        x, y = torch.randn(120, device=DEVICE), torch.randn(120, device=DEVICE)
+        expected = x + y * 2
+        with (
+            fresh_cache(),
+            patch.object(template_buffer, "_buffer_example", example),
+            patch.object(helion.runtime, "default_launcher", launcher),
+            patch.object(
+                _FusionAutotuneAdapter, "bench_compile_config", compile_and_note
+            ),
+        ):
+            result = torch.compile(
+                lambda x, y: add_to_first(x, y * 2), fullgraph=True, dynamic=True
+            )(x, y)
+        torch.testing.assert_close(result, expected)
+        # Each config starts from the first values, and so does each in the later round.
+        # After that a launch finds what the others wrote: each adds 2 * y to x.
+        first = found[0]
+        for values, launches in zip(found, (0, 0, 0, 0, 0, 0, 1, 2), strict=True):
+            torch.testing.assert_close(
+                values, [first[0] + 2 * launches * first[1], first[1]]
+            )
+        self.assertEqual(len({tuple(addresses) for addresses in places}), 1)
+
+    @requires_fusion_support
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_compiles_ahead_in_a_process_group(self):
+        """All ranks have their results and the code before one launches.  For that, the
+        host code runs once more, and what it writes is gone for the launch."""
+        if not supports_torch_compile_fusion():
+            self.skipTest("torch.compile fusion requires ExternalTritonTemplateKernel")
+        if not hasattr(symm_mem, "is_symm_mem_tensor"):
+            self.skipTest("without it every kernel gets the group of all ranks")
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[block]) for block in (32, 64)],
+            static_shapes=False,
+            torch_compile_fusion=True,
+            autotune_with_torch_compile_fusion=True,
+            autotune_benchmark_subprocess=False,
+        )
+        def add_to_first(
+            x: torch.Tensor, y: torch.Tensor, group: hl.ProcessGroupName
+        ) -> torch.Tensor:
+            x.add_(1)
+            for tile in hl.tile(x.size(0)):
+                x[tile] = x[tile] + y[tile]
+            return x
+
+        class Ends(Exception):
+            pass
+
+        prepare = benchmark_provider._triton_compile
+        launch = helion.runtime.default_launcher
+        prepared, expected_values, launches = [], [], []
+
+        def tensors(args):
+            return [arg.clone() for arg in args if isinstance(arg, torch.Tensor)]
+
+        def note(kernel, grid, *args, **options):
+            expected_values.append(tensors(args))
+            raise Ends
+
+        def triton_compile(fn, args, config, kernel):
+            if inspect.unwrap(fn) is not fn:
+                self.assertRaises(Ends, fn, *args, _launcher=note)
+            error = prepare(fn, args, config, kernel)
+            prepared.append((inspect.unwrap(fn) is not fn, error))
+            launches.append([])
+            return error
+
+        def launcher(kernel, grid, *args, **options):
+            if launches:
+                launches[-1].append(tensors(args))
+            return launch(kernel, grid, *args, **options)
+
+        x, y = torch.randn(120, device=DEVICE), torch.randn(240, device=DEVICE)
+        expected = x + 1 + y[::2] * 2
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
+        group = dist.group.WORLD.group_name
+        with (
+            fresh_cache(),
+            patch.object(benchmark_provider, "_triton_compile", triton_compile),
+            patch.object(helion.runtime, "default_launcher", launcher),
+        ):
+            result = torch.compile(
+                lambda x, y: add_to_first(x, y[::2] * 2, group),
+                fullgraph=True,
+                dynamic=True,
+            )(x, y)
+        torch.testing.assert_close(result, expected)
+        # The function whose results are checked, and the fused one, for each config.
+        self.assertEqual(prepared, [(False, None), (True, None)] * 2)
+        for values, found in zip(expected_values, launches[1::2], strict=True):
+            torch.testing.assert_close(found[0], values)
+            torch.testing.assert_close(values, expected_values[0])
+
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_autotune_with_fusion_needs_fusion(self):
-        """Without torch_compile_fusion the config of an eager call stays."""
+        """Without torch_compile_fusion, or on a backend that fuses nothing, the config
+        of an eager call stays."""
         if not _captured_as_hop():
             self.skipTest("Dynamo traces into the kernel's call")
-        kernel = self._make_autotune_kernel(torch_compile_fusion=False)
-        captured_codes, patch_ctx = self._make_code_capture()
-        kernel.reset()
-        torch._dynamo.reset()
         x = torch.randn(128, device=DEVICE, dtype=torch.float32)
         y = torch.randn(128, device=DEVICE, dtype=torch.float32)
-        kernel.bind((x, y)).set_config(helion.Config(block_sizes=[64]))
+        for fusion in (False,) if _backend_fuses() else (False, True):
+            with self.subTest(torch_compile_fusion=fusion):
+                kernel = self._make_autotune_kernel(torch_compile_fusion=fusion)
+                captured_codes, patch_ctx = self._make_code_capture()
+                kernel.reset()
+                torch._dynamo.reset()
+                kernel.bind((x, y)).set_config(helion.Config(block_sizes=[64]))
 
-        def f(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            return torch.relu(kernel(x, y))
+                def f(
+                    x: torch.Tensor, y: torch.Tensor, kernel: helion.Kernel = kernel
+                ) -> torch.Tensor:
+                    return torch.relu(kernel(x, y))
 
-        with patch_ctx:
-            result = torch.compile(f, fullgraph=True, backend="inductor")(x, y)
-        torch.testing.assert_close(result, torch.relu(x + y), rtol=1e-4, atol=1e-4)
-        self.assertEqual(captured_codes, [], "No config is searched again")
+                with patch_ctx:
+                    result = torch.compile(f, fullgraph=True, backend="inductor")(x, y)
+                torch.testing.assert_close(
+                    result, torch.relu(x + y), rtol=1e-4, atol=1e-4
+                )
+                self.assertEqual(captured_codes, [], "No config is searched again")
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_the_graph_cache_knows_the_config(self):
@@ -8553,7 +9199,6 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
 
         # Spy on compile_config to verify the standalone call triggers autotuning.
         from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
-        from helion.runtime.kernel import BoundKernel
 
         compile_config_calls: list[bool] = []
         original_compile_config = BoundKernel.compile_config
@@ -8582,6 +9227,9 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             "Standalone call must establish its own unfused config",
         )
         bk_cache = HelionTemplateBuffer._fusion_config_cache.get(bk)
+        if not _backend_fuses():
+            self.assertIsNone(bk_cache, "Nothing is fused, so nothing is tuned for it")
+            return
         self.assertIsNotNone(
             bk_cache,
             "Fusion config cache should have entries from the torch.compile call",
@@ -8631,6 +9279,9 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             bk._config, "bk._config must still hold the unfused config"
         )
         bk_cache = HelionTemplateBuffer._fusion_config_cache.get(bk)
+        if not _backend_fuses():
+            self.assertIsNone(bk_cache, "Nothing is fused, so nothing is tuned for it")
+            return
         self.assertIsNotNone(
             bk_cache, "Fusion config cache must have entries for this BoundKernel"
         )

@@ -387,3 +387,19 @@ def test_host_created_stride_preserves_runtime_shape(form):
                     "saved": created.stride(0),
                 },
             ) == created.stride(0)
+
+
+def test_the_size_of_a_tensor_leaves_the_name_of_another_argument():
+    """``x_size_0`` is an argument here, and would be the size of ``x``, too: "duplicate
+    argument 'x_size_0' in function definition"."""
+
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def add(x, x_size_0):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + x_size_0[tile] * x.size(0)
+        return out
+
+    with cpu_render_target():
+        bound = add.bind((torch.empty(8), torch.empty(8)))
+        compile(bound.to_code(), "<kernel>", "exec")
