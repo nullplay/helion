@@ -435,7 +435,13 @@ def _reduces_stale_carry_lanes(
     into, count as reading the inputs they are given."""
 
     def loop_blocks(node: torch.fx.Node) -> set[int]:
-        return set(_dim_blocks(node.meta.get("val"), loops.blocks).values())
+        value = node.meta.get("val")
+        merged = {
+            loops.env.canonical_block_id(block_id)
+            for size in (value.shape if isinstance(value, torch.Tensor) else ())
+            for block_id in loops.env.merged_blocks(size)
+        }
+        return {*_dim_blocks(value, loops.blocks).values(), *(merged & loops.blocks)}
 
     masked = loop_blocks(mask)
     reduced: set[int] = set()
@@ -487,14 +493,16 @@ def _reduction_block(node: torch.fx.Node, env: CompileEnvironment) -> int | None
 
 def _reduced_blocks(user: torch.fx.Node, operand: torch.fx.Node) -> set[int] | None:
     """The canonical blocks that ``user`` reduces ``operand`` over: that of
-    the dim a reduction sums along, or that of the K axis an ``hl.dot``
+    the dim a reduction sums along, with those of the tiles that a reshape merged
+    into it, or that of the K axis an ``hl.dot``
     contracts (the last of its first matrix, the second to last of its
     second).  None for any other user."""
     from ..language.matmul_ops import dot_operand_indices
 
     env = CompileEnvironment.current()
     if (block := _reduction_block(user, env)) is not None:
-        return {block}
+        merged = env.merged_blocks(env.block_sizes[block].size)
+        return {block, *map(env.canonical_block_id, merged)}
     indices = dot_operand_indices(user)
     value = operand.meta.get("val")
     if indices is None or not isinstance(value, torch.Tensor):
@@ -531,7 +539,8 @@ def _mask_along_reduced_blocks(
     blocks = {
         env.canonical_block_id(block_id)
         for size in mask.meta["val"].shape
-        if (block_id := env.resolve_block_id(size)) is not None
+        for block_id in env.merged_blocks(size) or [env.resolve_block_id(size)]
+        if block_id is not None
     }
     for user in users:
         reduced = _reduced_blocks(user, mask)

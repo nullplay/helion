@@ -1828,7 +1828,7 @@ class FragmentCompiler(
                     else []
                 )
                 for coord, size in zip(coords, source_fake.shape, strict=True):
-                    bid = self.env.resolve_block_id(size)
+                    bid = self.df.block_of_dim(size)
                     if bid is None or (
                         blocks is not None
                         and self.env.canonical_block_id(bid) not in blocks

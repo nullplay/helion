@@ -15,6 +15,7 @@ from ..language import tile_ops
 from ..language._tracing_ops import _for_loop
 from ..language._tracing_ops import _for_loop_step
 from ..language._tracing_ops import _if
+from ..language._tracing_ops import _mask_to
 from ..language._tracing_ops import _while_loop
 from ..language.inline_triton_ops import inline_triton
 from ..language.inline_triton_ops import triton_kernel
@@ -79,6 +80,16 @@ def pin_unflattened_loops(device_ir: DeviceIR) -> None:
             lowering = node.meta.get("lowering")
             if isinstance(lowering, ReductionLowering):
                 env.block_sizes[lowering.block_index].pin_unflattened()
+            if node.target is _mask_to:
+                # Its dims can be tiles that a reshape merged.  Flattened,
+                # ``x[a, b].reshape(-1)`` over 6 x 1 elements in tiles of 4 is a value of 16,
+                # and the mask has 4:
+                #     load = tl.broadcast_to(..., [_BLOCK_SIZE_1_2, _BLOCK_SIZE_1_2])
+                #     view = tl.reshape(load, [_BLOCK_SIZE_1_2 * _BLOCK_SIZE_1_2])
+                #     tl.where(mask_1_2, view, 0)
+                for size in node.meta["val"].size():
+                    for block_id in env.merged_blocks(size):
+                        env.block_sizes[block_id].pin_unflattened()
             for size in _extents_along(node, compacted):
                 env.pin_unflattened_along(size)
     _pin_stated_tiles(device_ir)

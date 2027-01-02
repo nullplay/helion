@@ -413,7 +413,7 @@ def _tile_mask_expr(
     input_sizes = [*tensor.size()]
     for dim, size in enumerate(input_sizes):
         if (
-            (index := env.resolve_block_id(size)) is not None
+            (index := state.device_function.block_of_dim(size)) is not None
             and (block_ids is None or env.canonical_block_id(index) in block_ids)
             and (mask_var := state.codegen.mask_var(index)) is not None
         ):

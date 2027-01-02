@@ -45,20 +45,18 @@ def _tile_mask_expr(
     env = CompileEnvironment.current()
     for dim, size in enumerate(input_sizes):
         if (
-            (index := env.resolve_block_id(size)) is not None
+            (index := fn.block_of_dim(size)) is not None
             and (block_ids is None or env.canonical_block_id(index) in block_ids)
             and (mask_var := fn.codegen.mask_var(index)) is not None
         ):
-            expand = fn.tile_strategy.expand_str(input_sizes, dim)
             if env.is_jagged_tile(index):
                 # Along this dim: the value may have the tile's size at
                 # another one as well.
-                mask_shape = env.jagged_tile_mask_shapes[index]
-                expand = fn.tile_strategy.jagged_tile_expand_str(
-                    mask_shape, input_sizes, dim
+                expr = fn.tile_strategy.jagged_tile_mask(
+                    mask_var, index, input_sizes, dim
                 )
-
-            expr = f"({mask_var}{expand})"
+            else:
+                expr = f"({mask_var}{fn.tile_strategy.expand_str(input_sizes, dim)})"
             if expr not in mask_exprs:
                 mask_exprs.append(expr)
     if not mask_exprs:
