@@ -186,7 +186,7 @@ def _mask_input(
     reduction is persistent."""
     from ...language._tracing_ops import _mask_to
     from ..compile_environment import CompileEnvironment
-    from ..indexing_strategy import _padded_iota_dims
+    from ..inductor_lowering_extra import padding_to_mask
     from .tracing_ops import _typed_mask_select
 
     if not isinstance(node, torch.fx.Node) or node.target is not _mask_to:
@@ -194,40 +194,20 @@ def _mask_input(
     source, other = node.args
     fake = node.meta["val"]
     assert isinstance(other, (int, float, bool))
-    found = _padded_iota_dims(source, through_loads=True) or ()
     if not isinstance(fake, torch.Tensor):
         return value
     env = CompileEnvironment.current()
-    sizes = [*fake.size()]
-    # The mask indexes the value's physical dims: a flattened tile's dims
-    # share one.
-    physical_dims = state.tile_strategy.physical_dims(sizes)
-    offset = fake.ndim - len(found)
     for reduced in range(fake.ndim) if dim is None else [cast("int", dim) % fake.ndim]:
-        length = found[reduced - offset] if reduced >= offset else None
-        block_id = env.resolve_block_id(sizes[reduced])
-        (physical,) = [
-            index for index, dims in enumerate(physical_dims) if reduced in dims
-        ]
-        if length is None:
-            extent = sizes[reduced]
-            if (
-                block_id is not None
-                or not isinstance(extent, int)
-                or extent <= 0
-                or extent.bit_count() == 1
-                or physical_dims[physical] != [reduced]
-            ):
-                continue
-            # A materialized literal dimension has no tile mask. Its physical
-            # width is the next power of two; the caller's identity belongs in
-            # those inactive lanes at the dtype of the actual operand.
-            length = extent
-        elif block_id is not None and env.block_sizes[block_id].size == length:
-            continue
-        selection = env.backend.mask_padded_range_lanes(
-            "{value}", length, physical, len(physical_dims), "{other}"
+        padding = padding_to_mask(
+            state.tile_strategy,
+            node,
+            fake.shape,
+            reduced,
+            env.resolve_block_id(fake.shape[reduced]),
         )
+        if padding is None:
+            continue
+        selection = env.backend.mask_padded_range_lanes("{value}", *padding, "{other}")
         if selection is not None:
             value = _typed_mask_select(state, selection, value, other, fake.dtype)
     return value

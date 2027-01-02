@@ -167,6 +167,34 @@ def rebuilt_per_chunk(node: torch.fx.Node, size: int) -> set[torch.fx.Node] | No
     return needed
 
 
+def whole_in_every_chunk(reduction: torch.fx.Node, block_id: int) -> bool:
+    """Whether ``reduction``, in a loop over chunks of the reduction dim ``block_id``,
+    takes all elements of a value from ahead of the loop in every chunk.
+
+    With dynamic shapes ``x[row, 0:32]`` has ``min(32, x.size(1))`` columns, and
+    ``hl.full([32], 2.0)`` shares its reduction dim, but not its lanes::
+
+        full = tl.full([32], 2.0, tl.float32)
+        for roffset_1 in tl.range(0, sym_min, _REDUCTION_BLOCK_1):
+            sum_1_acc = sum_1_acc + load
+            sum_2_acc = tl.full([32], 0, tl.float32) + full
+
+    ``sum_2_acc + full`` would add all 32 elements once per chunk.  (The rows of a literal
+    stack are chosen in the loop, for each chunk: ``rebuilt_per_chunk``.)"""
+    (value,) = [
+        arg
+        for arg in reduction.all_input_nodes
+        if isinstance(arg.meta["val"], torch.Tensor)
+    ]
+    shape = value.meta["val"].shape
+    while value.target is _tracing_ops._mask_to:
+        (value, *_) = value.all_input_nodes
+    env = CompileEnvironment.current()
+    return value.op == "placeholder" and all(
+        env.resolve_block_id(size) != block_id for size in shape
+    )
+
+
 class ReductionRoller:
     """This does the opposite of unrolling, it takes persistent reductions and turns them into looped reductions."""
 

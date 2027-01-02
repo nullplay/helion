@@ -518,7 +518,18 @@ def _where_promotion(ctx: LoweringContext, node: Node) -> torch.dtype | None:
 @where_lowering.register_codegen("common")
 def codegen_where(ctx: LoweringContext, node: Node) -> object:
     env = CompileEnvironment.current()
-    cond, x, y = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
+    strategy = ctx.cg.device_function.tile_strategy
+    shape = node.meta["val"].shape
+
+    def operand(arg: Node) -> Argument:
+        value, val = _env_arg(ctx, arg), arg.meta["val"]
+        if not isinstance(val, torch.Tensor):
+            return value
+        value = cast("ast.AST", value)
+        held, _ = strategy.beside_flattened_tiles(value, val.shape, shape)
+        return cast("Argument", held)
+
+    cond, x, y = map_arg(node.args, operand)
 
     def ensure_ast(value: object) -> ast.AST:
         if isinstance(value, ast.AST):
