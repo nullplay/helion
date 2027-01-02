@@ -86,7 +86,9 @@ from ...language.matmul_ops import MATMUL_FACT_ID_META
 from ...language.memory_ops import store
 from ...language.scan_ops import _associative_scan
 from ..ast_extension import expr_from_string
+from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_LANES_FIND_ATTR
 from ..ast_read_writes import ReadWrites
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _to_sympy
@@ -1525,20 +1527,22 @@ def _cute_serial_fold(
         fold_lines.append(f"    {acc_var} = {next_var}")
     fold_lines.append(f"    {initialized} = True if {include} else {initialized}")
 
-    state.codegen.add_statement(
-        statement_from_string(
-            "\n".join(
-                [
-                    f"for {scan_i} in range(cutlass.Int32(0), cutlass.Int32({axis.extent}), cutlass.Int32(1)):",
-                    *position_lines,
-                    f"    {include} = {include_expr}",
-                    *value_lines,
-                    *combine_lines,
-                    *fold_lines,
-                ]
-            )
+    loop = statement_from_string(
+        "\n".join(
+            [
+                f"for {scan_i} in range(cutlass.Int32(0), cutlass.Int32({axis.extent}), cutlass.Int32(1)):",
+                *position_lines,
+                f"    {include} = {include_expr}",
+                *value_lines,
+                *combine_lines,
+                *fold_lines,
+            ]
         )
     )
+    if (owned := _cute_scan_lanes(state, axis.block_id)) is not None:
+        for statement in iter_statements([loop]):
+            setattr(statement, HELION_LANES_FIND_ATTR, owned[0].lane_var)
+    state.codegen.add_statement(loop)
 
     return [expr_from_string(acc_var) for acc_var in acc_vars]
 

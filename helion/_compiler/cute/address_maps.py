@@ -1857,12 +1857,14 @@ class AddressMaps:
         first: Sequence[sympy.Expr | None],
         second: Sequence[sympy.Expr | None],
         *,
-        loops: Iterable[str],
+        loops: Iterable[str] = (),
+        lanes: Iterable[str] = (),
         ranges: Mapping[sympy.Expr, Bound | None],
         varying: Iterable[str] = (),
     ) -> bool:
         """Whether the access ``second``, run at least one iteration of the
-        loops ``loops`` after ``first``, never reaches an element of it.
+        loops ``loops`` (or of the lane loops ``lanes`` of the nest) after
+        ``first``, never reaches an element of it.
 
         Each access has its own variables (thread coordinates, iterations,
         unknowns) and its own values of ``varying``, as in ``same_thread``;
@@ -1876,7 +1878,8 @@ class AddressMaps:
         stored.  A bounded index counts as the sum of its parts.  False
         whenever this cannot be shown.
         """
-        moved = {iteration_symbol(name) for name in loops}
+        lane_symbols = {loop_symbol(name) for name in lanes}
+        moved = {iteration_symbol(name) for name in loops} | lane_symbols
         if len(first) != len(second) or not all(
             symbol in self._variables and self._variables[symbol].grows
             for symbol in moved
@@ -1914,6 +1917,9 @@ class AddressMaps:
                 if symbol not in moved
             }
         )
+        # A lane that has a later one is not the last.
+        for symbol in lane_symbols & extents.keys():
+            extents[symbol] = max(extents[symbol] - 1, 1)
 
         def apart(a: sympy.Expr, b: sympy.Expr) -> bool:
             mine = _sum_of_parts(a).xreplace(self.iteration_values)

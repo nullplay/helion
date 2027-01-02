@@ -107,6 +107,10 @@ HELION_ACCESS_REGIONS_ATTR = "_helion_access_regions"
 # lane-loop distribution's barrier analysis does not pair two such statements
 # on those tensors at the lane level.
 HELION_LANE_ORDERED_ATTR = "_helion_lane_ordered"
+# On the statements of a CuTe serial scan: the variable of the loop over the lanes of its
+# dim.  Each lane finds the elements that it uses as the scan's load took them, whatever
+# the other lanes store (``cute/scan_ops.py``, ``cute_reread``).
+HELION_LANES_FIND_ATTR = "_helion_lanes_find"
 # On a CuTe ``if`` statement: its condition is the same for every thread of the
 # CTA (``cute/block_uniform.py``), so a block-wide barrier may be placed inside
 # either side.

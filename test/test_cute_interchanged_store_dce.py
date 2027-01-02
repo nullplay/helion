@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 from itertools import combinations
 import math
 import re
+import textwrap
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -19,6 +21,7 @@ from helion._compiler.ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from helion._compiler.cute.interchanged_store_dce import _instances_never_meet
 from helion._compiler.cute.interchanged_store_dce import _serial_span
 from helion._compiler.cute.interchanged_store_dce import eliminate_interchanged_stores
+from helion._compiler.cute.lane_loops.barriers import refuse_reordered_lanes
 from helion._compiler.cute.lane_loops.markers import (
     restore_unprocessed_lane_reduce_markers,
 )
@@ -3109,3 +3112,872 @@ def test_a_store_both_nests_need_matches_eager() -> None:
     assert code.count("for synthetic_lane_2 in range(128):") == 2
     torch.testing.assert_close(out_y, y * 0.5)
     torch.testing.assert_close(out_z, y - y.sum(-1, keepdim=True), rtol=1e-4, atol=1e-4)
+
+
+def _count_rows_beside_both_sums(
+    x: torch.Tensor, count: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    """Counts each row of ``x`` in place, beside its sum and the sum over the rows."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            count[tile_y, tile_r] = count[tile_y, tile_r] + 1
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _mark_rows_beside_both_sums(
+    x: torch.Tensor, mark: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    """Like ``_count_rows_beside_both_sums``, with a store that can run again."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            mark[tile_y, tile_r] = 1.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _rows_and_both_sums() -> tuple[torch.Tensor, ...]:
+    return tuple(
+        torch.zeros(size) for size in ((64, 32, 80), (64, 32), (64, 32), (64, 80))
+    )
+
+
+def test_an_update_the_first_nest_would_repeat_is_refused() -> None:
+    """The first nest keeps the column sums, whose lanes run outside the row loop,
+    and with them the count: it added 80 to each row, once a lane."""
+    with pytest.raises(exc.BackendUnsupported, match="accesses count in an order"):
+        _default_code(_count_rows_beside_both_sums, _rows_and_both_sums())
+
+
+def _count_rows_through_a_view(
+    x: torch.Tensor, count: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    view = count.view(x.size(0), x.size(1))
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            count[tile_y, tile_r] = view[tile_y, tile_r] + 1
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _count_through_a_view_of_another_shape(
+    x: torch.Tensor, count: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    view = count.view(x.size(0), x.size(1), 2, 2)
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            count[tile_y, tile_r, 1] = view[tile_y, tile_r, 0, 1] + 1
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _count_through_a_view_at_another_offset(
+    x: torch.Tensor, count: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    view = count.as_strided(count.shape, count.stride(), 0)
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            count[tile_y, tile_r, 0] = view[tile_y, tile_r, 1] + 1
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+@pytest.mark.parametrize(
+    ("fn", "shape"),
+    [
+        (_count_rows_through_a_view, (64, 32)),
+        # Index 1 of `count` and index 0 of `view` are one element.
+        (_count_through_a_view_of_another_shape, (64, 32, 4)),
+        # So are index 0 of `count` and index 1 of `view`, as `count` starts at offset 1.
+        (_count_through_a_view_at_another_offset, (64, 32, 4)),
+    ],
+)
+def test_an_update_through_a_view_is_refused(
+    fn: object, shape: tuple[int, ...]
+) -> None:
+    x, _, rows, columns = _rows_and_both_sums()
+    count = torch.zeros(math.prod(shape) + 1)[1:].view(shape)
+    with pytest.raises(exc.BackendUnsupported, match="accesses it through views"):
+        _default_code(fn, (x, count, rows, columns))
+
+
+def _count_beside_a_reduction_ahead(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    count: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        scale = weight[tile_y, :].sum(-1)
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            count[tile_y, tile_r] = count[tile_y, tile_r] + 1
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part * scale[:, None]
+
+
+def test_a_reduction_ahead_of_the_row_loop_keeps_the_check() -> None:
+    """The first nest still holds the marker of ``scale`` when it is checked."""
+    x, count, rows, columns = _rows_and_both_sums()
+    with pytest.raises(exc.BackendUnsupported, match="accesses count in an order"):
+        _default_code(
+            _count_beside_a_reduction_ahead,
+            (x, torch.zeros(64, 80), count, rows, columns),
+        )
+
+
+def test_a_store_the_first_nest_can_repeat_is_kept() -> None:
+    code = _default_code(_mark_rows_beside_both_sums, _rows_and_both_sums())
+    first, final = _top_loops(code)
+    assert _accesses(first, "mark") == (0, 1), code
+    assert _accesses(final, "mark") == (0, 0), code
+
+
+def _mark_past_the_loaded_columns(
+    x: torch.Tensor, u: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    """Loads columns 0 to 79 of ``u`` and stores column 80."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            weight = u[tile_y, tile_r, 0:80]
+            u[tile_y, tile_r, 80] = 1.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + (row * weight).sum(1)
+        columns[tile_y, :] = part
+
+
+def _shift_the_loaded_columns(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+    z: torch.Tensor,
+) -> None:
+    """Loads columns 0 to 79 of ``u`` and stores columns 1 to 80."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            weight = u[tile_y, tile_r, 0:80]
+            u[tile_y, tile_r, 1:81] = z[tile_y, tile_r, :]
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + (row * weight).sum(1)
+        columns[tile_y, :] = part
+
+
+def test_a_store_beside_the_loaded_elements_of_a_row_is_kept() -> None:
+    """No lane loads the element that every lane stores."""
+    x, _, rows, columns = _rows_and_both_sums()
+    code = _default_code(
+        _mark_past_the_loaded_columns, (x, torch.zeros(64, 32, 81), rows, columns)
+    )
+    first, _final = _top_loops(code)
+    assert _accesses(first, "u") == (1, 1), code
+
+
+def _store_one_column_again(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+    z: torch.Tensor,
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            u[tile_y, tile_r, 0:80] = z[tile_y, tile_r, :]
+            u[tile_y, tile_r, 5] = 1.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _shift_the_loaded_columns_back(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+    z: torch.Tensor,
+) -> None:
+    """Loads columns 4 to 83 of ``u`` and stores columns 0 to 79."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            weight = u[tile_y, tile_r, 4:84]
+            u[tile_y, tile_r, 0:80] = z[tile_y, tile_r, :]
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + (row * weight).sum(1)
+        columns[tile_y, :] = part
+
+
+def _store_each_column_twice(
+    x: torch.Tensor, u: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            u[tile_y, tile_r, hl.arange(80) // 2] = 1.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+
+
+def _store_each_column_twice_behind_the_loop(
+    x: torch.Tensor, u: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+        u[tile_y, 0, hl.arange(80) // 2] = 1.0
+
+
+@pytest.mark.parametrize(
+    ("fn", "accesses"),
+    [
+        # Two lanes store one value to one column.
+        (_store_each_column_twice, (0, 1)),
+        (_store_each_column_twice_behind_the_loop, (0, 1)),
+        # Every lane stores column 5 again, behind its own column.
+        (_store_one_column_again, (0, 2)),
+        # Each lane loads a column before a later lane stores it.
+        (_shift_the_loaded_columns_back, (1, 1)),
+    ],
+)
+def test_accesses_that_the_lanes_keep_in_order_are_kept(
+    fn: object, accesses: tuple[int, int]
+) -> None:
+    x, _, rows, columns = _rows_and_both_sums()
+    args = x, torch.zeros(64, 32, 90), rows, columns
+    if fn in (_store_one_column_again, _shift_the_loaded_columns_back):
+        args = *args, torch.zeros(64, 32, 80)
+    first, _final = _top_loops(code := _default_code(fn, args))
+    assert _accesses(first, "u") == accesses, code
+
+
+def _store_one_column_again_beside_a_loop(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    rows: torch.Tensor,
+    columns: torch.Tensor,
+    z: torch.Tensor,
+    other: torch.Tensor,
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            u[tile_y, tile_r, 0:80] = z[tile_y, tile_r, :]
+            u[tile_y, tile_r, 5] = 1.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + row.sum(1)
+        columns[tile_y, :] = part
+    for tile_o in hl.tile(other.size(0)):
+        other[tile_o] = 0.0
+
+
+@pytest.mark.parametrize(
+    ("fn", "config"),
+    [
+        (_store_one_column_again, {"pid_type": "persistent_blocked"}),
+        (_store_one_column_again_beside_a_loop, {}),
+    ],
+)
+def test_the_order_is_known_inside_a_loop_or_a_branch(
+    fn: object, config: dict[str, object]
+) -> None:
+    """The nests stand in the loop over the blocks, or in the branch of their loop."""
+    x, _, rows, columns = _rows_and_both_sums()
+    args = x, torch.zeros(64, 32, 90), rows, columns, torch.zeros(64, 32, 80)
+    if fn is _store_one_column_again_beside_a_loop:
+        args = *args, torch.zeros(64)
+    code = _default_code(fn, args, **config)
+    assert sum(_accesses(loop, "u")[1] for loop in ast.parse(code).body) >= 2, code
+
+
+@pytest.mark.parametrize("dtype", [torch.uint32, torch.float8_e4m3fn])
+def test_an_unsigned_load_of_one_element_is_known(dtype: torch.dtype) -> None:
+    """``cute.arch.load(ptr, cutlass.Uint32, ...)`` loads one element of 4 bytes, and
+    ``cutlass.Uint64`` two."""
+    size = torch.empty((), dtype=dtype).element_size()
+    element = _element("lane")
+    for elements in (1, 2):
+        loop = _lane_loop(
+            "for lane in range(4):\n    for row in range(2):\n"
+            f"        value = cute.arch.load({element}, "
+            f"cutlass.Uint{8 * size * elements})\n"
+            f"        {element}.store(value)\n"
+        )
+        with (
+            contextlib.nullcontext()
+            if elements == 1
+            else pytest.raises(exc.BackendUnsupported, match="accesses u in an order")
+        ):
+            refuse_reordered_lanes(
+                loop,
+                loop.body[0],
+                (),
+                rename_groups={},
+                axis_sizes={0: 1},
+                constants={},
+                element_bytes={"u": size},
+                body=[loop],
+            )
+
+
+def _shift_along_the_rows(
+    x: torch.Tensor, u: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    """Loads and stores column r + 0 to r + 79 of ``u`` in row r."""
+    for tile_y in hl.tile(x.size(0)):
+        part = hl.zeros([tile_y, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            column = tile_r.index[None, :, None] + hl.arange(x.size(2))[None, None, :]
+            weight = u[tile_y.index[:, None, None], column]
+            u[tile_y.index[:, None, None], column] = 7.0
+            rows[tile_y, tile_r] = row.sum(-1)
+            part = part + (row * weight).sum(1)
+        columns[tile_y, :] = part
+
+
+def test_one_element_in_other_lanes_of_two_threads_is_refused() -> None:
+    x, _, rows, columns = _rows_and_both_sums()
+    with pytest.raises(exc.BackendUnsupported, match="accesses u in an order"):
+        _default_code(_shift_along_the_rows, (x, torch.zeros(64, 112), rows, columns))
+
+
+def _element(column: str, row: str = "row", block: str = "i") -> str:
+    """Element [block, row, column] of ``u``, ``i`` being the thread."""
+    index = block, row, column
+    return (
+        "(u.iterator + "
+        + " + ".join(
+            f"cutlass.Int32({term}) * cutlass.Int32(u.layout.stride[{dim}])"
+            for dim, term in enumerate(index)
+        )
+        + ")"
+    )
+
+
+_LOAD, _STORE = "value = {}.load()", "{}.store(1.0)"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "lanes", "is_kept"),
+    [
+        # Every lane repeats the store of column 2, last.
+        (_STORE.format(_element("lane")), _STORE.format(_element("2")), "4", True),
+        (_STORE.format(_element("2")), _LOAD.format(_element("lane")), "4", True),
+        (_STORE.format(_element("2")), _STORE.format(_element("lane")), "4", False),
+        # Only lanes 0 and 1 do, and lane 2 stores its own value behind them.
+        (
+            _STORE.format(_element("lane")),
+            f"if lane < 2: {_STORE.format(_element('2'))}",
+            "4",
+            False,
+        ),
+        # The stored value differs between the lanes.
+        (
+            _STORE.format(_element("lane")),
+            f"{_element('2')}.store(lane)",
+            "4",
+            False,
+        ),
+        # So does it if a name holds it, or if it counts the lanes.
+        (
+            f"{_STORE.format(_element('lane'))}\n        weight = float(lane < 2)",
+            f"{_element('2')}.store(weight)",
+            "4",
+            False,
+        ),
+        (
+            f"{_STORE.format(_element('lane'))}\n        count = count + 1",
+            f"{_element('2')}.store(count)",
+            "4",
+            False,
+        ),
+        # A lane stores what an earlier or what a later one has loaded.
+        (
+            _LOAD.format(_element("lane + 1")),
+            _STORE.format(_element("lane")),
+            "4",
+            True,
+        ),
+        (
+            _LOAD.format(_element("lane")),
+            _STORE.format(_element("lane + 1")),
+            "4",
+            False,
+        ),
+        # The lanes can run backwards, too. Then column 2 is still stored last, but a
+        # lane loads what a later one has stored.
+        (
+            _STORE.format(_element("lane")),
+            _STORE.format(_element("2")),
+            "3, -1, -1",
+            True,
+        ),
+        (
+            _STORE.format(_element("lane // 2")),
+            _LOAD.format(_element("lane", "1 - row")),
+            "3, -1, -1",
+            False,
+        ),
+        (
+            _LOAD.format(_element("lane + 1")),
+            _STORE.format(_element("lane")),
+            "3, -1, -1",
+            False,
+        ),
+        # Column 3 is stored by the last lane, column 2 is not.
+        (_LOAD.format(_element("3")), _STORE.format(_element("lane")), "4", True),
+        (_LOAD.format(_element("2")), _STORE.format(_element("lane")), "4", False),
+        # Two rows reach one element, or two threads do.
+        (
+            _LOAD.format(_element("lane + 1", "0")),
+            _STORE.format(_element("lane", "0")),
+            "4",
+            False,
+        ),
+        (
+            _LOAD.format(_element("i + lane + 1", block="0")),
+            _STORE.format(_element("i + lane", block="0")),
+            "4",
+            False,
+        ),
+        # The threads share the row. Each of them stores column 2, or only some do.
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            _STORE.format(_element("2", block="0")),
+            "4",
+            True,
+        ),
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            f"if i < 2: {_STORE.format(_element('2', block='0'))}",
+            "4",
+            False,
+        ),
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            "if cute.arch.thread_idx()[0] < 2: "
+            + _STORE.format(_element("2", block="0")),
+            "4",
+            False,
+        ),
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            "for k in range(cute.arch.thread_idx()[0], 1): "
+            + _STORE.format(_element("2", block="0")),
+            "4",
+            False,
+        ),
+        # Thread 1 in lane 0 and thread 0 in lane 1 reach one element.
+        (
+            _LOAD.format(_element("i + lane", block="0")),
+            _STORE.format(_element("i + lane", block="0")),
+            "4",
+            False,
+        ),
+        # Lane 2 stores ahead of lane 0 in the program, and behind it here.
+        (
+            f"if lane == 2: {_STORE.format(_element('2'))}",
+            f"if lane == 0: {_element('2')}.store(2.0)",
+            "4",
+            False,
+        ),
+        # A name can tell the lanes or the threads apart, too, if a branch binds it.
+        (
+            f"if chosen == 2: {_STORE.format(_element('2'))}",
+            f"if chosen == 0: {_element('2')}.store(2.0)",
+            "4",
+            False,
+        ),
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            f"if active: {_STORE.format(_element('2', block='0'))}",
+            "3, -1, -1",
+            False,
+        ),
+        (
+            _STORE.format(_element("i + 8 * lane", block="0")),
+            f"if always: {_STORE.format(_element('2', block='0'))}",
+            "3, -1, -1",
+            True,
+        ),
+    ],
+)
+def test_the_order_of_two_accesses_in_the_lanes(
+    first: str, second: str, lanes: str, is_kept: bool
+) -> None:
+    loop = _lane_loop(
+        f"for lane in range({lanes}):\n"
+        "    chosen = -1\n"
+        "    if lane == 2: chosen = 2\n"
+        "    if lane == 0: chosen = 0\n"
+        f"    for row in range(2):\n        {first}\n        {second}\n"
+    )
+    ahead = ast.parse(
+        "i = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "active = False\nif i < 2: active = True\n"
+        "always = False\nif cute.arch.block_idx()[0] < 2: always = True\n"
+    ).body
+    with (
+        contextlib.nullcontext()
+        if is_kept
+        else pytest.raises(exc.BackendUnsupported, match="accesses u in an order")
+    ):
+        refuse_reordered_lanes(
+            loop,
+            cast("ast.For", loop.body[-1]),
+            (),
+            rename_groups={},
+            axis_sizes={0: 8},
+            constants={},
+            element_bytes={},
+            body=[*ahead, loop],
+        )
+
+
+def _checked_in_order(
+    code: str,
+    *,
+    threads: int = 1,
+    skipped: int | None = None,
+    lanes_around: str | None = None,
+) -> bool:
+    """Whether the lanes of the loop over ``lane`` in ``code`` keep the order, without
+    statement ``skipped`` of the loop over the rows in it. ``lanes_around`` is the
+    variable of a lane loop around it."""
+    body = ast.parse(code).body
+    loops = {
+        ast.unparse(node.target): node
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.For)
+    }
+    for variable in filter(None, ("lane", lanes_around)):
+        setattr(loops[variable], tile_strategy.HELION_LANE_LOOP_VAR_ATTR, variable)
+    lane_loop = loops["lane"]
+    rows = lane_loop.body[0]
+    assert isinstance(rows, ast.For)
+    try:
+        refuse_reordered_lanes(
+            lane_loop,
+            rows,
+            () if skipped is None else {id(rows.body[skipped])},
+            rename_groups={},
+            axis_sizes={0: threads},
+            constants={},
+            element_bytes={},
+            body=body,
+        )
+    except exc.BackendUnsupported as error:
+        assert "accesses u in an order" in str(error)
+        return False
+    return True
+
+
+def _load_then_store(column: str, value: str = "{}.load()") -> str:
+    return (
+        "for lane in range(4):\n    for row in range(2):\n"
+        f"        value = {value.format(_element(column))}\n"
+        f"        {_STORE.format(_element('lane'))}\n"
+    )
+
+
+def test_a_call_that_may_access_the_tensor_is_not_in_order() -> None:
+    """In a loop over one row, the element itself is known to be apart from later ones."""
+    code = (
+        "i = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "for lane in range(4):\n    for row in range(1):\n"
+        "        value = {}(u[i, row, lane + 1])\n"
+        f"        {_STORE.format(_element('lane'))}\n"
+    )
+    assert _checked_in_order(code.format("cutlass.Float32"))
+    assert not _checked_in_order(code.format("_look_up"))
+
+
+def test_a_load_with_a_cache_policy_reads_one_element() -> None:
+    start = "i = cutlass.Int32(cute.arch.block_idx()[0])\n"
+    load = "cute.arch.load({}, cutlass.Float32, level1_eviction_priority='evict_last')"
+    assert _checked_in_order(start + _load_then_store("lane", load))
+
+
+def test_what_a_loop_around_the_lanes_hands_on_can_be_any_value() -> None:
+    """In the second step the row is loaded one column behind where it is stored."""
+    start = "i = cutlass.Int32(cute.arch.block_idx()[0])\nshift = 1\nfor step in range(2):\n"
+    nest = textwrap.indent(_load_then_store("lane + shift"), "    ")
+    assert _checked_in_order(start + nest)
+    assert not _checked_in_order(start + nest + "    shift = shift - 2\n")
+
+
+@pytest.mark.parametrize(
+    ("ahead", "begin", "behind", "is_kept"),
+    [
+        ("", "0", "", True),
+        # Every thread loads the same begin, or takes the same of two.
+        ("begin = starts.iterator.load()", "begin", "", True),
+        ("begin = low if low < high else high", "begin", "", True),
+        # Thread 1 loads column 5 in lane 1, and thread 0 stores it in lane 0.
+        ("", "cute.arch.thread_idx()[0]", "", False),
+        ("begin = cute.arch.thread_idx()[0]", "begin", "", False),
+        # So they do in the second step.
+        ("begin = 0", "begin", "begin = cute.arch.thread_idx()[0]", False),
+        # A branch that only thread 0 takes
+        ("begin = 1", "begin", "if cute.arch.thread_idx()[0] < 1: begin = 0", False),
+        # The name of an array says nothing. Of an unknown call, nothing is known.
+        ("begin = thread_idx_of.iterator.load()", "begin", "", True),
+        ("begin = cutlass.Int32(cute.arch.lanemask_lt())", "begin", "", False),
+        ("begin = _look_up(starts)", "begin", "", False),
+    ],
+)
+def test_a_loop_around_the_lanes_can_differ_between_the_threads(
+    ahead: str, begin: str, behind: str, is_kept: bool
+) -> None:
+    code = (
+        f"{ahead}\nfor step in range(2):\n"
+        f"    for t in range({begin}, {begin} + 1):\n"
+        "        for lane in range(4):\n            for row in range(2):\n"
+        f"                value = {_element('4 * t + lane', block='0')}.load()\n"
+        f"                {_STORE.format(_element('4 * t + lane + 5', block='0'))}\n"
+        f"    {behind}\n"
+    )
+    assert _checked_in_order(code, threads=2) is is_kept
+
+
+def test_the_lanes_of_another_tile_axis_are_the_same_on_all_threads() -> None:
+    code = (
+        "for t in range(2):\n    for lane in range(4):\n        for row in range(2):\n"
+        f"            value = {_element('4 * t + lane', block='0')}.load()\n"
+        f"            {_STORE.format(_element('4 * t + lane + 8', block='0'))}\n"
+    )
+    assert _checked_in_order(code, threads=2, lanes_around="t")
+
+
+def test_a_store_that_the_second_nest_makes_again_is_not_checked() -> None:
+    code = "i = cutlass.Int32(cute.arch.block_idx()[0])\n" + _load_then_store(
+        "lane - 1"
+    )
+    assert not _checked_in_order(code)
+    assert _checked_in_order(code, skipped=1)
+
+
+def _loads_and_stores_one_before(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            total = x[tile_y, tile_r, :].sum(-1, keepdim=True)
+            weight = u[tile_y, tile_r, 1:81]
+            u[tile_y, tile_r, 0:80] = weight + total
+
+
+def _loads_and_stores_one_further(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            total = x[tile_y, tile_r, :].sum(-1, keepdim=True)
+            weight = u[tile_y, tile_r, 0:80]
+            u[tile_y, tile_r, 1:81] = weight + total
+
+
+def _loads_and_stores_the_same(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            total = x[tile_y, tile_r, :].sum(-1, keepdim=True)
+            weight = u[tile_y, tile_r, 0:80]
+            u[tile_y, tile_r, 0:80] = weight + total
+
+
+def _stores_and_stores_further(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            total = row.sum(-1, keepdim=True)
+            u[tile_y, tile_r, 0:80] = row - total
+            u[tile_y, tile_r, 4:84] = 2.0 * row + total
+
+
+def _stores_and_stores_before(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            total = row.sum(-1, keepdim=True)
+            u[tile_y, tile_r, 4:84] = row - total
+            u[tile_y, tile_r, 0:80] = 2.0 * row + total
+
+
+def _stores_two_halves(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            total = row.sum(-1, keepdim=True)
+            u[tile_y, tile_r, 0:80] = row - total
+            u[tile_y, tile_r, 80:160] = 2.0 * row + total
+
+
+def _stores_behind_two_sums(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_y, tile_r, :]
+            total = row.sum(-1, keepdim=True)
+            second = (row * total).sum(-1, keepdim=True)
+            u[tile_y, tile_r, 0:80] = row - second
+            u[tile_y, tile_r, 4:84] = 2.0 * row + second
+
+
+def _stores_behind_the_sum_of_a_product(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.grid(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            # [r, 32] @ [32, 80] -> [r, 80]
+            row = hl.dot(x[tile_y, tile_r, 0:32], x[tile_y, :, :])
+            total = row.sum(-1, keepdim=True)
+            u[tile_y, tile_r, 0:80] = row - total
+            u[tile_y, tile_r, 4:84] = 2.0 * row + total
+
+
+@pytest.mark.parametrize(
+    ("fn", "is_kept"),
+    [
+        # Lane 1 would load what lane 0 has stored, or lane 4 overwrite it.
+        (_loads_and_stores_one_further, False),
+        (_stores_and_stores_further, False),
+        # The pass writes this loop at two more places.
+        (_stores_behind_two_sums, False),
+        (_stores_behind_the_sum_of_a_product, False),
+        # The other way around, no lane disturbs a later one.
+        (_loads_and_stores_one_before, True),
+        (_stores_and_stores_before, True),
+        # One lane alone reaches each column.
+        (_loads_and_stores_the_same, True),
+        (_stores_two_halves, True),
+    ],
+)
+def test_the_lanes_behind_a_sum_keep_the_order(fn: object, is_kept: bool) -> None:
+    args = torch.zeros(64, 32, 80), torch.zeros(64, 32, 160)
+    with (
+        contextlib.nullcontext()
+        if is_kept
+        else pytest.raises(exc.BackendUnsupported, match="accesses u in an order")
+    ):
+        code = _default_code(fn, args)
+        assert code.count("for synthetic_lane_") >= 2, code
+
+
+def _stores_and_loads_back(x: torch.Tensor, u: torch.Tensor) -> None:
+    """The load of `u` moves both stores ahead of the sum."""
+    for tile_y in hl.tile(x.size(0)):
+        row = x[tile_y, 0, :] * 2.0
+        u[tile_y, 0, 0:80] = row
+        u[tile_y, 0, 32:112] = -row
+        total = row.sum(-1, keepdim=True)
+        u[tile_y, 1, 0:80] = u[tile_y, 0, 0:80] - total
+
+
+def _stores_apart_and_loads_back(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        row = x[tile_y, 0, :] * 2.0
+        u[tile_y, 0, 0:80] = row
+        u[tile_y, 0, 80:160] = -row
+        total = row.sum(-1, keepdim=True)
+        u[tile_y, 1, 0:80] = u[tile_y, 0, 0:80] - total
+
+
+def _shifts_a_column_beside_a_sum(x: torch.Tensor, u: torch.Tensor) -> None:
+    """The lanes of `tile_y` stand around those of the row."""
+    for tile_y in hl.tile(x.size(0)):
+        u[tile_y, 1, 0] = x[tile_y, 0, :].sum(-1)
+        weight = u[tile_y, 0, 0]
+        u[tile_y.index + 1, 0, 0] = weight
+
+
+@pytest.mark.parametrize(
+    ("fn", "is_kept", "block", "threads"),
+    [
+        # (The barrier pass refuses these in the lane loop itself.)
+        (_stores_and_loads_back, False, 1, [0, 1]),
+        (_stores_and_loads_back, False, 1, [0, 16]),
+        (_stores_apart_and_loads_back, True, 1, [0, 1]),
+        (_shifts_a_column_beside_a_sum, False, 16, [1, 1]),
+        # Each thread has one lane, and a barrier orders the threads.
+        (_shifts_a_column_beside_a_sum, True, 16, [16, 1]),
+    ],
+)
+def test_the_other_loops_of_the_split_keep_the_order(
+    fn: object, is_kept: bool, block: int, threads: list[int]
+) -> None:
+    args = torch.zeros(64, 1, 80), torch.zeros(65, 2, 160)
+    config = {
+        "block_sizes": [block],
+        "num_threads": threads,
+        "reduction_loops": [None],
+    }
+    with (
+        contextlib.nullcontext()
+        if is_kept
+        else pytest.raises(exc.BackendUnsupported, match="across the lanes of one lane")
+    ):
+        assert _default_code(fn, args, **config)
+
+
+def _masked_stores(u: torch.Tensor) -> None:
+    """Column 5 gets 1.0 from lane 5, and then 2.0 from lane 0."""
+    for tile_y, tile_c in hl.tile([u.size(0), u.size(2)]):
+        for tile_r in hl.tile(u.size(1)):
+            place = [tile_y, tile_r, tile_c.index * 0 + 5]
+            hl.store(u, place, 1.0, extra_mask=(tile_c.index == 5)[None, None, :])
+            hl.store(u, place, 2.0, extra_mask=(tile_c.index == 0)[None, None, :])
+
+
+def _masked_stores_of_masks_ahead(u: torch.Tensor) -> None:
+    for tile_y, tile_c in hl.tile([u.size(0), u.size(2)]):
+        fifth = (tile_c.index == 5)[None, None, :]
+        zeroth = (tile_c.index == 0)[None, None, :]
+        for tile_r in hl.tile(u.size(1)):
+            place = [tile_y, tile_r, tile_c.index * 0 + 5]
+            hl.store(u, place, 1.0, extra_mask=fifth)
+            hl.store(u, place, 2.0, extra_mask=zeroth)
+
+
+@pytest.mark.parametrize("fn", [_masked_stores, _masked_stores_of_masks_ahead])
+def test_masks_that_give_two_stores_to_different_lanes(fn: object) -> None:
+    """A thread with 8 of 16 lanes runs both stores for lane 0 ahead of lane 5."""
+    args = (torch.zeros(64, 32, 80),)
+    with pytest.raises(exc.BackendUnsupported, match="accesses u in an order"):
+        _default_code(fn, args, block_sizes=[8, 16, 1], num_threads=[8, 2])
+    assert _default_code(fn, args, block_sizes=[8, 16, 1], num_threads=[8, 16])
+
+
+def test_a_store_ahead_of_a_later_lanes_load_is_refused() -> None:
+    """Lane 0 stores column 1 before lane 1 loads it."""
+    x, _, rows, columns = _rows_and_both_sums()
+    with pytest.raises(exc.BackendUnsupported, match="accesses u in an order"):
+        _default_code(
+            _shift_the_loaded_columns,
+            (x, torch.zeros(64, 32, 81), rows, columns, torch.zeros(64, 32, 80)),
+        )

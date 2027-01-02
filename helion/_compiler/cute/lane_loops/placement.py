@@ -1884,6 +1884,7 @@ def place_kept_lane_loops(
     rename_groups: Mapping[str, str],
     masks: Collection[str],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+    repeating: list[ast.For] | None = None,
 ) -> list[ast.AST]:
     """Place per-tile statements outside lane loops left whole by the split.
 
@@ -1909,7 +1910,8 @@ def place_kept_lane_loops(
     (``proven_disjoint_tensor_pairs``). If one pass cannot
     preserve the order, try two (``_split_enclosing_loop``). With neither
     placement an enclosing loop keeps its original body, which can still
-    repeat an access. A loop with shares retains its existing refusal.
+    repeat an access. ``repeating`` gets these loops. A loop with shares
+    retains its existing refusal.
     ``masks`` names the tile masks of the device function.
     """
     result: list[ast.AST] = []
@@ -1927,6 +1929,7 @@ def place_kept_lane_loops(
                         rename_groups=rename_groups,
                         masks=masks,
                         proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
+                        repeating=repeating,
                     ),
                 )
         shares = getattr(node, HELION_LANE_KEPT_ATTR, None)
@@ -1937,7 +1940,12 @@ def place_kept_lane_loops(
         assert isinstance(node, ast.For) and isinstance(node.target, ast.Name)
         result.extend(
             _place_kept_lane_loop(
-                node, shares, rename_groups, masks, proven_disjoint_tensor_pairs
+                node,
+                shares,
+                rename_groups,
+                masks,
+                proven_disjoint_tensor_pairs,
+                repeating,
             )
         )
     return result
@@ -2273,6 +2281,7 @@ def _place_kept_lane_loop(
     rename_groups: Mapping[str, str],
     masks: Collection[str],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
+    repeating: list[ast.For] | None,
 ) -> list[ast.AST]:
     assert isinstance(loop.target, ast.Name)
     lane_var = loop.target.id
@@ -2345,6 +2354,8 @@ def _place_kept_lane_loop(
                 return split
             # KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses.
             log.debug("kept enclosing lane loop unchanged: %s", reason)
+            if repeating is not None:
+                repeating.append(loop)
             return [loop]
         raise unplaceable_nest_error(reason)
     log.debug("lane loop kept whole by the lane split redistributed: %s", reason)

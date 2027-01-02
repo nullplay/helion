@@ -16252,6 +16252,7 @@ def test_kept_lane_loop_check_gets_the_arguments_that_share_storage(
         rename_groups: dict[str, str],
         masks: frozenset[str],
         proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+        repeating: list[ast.For] | None = None,
     ) -> list[ast.AST]:
         seen.append(dict(rename_groups))
         return checked(
@@ -16259,6 +16260,7 @@ def test_kept_lane_loop_check_gets_the_arguments_that_share_storage(
             rename_groups=rename_groups,
             masks=masks,
             proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
+            repeating=repeating,
         )
 
     monkeypatch.setattr(lane_root_passes, "place_kept_lane_loops", recording)

@@ -6279,6 +6279,7 @@ def interchange_lane_outside_serial_reductions(
     rename_groups: Mapping[str, str] | None = None,
     new_var: Callable[[str], str] | None = None,
     proven_int32_names: frozenset[str] = frozenset(),
+    check_lane_order: Callable[[ast.For, ast.For, Collection[int]], None] | None = None,
 ) -> list[ast.AST]:
     """Interchange a ``for LANE: ... for MB: ...`` nest whose inner serial loop
     contains ``_helion_lane_reduce`` markers.
@@ -6329,6 +6330,10 @@ def interchange_lane_outside_serial_reductions(
     shared name) are one variable there: ``v_27 = scale_copy * 2.0``, which
     the loop's carry renames to ``scale``, updates ``scale``.
 
+    ``check_lane_order(nest_b, mb_loop, skipped)`` refuses a Nest B whose lanes
+    access memory in another order than the program
+    (``barriers.refuse_reordered_lanes``).
+
     A trace-time vector lane loop (``cutlass.range_constexpr``) whose two
     nests are declined becomes one nest instead when its lanes can carry
     their values through the serial loop (``_lane_carry_nest``, which names
@@ -6350,6 +6355,7 @@ def interchange_lane_outside_serial_reductions(
             rename_groups or {},
             new_var,
             frozenset(int32_names),
+            check_lane_order,
         )
         new_body.extend(replaced)
         if index + 1 == len(body):
@@ -6368,6 +6374,7 @@ def _interchange_stmt(
     rename_groups: Mapping[str, str],
     new_var: Callable[[str], str] | None,
     proven_int32_names: frozenset[str] = frozenset(),
+    check_lane_order: Callable[[ast.For, ast.For, Collection[int]], None] | None = None,
 ) -> list[ast.AST]:
     from ..interchanged_store_dce import _range_iter_is_int32
 
@@ -6412,6 +6419,7 @@ def _interchange_stmt(
                     rename_groups=rename_groups,
                     new_var=new_var,
                     proven_int32_names=branch_int32,
+                    check_lane_order=check_lane_order,
                 ),
             )
     lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
@@ -6464,6 +6472,7 @@ def _interchange_stmt(
             proven_tensor_stride_values,
             range_facts,
             rename_groups,
+            check_lane_order,
         )
     except RegisterTileUnsupported:
         raise
@@ -7188,6 +7197,7 @@ def _interchange_one_lane_loop(
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
     range_facts: SerialRangeFacts | None,
     rename_groups: Mapping[str, str],
+    check_lane_order: Callable[[ast.For, ast.For, Collection[int]], None] | None,
 ) -> list[ast.AST]:
     body: list[ast.AST] = list(loop.body)
     # Find the single inner serial ``for`` loop that carries lane-reduce
@@ -7628,4 +7638,17 @@ def _interchange_one_lane_loop(
     if not nest_b.body:
         return nest_a
 
+    # Nest B runs its other statements for one lane, then for the next. For
+    #     count[y, r] = count[y, r] + 1
+    # beside row.sum(-1) and a sum over the rows, that is
+    #     for synthetic_lane_1 in range(80):
+    #         for tile_offset_2 in range(0, 32, _BLOCK_SIZE_2):
+    #             load_1 = (count.iterator + ...).load()
+    #             (count.iterator + ...).store(load_1 + 1)
+    # which counts each row 80 times. A store of the reduction is not checked:
+    # Nest A stores the elements again.
+    if check_lane_order is not None:
+        check_lane_order(
+            nest_b, mb_loop, {id(mb_body[index]) for index in consumer_indices}
+        )
     return [nest_b, *nest_a]

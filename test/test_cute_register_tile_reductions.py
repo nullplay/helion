@@ -20,6 +20,7 @@ tile axis on ``thread_idx[0]`` so a warp's packet loads cover whole rows.
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import itertools
 import logging
@@ -51,6 +52,7 @@ from test._cute_register_tile_kernels import rms_norm_bwd
 from test._cute_register_tile_kernels import rms_norm_bwd_arguments
 
 import helion
+from helion import exc
 from helion._compiler import generate_ast as generate_ast_module
 from helion._compiler.backend import Backend
 from helion._compiler.cute.cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
@@ -385,6 +387,57 @@ def test_flattened_column_tile_forms_a_register_tile() -> None:
     assert "warp_reduction" not in code
     assert code.count("_cute_store_u32_vec(out.iterator") == 1
     assert "% 64 < 8:" in code
+
+
+def _stores_and_stores_further(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_n in hl.tile(x.size(1)):
+        column = x[:, tile_n]
+        total = column.sum(0)
+        u[0:128, tile_n] = column + total[None, :]
+        u[8:136, tile_n] = column - total[None, :]
+
+
+def _stores_and_stores_before(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_n in hl.tile(x.size(1)):
+        column = x[:, tile_n]
+        total = column.sum(0)
+        u[8:136, tile_n] = column - total[None, :]
+        u[0:128, tile_n] = column + total[None, :]
+
+
+def _stores_two_halves(x: torch.Tensor, u: torch.Tensor) -> None:
+    for tile_n in hl.tile(x.size(1)):
+        column = x[:, tile_n]
+        total = column.sum(0)
+        u[0:128, tile_n] = column + total[None, :]
+        u[128:256, tile_n] = column - total[None, :]
+
+
+@pytest.mark.parametrize(
+    ("fn", "is_kept"),
+    [
+        # Each lane would overwrite what the lane before it has stored 8 rows further.
+        (_stores_and_stores_further, False),
+        (_stores_and_stores_before, True),
+        (_stores_two_halves, True),
+    ],
+)
+def test_the_lanes_behind_a_column_sum_keep_the_order(
+    fn: Callable[..., None], is_kept: bool
+) -> None:
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    bound = cpu_bind(kernel, (torch.empty(128, 1024), torch.empty(256, 1024)))
+    config = column_config(bound, block=32, tile_threads=8, reduction_threads=8)
+    with (
+        contextlib.nullcontext()
+        if is_kept
+        else pytest.raises(exc.BackendUnsupported, match="accesses u in an order")
+    ):
+        code = bound.to_code(config)
+        assert code.count("in cutlass.range_constexpr(16):") == 2, code
+        assert code.count("_cute_store_u32_vec(u.iterator") == 2, code
 
 
 def test_reduction_derived_scale_is_emitted_in_the_consume_nest() -> None:

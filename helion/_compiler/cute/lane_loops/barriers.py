@@ -202,8 +202,10 @@ from ...program_id import PersistentPhase
 from ...program_id import selects_a_root_loop
 from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _backward_slice
+from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import is_vloop
+from .._ast_pass_utils import names_stored_or_deleted
 from ..address_maps import AddressMaps
 from ..address_maps import Load
 from ..address_maps import _tighter
@@ -215,10 +217,13 @@ from ..address_maps import uniform_symbol
 from ..address_maps import whole_quantities
 from ..persistent_branch_vec import _memory_load_calls
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
+from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import HELION_BARRIER_ROUND_ATTR
+from .markers import _ascending_lane_loop_form
 from .markers import _find_lane_reduce_call
 from .markers import _is_lane_reduce_marker_assign
+from .markers import _literal_lane_loop_extent
 from .markers import _Round
 from .markers import is_outer_barrier
 from .owner_guards import _lane_reduce_axis
@@ -226,6 +231,7 @@ from .owner_guards import _lane_reduce_owner_expr
 from .owner_guards import _lane_reduction_owner_exprs_for_statement
 from .owner_guards import _statement_provenance_before
 from .statements import _BARRIER_CALL
+from .statements import _RANGE_CALLS
 from .statements import HELION_LATER_ROOT_ATTR
 from .statements import LOGGER_NAME
 from .statements import LanePlacement
@@ -234,12 +240,15 @@ from .statements import _Access
 from .statements import _access_addresses
 from .statements import _address_terms
 from .statements import _analyze
+from .statements import _backend_range_calls
 from .statements import _close_dependences
 from .statements import _conjuncts
 from .statements import _defining_load
 from .statements import _dependent_names
 from .statements import _disjoint
+from .statements import _exposed_reads
 from .statements import _guarded_statements
+from .statements import _hinted_scalar_loads
 from .statements import _is_device_loop
 from .statements import _names_mentioned
 from .statements import _nested_statements
@@ -250,8 +259,11 @@ from .statements import _Shifts
 from .statements import _simple_statements
 from .statements import _Statement
 from .statements import _structural_markers
+from .statements import _surroundings
 from .statements import _tensor_mentions
+from .statements import _tensor_names
 from .statements import _thread_axis_reads
+from .statements import _unsigned_scalar_loads
 from .statements import _Update
 from .statements import is_barrier
 from .statements import runs_once_outside_lane
@@ -361,6 +373,25 @@ def _register_arrays(
             ):
                 names.add(child.targets[0].id)
     return names
+
+
+def _register_lists(nodes: Iterable[ast.AST]) -> set[str]:
+    """The names ``nodes`` bind to lists of scalars, which are registers, too, such as the
+    sums of a register tile, ``r_acc = [cutlass.Float32(0), cutlass.Float32(0)]``."""
+    return {
+        child.targets[0].id
+        for node in nodes
+        for child in ast.walk(node)
+        if isinstance(child, ast.Assign)
+        and len(child.targets) == 1
+        and isinstance(child.targets[0], ast.Name)
+        and isinstance(child.value, ast.List)
+        and all(
+            isinstance(element, ast.Call)
+            and (call_path_str(element.func) or "").startswith("cutlass.")
+            for element in child.value.elts
+        )
+    }
 
 
 def _iteration_buffers(nodes: Iterable[ast.AST]) -> set[str]:
@@ -773,6 +804,11 @@ def _tested_accesses(node: ast.AST) -> Iterator[tuple[ast.AST, frozenset[str]]]:
             yield part, found
 
 
+def _header(node: ast.For | ast.While | ast.If) -> ast.expr:
+    """What decides whether, and how often, the body of ``node`` runs."""
+    return node.iter if isinstance(node, ast.For) else node.test
+
+
 def _uniform_branch(item: object) -> bool:
     """Whether ``item`` is a branch every thread of the CTA takes alike."""
     return isinstance(item, ast.If) and getattr(item, HELION_BLOCK_UNIFORM_ATTR, False)
@@ -1069,6 +1105,8 @@ def add_thread_barriers(
     outer_dims: bool = False,
     tile_masks: Collection[str] = (),
     masks_beside_dims: Collection[str] = (),
+    lanes_stay: bool = False,
+    lanes_ascend: bool = False,
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -1092,8 +1130,8 @@ def add_thread_barriers(
     variables across iterations, and of the loops around them (the
     enclosing device loops and lane loops: their variables are one value
     each throughout the body, within the bounds of their headers,
-    ``AddressMaps``). ``scalar_loads`` gives the call ids of hinted loads
-    known to access one element in a scalar register tile.
+    ``AddressMaps``). ``scalar_loads`` gives the call ids of loads known
+    to access one element: hinted ones in a scalar register tile and unsigned ones.
     Two statements accessing one tensor, at least one
     writing it, whose threads may differ along an axis shared by several
     threads (the address mappings of the two accesses do not force the
@@ -1228,6 +1266,12 @@ def add_thread_barriers(
     ``masks_beside_dims`` are those that a store or load has for the elements that decide on
     it (``loop_lengths.elements_beside_dims``).  Where such a mask needs a barrier that this
     run leaves out, it raises ``MasksBesideDimsRefused``.
+
+    With ``lanes_stay`` (``refuse_reordered_lanes``) the pairs across the lanes
+    are checked beside a reduction's placeholder too: the pass that splits the
+    lane loop there keeps the device loop whole.  A pair that the lanes keep in the
+    order of the program passes (``kept_in_order``), some only if the lanes run from
+    the first to the last (``lanes_ascend``).
     """
     asked = _Round.NEWER if later_root is None else _Round.LATER
     if outer_dims:
@@ -1458,7 +1502,9 @@ def add_thread_barriers(
         # (No packet holds a reduction.)
         reduced_axes |= {id(packet): packet.thread_axes for packet in packets.values()}
     whole_nodes = [statement.node for statement in everything]
-    private = set(map(canonical, _register_arrays(whole_nodes)))
+    private = set(
+        map(canonical, _register_arrays(whole_nodes) | _register_lists(whole_nodes))
+    )
     # The older rules (``_Race``) know the first of the makers only.
     older_private = set(
         map(canonical, _register_arrays(whole_nodes, _REGISTER_ARRAYS[:1]))
@@ -2748,6 +2794,7 @@ def add_thread_barriers(
             )
             for statement, bounded in zip(inner, inner_bounds, strict=True)
         ]
+        nests = [nest for *_, nest in _nested_statements(leaf.statement.node)]
         own = [
             own_pairs(
                 statement,
@@ -2806,6 +2853,96 @@ def add_thread_barriers(
                 and none_repeats(theirs, mine, lane_names, differing, address, equal)
             )
 
+        # What a lane hands on to the next one, such as ``count`` in ``count = count + 1``.
+        handed_on = leaf.statement.writes & _exposed_reads(
+            [leaf.statement.node], frozenset(), rename_groups, loop_bodies=True
+        )
+        differing_in_lanes = lane_names | dependents(handed_on)
+
+        def repeated(
+            position: int, tensor: str, equal: frozenset[sympy.Symbol]
+        ) -> bool:
+            """Whether every lane stores the same values to the same elements, on each thread that may meet the other access (``equal``)."""
+            headers = list(map(_header, nests[position]))
+            names = inner[position].reads.union(
+                *(_names_mentioned(header, rename_groups) for header in headers)
+            )
+            axes = set[int]().union(
+                *(name_axes.get(name, ()) for name in names),
+                *map(_thread_axis_reads, [inner[position].node, *headers]),
+            )
+            return (
+                stores_only(inner[position], tensor)
+                and not names & differing_in_lanes
+                and equal.issuperset(map(thread_symbol, axes & shared))
+            )
+
+        def kept_in_order(
+            position: int,
+            later: int,
+            tensor: str,
+            equal: frozenset[sympy.Symbol],
+            ranges: Mapping[sympy.Expr, Bound | None],
+        ) -> bool:
+            """Whether lanes that each run statement ``position`` and then ``later`` do to ``tensor`` what the program does, which runs ``position`` for every lane first.
+
+            The two may meet only in one iteration of each loop around both. Then a
+            store that every lane repeats may stand behind other stores or ahead of
+            loads:
+
+                u[y, r, :] = z; u[y, r, 5] = 1.0
+
+            Else they may meet only on one thread, and no lane may reach in
+            ``position`` what an earlier one reached in ``later``:
+
+                w = u[y, r, 4:84]; u[y, r, 0:80] = z
+
+            A reverse scan loads its whole row in each lane, but uses only the elements
+            from the lane's own on, which no earlier lane has stored:
+
+                for i in range(15, -1, -1): total += x[y, i] if i >= lane else 0
+                x[y, lane] = total
+            """
+            first, second = inner[position], inner[later]
+            if variables <= {first.lanes_find, second.lanes_find}:
+                return True
+            for node in nests[position]:
+                if isinstance(node, ast.If) or all(node is not n for n in nests[later]):
+                    continue
+                if not isinstance(node, ast.For) or not isinstance(
+                    node.target, ast.Name
+                ):
+                    return False
+                iteration = loop_symbol(canonical(node.target.id))
+                if iteration not in equal and maps.ranges.get(iteration) != 1:
+                    return False
+            if second is first and stores_only(first, tensor):
+                # The lanes of one statement store in the order of the program, if
+                # they run from the first to the last.
+                return lanes_ascend
+            if repeated(later, tensor, equal) and stores_only(first, tensor):
+                return True
+            if (
+                repeated(position, tensor, equal)
+                and tensor not in second.tensors_written | second.opaque
+            ):
+                return True
+            mine, theirs = models[position].get(tensor), models[later].get(tensor)
+            return (
+                lanes_ascend
+                and mine is not None
+                and theirs is not None
+                and tensor not in first.opaque | second.opaque
+                and equal.issuperset(map(thread_symbol, shared))
+                and all(
+                    maps.apart_in_later_iterations(
+                        other, access, lanes=variables, ranges=ranges
+                    )
+                    for access in mine
+                    for other in theirs
+                )
+            )
+
         for position, later, tensor in shared_pairs(
             inner, models, own, level_symbols, skips
         ):
@@ -2821,11 +2958,14 @@ def add_thread_barriers(
                 first, tensor, lane_names | iteration_names, shared
             ):
                 continue
+            ranges = maps.pair_ranges(inner_bounds[position], inner_bounds[later])
             if tensor in first.opaque or tensor in second.opaque:
                 equal: frozenset[sympy.Symbol] = frozenset()
             else:
                 equal = equal_in(position, later, tensor)
             if level_symbols and level_symbols <= equal:
+                continue
+            if lanes_stay and kept_in_order(position, later, tensor, equal, ranges):
                 continue
             if second is first and stores_only(first, tensor):
                 iterations = {loop_symbol(name) for name in own[position][tensor]}
@@ -3091,8 +3231,11 @@ def add_thread_barriers(
                 if first_only(second, level):
                     continue
                 if second is first and not sequential:
-                    # A device loop with a part of the reduction is the split's.
-                    if not outer_dims and (not split or not _rebuilt_loops_of(first)):
+                    # A device loop with a part of the reduction is the split's, but for one
+                    # that it keeps whole (``lanes_stay``).
+                    if not outer_dims and (
+                        lanes_stay or not split or not _rebuilt_loops_of(first)
+                    ):
                         repeated_whole(
                             first,
                             variables,
@@ -3459,6 +3602,211 @@ def add_thread_barriers(
         for position in sorted(placed[id(block)]):
             log.debug("thread barrier placed %s", _describe(block, position))
         block.insert(placed[id(block)], older_placed[id(block)], asked)
+
+
+def _same_on_every_thread(call: ast.Call) -> bool:
+    """Whether ``call`` is known to give every thread of the block the same value if its
+    arguments do."""
+    name = ast.unparse(call.func)
+    return name in _RANGE_CALLS | _backend_range_calls() or (
+        name.rsplit(".", 1)[-1] not in _CUTE_THREAD_VARYING_INTRINSICS
+        and _is_proven_relocatable_call(call, allow_load=True)
+    )
+
+
+def _thread_dependent_names(
+    statements: Iterable[ast.AST], rename_groups: Mapping[str, str]
+) -> set[str]:
+    """The names that can have another value on each thread of the block.
+
+    Such a name depends on the thread's index, or on a call that is not known to give
+    every thread the same (``_same_on_every_thread``), such as an atomic. Or a branch or
+    a loop binds it whose header does."""
+    pieces: list[tuple[frozenset[str], frozenset[str]]] = []
+    seeds: list[set[bool]] = []
+
+    def add(
+        node: ast.AST, writes: Iterable[str], headers: tuple[ast.expr, ...]
+    ) -> None:
+        parts = (node, *headers)
+        reads = frozenset[str]().union(
+            *(_names_mentioned(part, rename_groups) for part in parts)
+        )
+        differs = not all(
+            _same_on_every_thread(call)
+            for part in parts
+            for call in ast.walk(part)
+            if isinstance(call, ast.Call)
+        )
+        pieces.append((reads, frozenset(rename_groups.get(n, n) for n in writes)))
+        seeds.append({True} if differs else set())
+
+    def walk(nodes: Iterable[ast.AST], headers: tuple[ast.expr, ...]) -> None:
+        for node in nodes:
+            if not isinstance(node, (ast.For, ast.While, ast.If)):
+                add(node, ReadWrites.from_ast(node).writes, headers)
+                continue
+            inside = (*headers, _header(node))
+            if isinstance(node, ast.For):
+                add(node.iter, names_stored_or_deleted(node.target), headers)
+            walk([*node.body, *node.orelse], inside)
+
+    walk(statements, ())
+    _, names = _close_dependences(pieces, seeds, frozenset())
+    return {name for name, differs in names.items() if differs}
+
+
+def refuse_reordered_lanes(
+    lane_loop: ast.For,
+    serial_loop: ast.For | None,
+    skipped: Collection[int],
+    *,
+    rename_groups: Mapping[str, str],
+    axis_sizes: Mapping[int, int],
+    constants: Mapping[str, int],
+    element_bytes: Mapping[str, int],
+    body: Sequence[ast.AST],
+) -> None:
+    """Refuse ``lane_loop`` if its lanes access memory in another order than the tile
+    program. The program runs each statement for all lanes. The loop runs all of its
+    statements for one lane, then for the next.
+
+    ``add_thread_barriers`` refuses that in a device loop that every lane runs whole.
+    So it gets the body of ``lane_loop`` in a loop of one iteration, without the
+    statements of ``serial_loop``, a loop in that body, whose ids are in ``skipped``
+    (None and nothing for the loop behind a reduction).
+
+    Another order that gives the same values is allowed (``kept_in_order``).
+
+    An index can be defined ahead of ``lane_loop``, and differ between threads. So the
+    check also gets what runs ahead of it in ``body``, the code of the kernel. What a
+    loop around ``lane_loop`` hands on to its next iteration can be any value, and so
+    can the variable of a loop whose bounds can differ between threads.
+
+    It tells two elements of a tensor apart by their indices. A view can index the
+    tensor in another way, so a store through one name of a tensor (``rename_groups``)
+    is refused beside any access through another."""
+    assert isinstance(lane_loop.target, ast.Name)
+    lane_var = lane_loop.target.id
+    extent = _literal_lane_loop_extent(lane_loop)
+    if extent == 1:
+        # One lane has only one order.
+        return
+    # A V-loop is no loop of the program, so nothing has to be apart in its iterations.
+    once = statement_from_string("for _ in cutlass.range_constexpr(1): pass")
+    assert isinstance(once, ast.For)
+    once.body = lane_loop.body
+    if serial_loop is None:
+        serial_loop = once
+    whole = serial_loop.body
+    serial_loop.body = [s for s in whole if id(s) not in skipped]
+    try:
+        names: dict[str, list[str]] = collections.defaultdict(list)
+        for name in sorted(_tensor_names(once)):
+            names[rename_groups.get(name, name)].append(name)
+        ascends = _ascending_lane_loop_form(lane_loop) is not None
+        if ascends and _writes_each_tensor_once(once, rename_groups):
+            return
+        accesses = _analyze(-1, once, rename_groups)
+        for tensor in sorted(accesses.tensors_written | accesses.opaque):
+            if len(names[tensor]) > 1:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"a loop repeated whole once per {lane_var} stores to {tensor} and "
+                    f"accesses it through views ({', '.join(names[tensor])}), in an "
+                    "order that no proof compares",
+                )
+        scope = LaneScope(
+            lane_var,
+            frozenset({lane_var}),
+            coordinates=frozenset({lane_var}),
+            counts={} if extent is None else {lane_var: extent},
+        )
+        ahead, headers, carried = _around_the_lanes(lane_loop, body, rename_groups)
+        any_value = " + ".join(f"cute.arch.thread_idx()[{axis}]" for axis in axis_sizes)
+        add_thread_barriers(
+            [LanePlacement(lane_var, [once])],
+            [scope],
+            rename_groups=rename_groups,
+            axis_sizes=axis_sizes,
+            definitions=ahead,
+            masks=frozenset(),
+            constants=constants,
+            loop_headers=headers,
+            scalar_loads=_hinted_scalar_loads(once)
+            | _unsigned_scalar_loads(once, element_bytes),
+            carries=[
+                statement_from_string(f"{name} = {any_value or 0}")
+                for name in sorted(carried)
+            ],
+            lanes_stay=True,
+            lanes_ascend=ascends,
+        )
+    finally:
+        serial_loop.body = whole
+
+
+def _writes_each_tensor_once(loop: ast.For, rename_groups: Mapping[str, str]) -> bool:
+    """Whether every tensor that ``loop`` writes is stored by one statement outside any
+    loop of the program, and accessed by no other.
+
+    Lanes that run from the first to the last make these stores in the order of the
+    program."""
+    counts: collections.Counter[str] = collections.Counter()
+    written: set[str] = set()
+    for node, _guards, nest in _nested_statements(loop):
+        statement = _analyze(-1, node, rename_groups)
+        if statement.opaque or statement.atomic:
+            return False
+        counts.update(statement.tensors)
+        written |= statement.tensors_written
+        if statement.tensors_written & statement.tensors_read:
+            return False
+        if statement.tensors_written and any(
+            isinstance(node, ast.While) or _is_device_loop(node) for node in nest
+        ):
+            return False
+    headers = {
+        rename_groups.get(name, name)
+        for node in ast.walk(loop)
+        if isinstance(node, (ast.For, ast.While, ast.If))
+        for name in _tensor_names(_header(node))
+    }
+    return not written & headers and all(counts[tensor] == 1 for tensor in written)
+
+
+def _around_the_lanes(
+    lane_loop: ast.For, body: Sequence[ast.AST], rename_groups: Mapping[str, str]
+) -> tuple[list[ast.AST], list[ast.For], set[str]]:
+    """What runs ahead of ``lane_loop`` in ``body``, the loops around it, and the names
+    that can have any value there: what a loop hands on to its next iteration, and the
+    variable of a loop whose bounds can differ between threads."""
+    surroundings = _surroundings(lane_loop, body)
+    assert surroundings is not None
+    ahead, around = surroundings
+    carried: set[str] = set()
+    for loop in around:
+        exposed = _exposed_reads(
+            loop.body, frozenset(), rename_groups, loop_bodies=True
+        )
+        for node in loop.body:
+            inside = _analyze(-1, node, rename_groups)
+            carried |= exposed & (inside.writes - inside.tensors)
+    headers = [loop for loop in around if isinstance(loop, ast.For)]
+    if not headers:
+        return ahead, [], carried
+    differing = _thread_dependent_names([*ahead, *around[:1]], rename_groups)
+    same: list[ast.For] = []
+    for loop in headers:
+        targets = {
+            rename_groups.get(name, name)
+            for name in names_stored_or_deleted(loop.target)
+        }
+        if targets & differing:
+            carried |= targets
+        else:
+            same.append(loop)
+    return ahead, same, carried
 
 
 _UNIFORM_GT_MARKER = "_helion_uniform_gt"

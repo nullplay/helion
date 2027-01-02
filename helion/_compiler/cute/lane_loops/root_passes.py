@@ -19,12 +19,14 @@ suppressed (``CuteBackend.after_device_codegen``).
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import itertools
 from typing import TYPE_CHECKING
 from typing import cast
 
 from ...ast_extension import clone_ast
+from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from ...ast_read_writes import dead_assignment_elimination
 from ...ast_read_writes import dead_expression_elimination
@@ -39,7 +41,9 @@ from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrenc
 from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
 from ..tile_bounds import SerialRangeFacts
+from .barriers import refuse_reordered_lanes
 from .defer_tile_reductions import defer_tile_reductions
+from .markers import _find_lane_reduce_call
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
@@ -60,7 +64,8 @@ from .split import split_lane_loop_reductions
 from .tile_trips import serialize_tile_lane_trips
 
 if TYPE_CHECKING:
-    import ast
+    from collections.abc import Collection
+    from collections.abc import Iterable
 
     from ...backend import Backend
     from ...device_function import DeviceFunction
@@ -101,6 +106,17 @@ def _observed_disjoint_pairs(fn: DeviceFunction) -> set[frozenset[str]]:
         and roots[left] != roots[right]
         and tensors_have_proven_disjoint_storage(env, bases[left], bases[right])
     }
+
+
+def _lane_loops(body: Iterable[ast.AST]) -> list[ast.For]:
+    """The lane loops in ``body``, in every statement list."""
+    return [
+        node
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.For)
+        and getattr(node, HELION_LANE_LOOP_VAR_ATTR, None) is not None
+    ]
 
 
 def run_root_lane_passes(codegen: GenerateAST) -> None:
@@ -231,6 +247,27 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             new_var=codegen.device_function.new_var,
         )
         validate_lane_reduce_owners(list(codegen.device_function.body))
+
+    def check_lane_order(
+        lane_loop: ast.For, serial_loop: ast.For | None, skipped: Collection[int]
+    ) -> None:
+        # Two views of one tensor are one tensor here, as for the check of a kept
+        # lane loop below.
+        refuse_reordered_lanes(
+            lane_loop,
+            serial_loop,
+            skipped,
+            rename_groups=_rename_groups(fn),
+            axis_sizes=codegen.launch_thread_axis_sizes(),
+            constants=static_constexpr_values(codegen),
+            element_bytes={
+                argument.name: argument.fake_value.element_size()
+                for argument in fn.arguments
+                if isinstance(argument, TensorArg)
+            },
+            body=[*fn.preamble, *fn.body],
+        )
+
     codegen.device_function.body = interchange_lane_outside_serial_reductions(
         list(codegen.device_function.body),
         proven_disjoint_tensor_pairs=proven_disjoint_pairs,
@@ -248,6 +285,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
         else None,
         rename_groups=lane_rename_groups,
         new_var=codegen.device_function.new_var,
+        check_lane_order=check_lane_order,
     )
     # The interchange only moves markers that already exist
     # (``_interchange_one_lane_loop`` keeps a nest without
@@ -273,6 +311,13 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             masks=tile_masks,
         )
         validate_lane_reduce_owners(list(codegen.device_function.body))
+        # The check of a nest under construction leaves out a lane loop around a
+        # reduction, as the split rebuilds it.
+        checked = {
+            id(loop): loop
+            for loop in _lane_loops(codegen.device_function.body)
+            if _find_lane_reduce_call(loop) is None
+        }
         knobs = codegen.device_function.config.config
         codegen.device_function.body = split_lane_loop_reductions(
             list(codegen.device_function.body),
@@ -305,6 +350,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
         )
         # Check what else a loop kept by the split repeats, including
         # loops around reductions the split lowered in an inner loop.
+        repeating: list[ast.For] = []
         codegen.device_function.body = place_kept_lane_loops(
             list(codegen.device_function.body),
             rename_groups=_rename_groups(codegen.device_function),
@@ -314,7 +360,21 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 _rename_groups(codegen.device_function),
                 proven_disjoint_pairs,
             ),
+            repeating=repeating,
         )
+        # So the loops of the split are checked here, as each of them runs its
+        # statements lane by lane. For
+        #     w = u[y, r, 0:80]; u[y, r, 1:81] = w + row.sum(-1, True)
+        # lane 1 would load what lane 0 has stored:
+        #     for synthetic_lane_2 in range(80):
+        #         w = u[y, r, lane]
+        #         u[y, r, lane + 1] = w + sum_1
+        # Not those that repeat an access all the same (KNOWN_GAPS.md,
+        # cute-enclosing-lane-loop-repeats-accesses).
+        known = {*checked, *map(id, repeating)}
+        for loop in _lane_loops(codegen.device_function.body):
+            if id(loop) not in known:
+                check_lane_order(loop, None, ())
         if knobs.get("cute_defer_tile_reduce") is True:
             # Combine a carried tile sum across the threads once, after its
             # device loop, instead of once per tile.

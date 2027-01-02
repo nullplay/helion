@@ -46,6 +46,7 @@ from ...ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ...ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
+from ...ast_read_writes import HELION_LANES_FIND_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
 from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
@@ -972,7 +973,7 @@ def _hinted_scalar_loads(node: ast.AST) -> frozenset[int]:
     """Cache-hinted single-element loads in a scalar register tile.
 
     The emitter spells a scalar pointer load with a hint as cute.arch.load.
-    Unsigned carriers can hold several packed elements.
+    Unsigned carriers can hold several packed elements (``_unsigned_scalar_loads``).
     """
     scalar = {"cutlass.Int32", "cutlass.Int64", "cutlass.Float32", "cutlass.Float64"}
     return frozenset(
@@ -984,6 +985,24 @@ def _hinted_scalar_loads(node: ast.AST) -> frozenset[int]:
         and access.kind == "arch_load"
         and access.carrier in scalar
         and access.cache_policy() is not None
+    )
+
+
+def _unsigned_scalar_loads(
+    node: ast.AST, element_bytes: Mapping[str, int]
+) -> frozenset[int]:
+    """The loads ``cute.arch.load(ptr, cutlass.Uint8)`` of one element, by the size of
+    the elements of each tensor."""
+    carriers = {f"cutlass.Uint{8 * size}": size for size in (1, 2, 4, 8)}
+    return frozenset(
+        id(call)
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and (access := match_packet_access(call)) is not None
+        and access.kind == "arch_load"
+        and access.carrier in carriers
+        and {element_bytes.get(name) for name in _addressed_tensors(access.pointer)}
+        == {carriers[access.carrier]}
     )
 
 
@@ -1370,6 +1389,8 @@ class _Statement:
     # iteration).  Two statements both ordered on a tensor are not paired on
     # it at the lane level; the thread-axis and device-loop pairs still are.
     lane_ordered: frozenset[str] = frozenset()
+    # The variable of ``HELION_LANES_FIND_ATTR``.
+    lanes_find: str | None = None
     # For an attached statement (``index`` is -1): the indices of the body
     # statements it belongs to, which give it its place in program order.
     sites: tuple[int, ...] = ()
@@ -1746,6 +1767,7 @@ def _analyze(
             for tensor, regions in _access_regions(node, mentions).items()
         },
         lane_ordered=canonical(getattr(node, HELION_LANE_ORDERED_ATTR, ())),
+        lanes_find=getattr(node, HELION_LANES_FIND_ATTR, None),
     )
 
 
@@ -2169,6 +2191,25 @@ def _nested_statements(
             for s in _nested_statements(child, guards, around)
         ),
     ]
+
+
+def _surroundings(
+    target: ast.AST, body: Iterable[ast.AST]
+) -> tuple[list[ast.AST], list[ast.For | ast.While]] | None:
+    """The statements of ``body`` that run ahead of ``target``, and the loops around it, the outermost first.
+
+    None if ``target`` is not in ``body``."""
+    ahead: list[ast.AST] = []
+    for node in body:
+        if node is target:
+            return ahead, []
+        for field in ("body", "orelse", "finalbody"):
+            inside = _surroundings(target, getattr(node, field, ()))
+            if inside is not None:
+                loops = [node] if isinstance(node, (ast.For, ast.While)) else []
+                return [*ahead, *inside[0]], [*loops, *inside[1]]
+        ahead.append(node)
+    return None
 
 
 def _dependent_names(
