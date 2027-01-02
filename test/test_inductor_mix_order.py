@@ -359,8 +359,8 @@ def test_the_shorter_split_has_partials_of_its_own() -> None:
     # no place for the partials of the last one.
     loops = []
 
-    def recording(pair, finished):
-        launches = [*mixed(pair, finished)]
+    def recording(*args, **options):
+        launches = [*mixed(*args, **options)]
         loops.append(sum(launches, fusion_plan.Traffic()))
         yield from launches
 

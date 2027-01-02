@@ -573,6 +573,8 @@ class HelionScheduling(SIMDScheduling):
         # The nodes that get a 16-bit float of their kernel as its buffer holds it, each
         # with the buffer (HelionCSEProxy.load()).
         self.rounded_loads: frozenset[tuple[str, str]] = frozenset()
+        # The nodes whose kernel fuses no product into a sum (fusion_plan.ComputedAgain).
+        self.rounding: frozenset[str] = frozenset()
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -1234,6 +1236,7 @@ class HelionScheduling(SIMDScheduling):
             # What codegen_kernel() writes around the loops.
             first.extra_imports.update(loop.extra_imports)
             first.uses_rand |= loop.uses_rand
+            first.contracts &= loop.contracts
         schedule = [node for loop in loops for node in loop.features.node_schedule]
         with (
             V.set_kernel_handler(first),
@@ -1249,6 +1252,9 @@ class HelionScheduling(SIMDScheduling):
         helion_kernel = cast("HelionKernel", kernel)
         helion_kernel.partial_orders = self.partial_orders
         helion_kernel.rounded_loads = self.rounded_loads
+        helion_kernel.contracts = self.rounding.isdisjoint(
+            node.get_name() for node in NodeScheduleMarker.only_nodes(node_schedule)
+        )
         super().codegen_node_schedule_with_kernel(node_schedule, kernel)
         # What only emitting the kernel shows: an indirect index that needs a
         # bounds check (HelionKernel.check_bounds()), an op the kernel cannot
