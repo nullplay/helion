@@ -2065,16 +2065,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         finishes stay torch.sum's.
             buf3 = workspace_0[0 : 2304000].view(4500, 512).sum(dim=0).view([512])
         becomes
-            buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
+            helion_partials_sum_1(
+                reinterpret_tensor(workspace_0, (4500, 512), (512, 1), 0), buf3)
+        with the view that Inductor passes to kernels: the host makes it in 0.2 us, and the
+        two tensors of workspace_0[...].view(4500, 512) in 1.8 us.
         One launch takes all sums whose results are tensors of their own in the order of the
         partials (``orders``), and the cast of each (``_take_cast()``). It writes them here,
         and they are not among what this returns. For a LayerNorm's backward:
-            helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512),
-                workspace_0[2304000 : 4608000].view(4500, 512), buf3.view(-1), buf5.view(-1))
+            helion_partials_sum_1(
+                reinterpret_tensor(workspace_0, (4500, 512), (512, 1), 0),
+                reinterpret_tensor(workspace_0, (4500, 512), (512, 1), 2304000), buf3, buf5)
+        Any other sum is the result of a launch of its own, as one over t stored as
+        [4096, 130, 100] in the order of its transpose (``in_buffer_order()``):
+            buf0 = helion_partials_sum_1(
+                reinterpret_tensor(workspace_0, (256, 13000), (13000, 1), 0)
+            ).view([100, 130]).permute([1, 0]).view([130, 100])
         Many splits of few columns are summed by a graph of its own
         (``splits_partials_sum()``, ``define_partials_graph()``):
             buf3 = partials_sum_100003_32_cuda0(
-                [workspace_0[0 : 3200096].view(100003, 32)]
+                [reinterpret_tensor(workspace_0, (100003, 32), (32, 1), 0)]
             )[0].view([32])
         A product keeps torch.prod."""
         # A PyTorch whose mix-order codegen asks no kernel for its finishes
@@ -2097,11 +2106,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         from .scheduling import define_partials_sum
 
         splits, r = int(nsplit), int(rnumel)
-        stride = f"({nsplit}) * ({rnumel})"
         # The partials' slices of the workspace, as torch.sum's finish reads them.
         slices = {
-            buffer: f"{ws_name}[{i} * {stride} : ({i} + 1) * {stride}]"
-            f".view({nsplit}, {rnumel})"
+            buffer: f"reinterpret_tensor({ws_name}, ({splits}, {r}), ({r}, 1), "
+            f"{i * splits * r})"
             for buffer, i in sums.items()
         }
         if splits_partials_sum(splits, r, V.graph.get_current_device_or_throw()):
@@ -2125,8 +2133,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             args, stores = [slices[buffer] for buffer in together], []
             for buffer in together:
                 name, casts = _take_cast(buffer, r, buffer in rename.values())
-                wrapper.codegen_allocation(V.graph.scheduler.name_to_buf[name].node)
-                args.append(f"{name}.view(-1)")
+                node = V.graph.scheduler.name_to_buf[name].node
+                wrapper.codegen_allocation(node)
+                flat = self.view(node, [r], [sympy.S.One], sympy.S.Zero)
+                args.append(flat.codegen_reference())
                 stores.append(casts)
             kernel = define_partials_sum(splits, r, *stores)
             wrapper.writeline(wrapper.wrap_kernel_call(kernel, args))
@@ -3779,12 +3789,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if self.mix_order_reduction:
             # The workspace as [partials, splits, r] (codegen_split_x()).
             (workspace,) = self.args.workspace_args
-            dims = (
-                len(self.saved_partial_accumulate),
-                self.x_splits(),
-                self.numels["r0_"],
+            splits, r = self.x_splits(), self.numels["r0_"]
+            dims = (len(self.saved_partial_accumulate), splits, r)
+            args.append(
+                f"reinterpret_tensor({workspace.outer_name}, {dims}, "
+                f"{(splits * r, r, 1)}, 0)"
             )
-            args.append(f"{workspace.outer_name}.view{dims}")
         call = wrapper.wrap_kernel_call(name, args)
         if self.partial_buffer is not None:
             call = f"{self.partial_buffer} = {call}"
