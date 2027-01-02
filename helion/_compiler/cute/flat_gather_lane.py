@@ -25,7 +25,7 @@ with a row of whole packets by factors the binding fixes, into ``(a + b) +
 tile_m.index``, the form every caller of the matcher reads.  A lane inside
 a narrower add of the chain (the int32 ``160 + tile_x.index`` of an int64
 sum by a loaded index) joins it where no partial sum of that add can wrap
-(:class:`_PrefixBounds`).
+(:class:`IndexBounds`).
 """
 
 from __future__ import annotations
@@ -370,7 +370,7 @@ _MAX_CHAIN_TERMS = 64
 
 # An interval of integers: its least and its greatest value.
 _Interval = tuple[int, int]
-# How many operations deep :class:`_PrefixBounds` reads a value.
+# How many operations deep :class:`IndexBounds` reads a value.
 _MAX_BOUND_DEPTH = 64
 _BOUNDED_ARITHMETIC = (
     torch.ops.aten.add.Tensor,
@@ -392,7 +392,7 @@ def _is_lane_term(term: object, env: CompileEnvironment) -> bool:
     return _tile_index_block(term, env) is not None and _keeps_index_values(term)
 
 
-class _PrefixBounds:
+class IndexBounds:
     """The interval of an integer value of a traced graph on every lane the
     masks of the tiles it reads admit, for the narrower adds of an index's
     add chain (:func:`_flat_gather_chain`).
@@ -419,6 +419,10 @@ class _PrefixBounds:
         self._noncanonical = noncanonical
         self._intervals: dict[Node, _Interval | None] = {}
         self._lanes: dict[Node, bool] = {}
+
+    def tile_interval(self, index: torch.Tensor) -> _Interval | None:
+        """The interval of the ``index`` of a tile."""
+        return tile_index_interval(self._env, self._noncanonical, index)
 
     def flattens(self, node: object, dtype: torch.dtype) -> torch.dtype | None:
         """The dtype of ``node`` where it is an add of an integer dtype that
@@ -505,7 +509,7 @@ class _PrefixBounds:
         target, args = node.target, node.args
         result: _Interval | None = None
         if target is tile_ops.tile_index:
-            result = tile_index_interval(self._env, self._noncanonical, value)
+            result = self.tile_interval(value)
         elif (
             _adds_unit_dims(node)
             if target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
@@ -628,13 +632,13 @@ def _read_as_address(index: Node) -> bool:
 
 
 def _chain_terms(
-    root: Node, bounds: _PrefixBounds | None
+    root: Node, bounds: IndexBounds | None
 ) -> tuple[list[tuple[object, Node]], list[Node], bool] | None:
     """The terms of the integer add chain at ``root``, left to right, each
     with the add that took it; its adds, ``root`` first; and whether it
     reads through a narrower add.  The chain's adds are those of ``root``'s
     dtype and, with ``bounds``, each narrower add they take that ``bounds``
-    flattens (:meth:`_PrefixBounds.flattens`), with the adds of its own
+    flattens (:meth:`IndexBounds.flattens`), with the adds of its own
     dtype under it.  None past ``_MAX_CHAIN_TERMS`` terms."""
     root_value = node_tensor(root)
     assert root_value is not None
@@ -717,7 +721,7 @@ def _flat_gather_chain(
     root: Node,
     env: CompileEnvironment,
     vec_width: int,
-    bounds: _PrefixBounds,
+    bounds: IndexBounds,
 ) -> _AddChain | None:
     """The integer add chain at ``root`` when ``root`` is not
     :func:`match_flat_gather_lane`'s form but the chain holds one term the
@@ -753,7 +757,7 @@ def _flat_gather_chain(
     among its terms (the int32 ``160 + tile_x.index`` that starts an int64
     sum by a loaded index, as a printer orders it, or ``x + 8 * y`` before
     ``16 * tmp0``) is read through when ``bounds`` gives it an interval
-    (:class:`_PrefixBounds`): on a lane the masks of its tiles admit no
+    (:class:`IndexBounds`): on a lane the masks of its tiles admit no
     partial sum or term of it leaves its dtype, so its terms summed in the
     root's width give its value.  On a lane those masks turn off it may
     wrap, and the rewritten index differ from the chain, so only an index
@@ -937,7 +941,7 @@ def reassociate_flat_gather_lanes(
     erased; one used elsewhere stays.  A narrower add that holds the lane
     (``160 + tile_x.index`` in int32 before an int64 ``32 * tmp0``) gives
     the chain its terms where the tiles' loops in ``device_ir`` bound its
-    partial sums inside its dtype (:class:`_PrefixBounds`): ``in1[160 +
+    partial sums inside its dtype (:class:`IndexBounds`): ``in1[160 +
     tile_x.index + 32 * tmp0]`` is rewritten into ``in1[(32 * tmp0 + 160) +
     tile_x.index]``.
 
@@ -974,7 +978,7 @@ def reassociate_flat_gather_lanes(
             if isinstance(item, Node) and isinstance(stride, int) and stride == 1:
                 roots[item] = max(roots.get(item, 0), tensor.dtype.itemsize)
     replaced: dict[Node, Node] = {}
-    bounds = _PrefixBounds(env, device_ir.noncanonical_task_origin_block_ids)
+    bounds = IndexBounds(env, device_ir.noncanonical_task_origin_block_ids)
     for root, itemsize in roots.items():
         vec_width = max(1, _CUTE_VECTOR_MAX_BYTES // itemsize)
         chain = _flat_gather_chain(root, env, vec_width, bounds)

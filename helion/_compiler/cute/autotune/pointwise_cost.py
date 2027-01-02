@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 import itertools
 import math
 import operator
@@ -26,17 +28,24 @@ from typing import cast
 import torch
 
 from ....exc import InvalidConfig
+from ....language.memory_ops import is_tile_index_load
+from ....language.memory_ops import load as language_load
 from ...per_thread_planning import demote_auto_thread_axes
 from ...per_thread_planning import shrink_auto_thread_counts
+from ...utils import fact_subscripts
+from ..analysis.match_common import node_tensor
 from ..companion_config import PACKET_BYTES
+from ..flat_gather_lane import IndexBounds
 from ..loop_launch_config import outside_the_kernel
 from ..reduction_lanes import WARP_THREADS
 from ..state import cute_env_state
 from .heuristics.cute_launch_bounds import POINTWISE_DEFAULT_CAPABILITIES
 from .heuristics.cute_launch_bounds import POINTWISE_DEFAULT_ELEMENTS
+from .heuristics.cute_launch_bounds import divides_an_index
 from .heuristics.cute_launch_bounds import tile_is_modelled
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ....autotuner.config_spec import ConfigSpec
@@ -67,6 +76,10 @@ _MEMORY_BYTES = 9.7e6
 # The model is right to about 10% for half of the launches, and orders those of one kernel
 # better than that.  It has to promise this much for another tile, or for tiles of all axes.
 _GAIN = 1.05
+# It does not know how many registers a tile takes.  Loops with computed places, quotients or
+# subscripts of an index keep their default if they have more loads and stores than this:
+# with 80 the compiler spilled 1.3 KB of each thread, for 50 us instead of 17.
+_MOST_ACCESSES = 64
 # What the seeds that it can judge set.  It knows no staged loads, no clusters, and no
 # launch ahead of the end of the kernel before.
 _MODELLED = frozenset(
@@ -97,12 +110,24 @@ class _Axes(NamedTuple):
 @dataclass(frozen=True)
 class _Access:
     """A load or a store: the bytes of an element, the elements between two places that are
-    next to each other along each axis of the loop, and whether the axes of the tensor are
-    those of the loop, in their order and as long."""
+    next to each other along each axis of the loop, and whether a flattened tile can have
+    packets of it: the axes of the tensor are those of the loop, in their order and as long.
+    An access is ``guarded`` by more than the masks of its tiles if its place is computed or
+    it has an ``extra_mask``.  Its packets are along the innermost loop of a thread, and a
+    flattened tile has them if the last index is a tile or the tensor has one dim.  (The
+    code also loads one by one where a mask ends inside a packet, and 8-bit and 64-bit
+    numbers at computed places.  To count that changes the choice for 7 of 216 kernels,
+    which are no faster on average.)
+
+    A computed index has its ``first`` place, and ``uneven`` the axes along which not all
+    places are as far apart, each with a number of elements that divides these distances."""
 
     size: int
-    strides: tuple[int, ...]
+    strides: tuple[float, ...]
     fits_loop: bool = True
+    first: int = 0
+    uneven: Mapping[int, int] = field(default_factory=dict)
+    guarded: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,7 +136,8 @@ class _Launch:
     elements in loops of which ``unroll`` trips are one.  ``widths`` has the elements of a
     packet along each axis, ``lanes`` the place of the first element of each lane of a warp,
     and ``flat`` the axes of a flattened tile, the slowest one first, with the steps of the
-    flat offset along them."""
+    flat offset along them.  The innermost loop over the elements of a thread is along
+    ``inner``."""
 
     blocks: int
     threads: int
@@ -119,6 +145,7 @@ class _Launch:
     widths: tuple[int, ...]
     unroll: int
     lanes: tuple[tuple[int, ...], ...]
+    inner: int
     flat: tuple[tuple[int, int], ...] = ()
 
 
@@ -172,23 +199,104 @@ def _expressions(device_ir: DeviceIR) -> dict[torch.fx.Node, int]:
     return found
 
 
-def _accesses(device_ir: DeviceIR, axes: _Axes) -> list[_Access] | None:
+class _Place(IndexBounds):
+    """The value of an index at one element of the loop: its interval where each tile has
+    that element alone."""
+
+    def __init__(
+        self, env: CompileEnvironment, device_ir: DeviceIR, places: dict[int, int]
+    ) -> None:
+        super().__init__(env, device_ir.noncanonical_task_origin_block_ids)
+        self._places = places
+
+    def tile_interval(self, index: torch.Tensor) -> tuple[int, int] | None:
+        block = self._env.resolve_block_id(index.shape[0])
+        if block not in self._places or block in self._noncanonical:
+            return None
+        return self._places[block], self._places[block]
+
+
+def _path(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    axes: _Axes,
+    indexes: Sequence[tuple[object, int | None, int]],
+) -> tuple[int, list[float], dict[int, int]] | None:
+    """Where an access starts, how far it is from there to the next element along each axis,
+    and ``_Access.uneven``, for its ``indexes`` with their tiles, if they are that, and
+    strides::
+
+        x[3 + j.index + 256 * i.index[:, None]]  # 3, [256, 1], {}
+        x[640 * (j.index % 10) + 64 * (j.index // 10)]  # 0, [0, 640], {1: 64}
+        x[i.index // 10, j]  # of [9, 256]: 0, [25.6, 1], {0: 256}
+
+    None for an index that no interval is known of, and where the place is not the sum of
+    what it is along each axis."""
+    host = device_ir.host_function
+    assert host is not None
+
+    def at(places: dict[int, int]) -> int | None:
+        element = _Place(env, device_ir, dict.fromkeys(axes.blocks, 0) | places)
+        place = 0
+        with contextlib.nullcontext() if env.has_current() else env, host:
+            for index, block, stride in indexes:
+                if node_tensor(index) is not None:
+                    if (value := element.interval(index)) is None:
+                        return None
+                    place += stride * value[0]
+                elif block is not None:
+                    place += stride * places.get(block, 0)
+        return place
+
+    last = [extent - 1 for extent in axes.extents]
+    start, end = at({}), at(dict(zip(axes.blocks, last, strict=True)))
+    if start is None or end is None:
+        return None
+    steps, uneven = [], {}
+    for axis, (block, far) in enumerate(zip(axes.blocks, last, strict=True)):
+        # One step, two, four, ..., and all.
+        counts = [*(1 << n for n in range(far.bit_length())), far]
+        moves = []
+        for count in counts:
+            if (there := at({block: count})) is None:
+                return None
+            moves.append(there - start)
+        # (``i.index // 10`` alone moves by a tenth.)
+        steps.append(moves[0] or max(moves, key=abs) / max(far, 1))
+        if any(
+            move != count * moves[0] for count, move in zip(counts, moves, strict=True)
+        ):
+            uneven[axis] = math.gcd(*moves)
+        end -= moves[-1]
+    return (start, steps, uneven) if end == start else None
+
+
+def _is_subscript_of_index(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is ``i.index[:, None]``, which is traced as a load as well."""
+    return node.target is language_load and is_tile_index_load(node)
+
+
+def _accesses(
+    env: CompileEnvironment, device_ir: DeviceIR, axes: _Axes
+) -> list[_Access] | None:
     """The loads and stores of a kernel, or None where one takes a part of an axis or finds
     its address in memory."""
     from ...device_ir import MEMORY_OP_FACT_META
 
     found = {}
+    masked = {}
     tiles = len(axes.blocks) - len(axes.whole)
     # (Whole slices of one length are one axis.)
     whole = dict(zip(axes.extents[tiles:], axes.blocks[tiles:], strict=True))
     for node, number in _expressions(device_ir).items():
         ops: tuple[MemoryOpFact, ...] = node.meta.get(MEMORY_OP_FACT_META, ())
-        for op in ops:
+        for op in () if _is_subscript_of_index(node) else ops:
             if op.dtype is None or op.loaded_index_block_ids:
                 return None
             strides = dict.fromkeys(axes.blocks, 0)
-            dims = []
-            for block, stride, scale, extent in zip(
+            dims, indexes, computed = [], [], False
+            for (_dim, index), block, stride, scale, extent in zip(
+                fact_subscripts(op.ndim, cast("Sequence[object]", node.args[1])),
                 op.subscript_block_ids,
                 op.subscript_strides,
                 op.subscript_index_scales,
@@ -200,15 +308,42 @@ def _accesses(device_ir: DeviceIR, axes: _Axes) -> list[_Access] | None:
                 if block in strides:
                     strides[block] += stride * scale
                 elif extent != 1:
-                    return None
+                    # (A number that the call gives may be any.)
+                    if node_tensor(index) is None:
+                        return None
+                    computed = True
                 dims.append((block, extent))
+                indexes.append((index, block, stride))
+            path = (
+                _path(env, device_ir, axes, indexes)
+                if computed
+                else (0, [*map(float, strides.values())], {})
+            )
+            if path is None:
+                return None
+            first, steps, uneven = path
+            # (A plain number among the indexes has no entry.)
+            shaped = op.ndim == len(dims) and dims == [
+                *zip(axes.blocks, axes.extents, strict=True)
+            ]
+            in_rows = op.ndim == 1 or all(
+                node_tensor(index) is None for index, *_ in indexes[-1:]
+            )
             found[number] = _Access(
                 op.dtype.itemsize,
-                tuple(strides.values()),
-                # (A plain number among the indexes has no entry.)
-                op.ndim == len(dims)
-                and dims == [*zip(axes.blocks, axes.extents, strict=True)],
+                tuple(steps),
+                in_rows if computed else shaped,
+                first,
+                uneven,
+                computed,
             )
+            if op.kind == "load" and len(node.args) > 2 and node.args[2] is not None:
+                masked[number] = in_rows
+    # Masks count beside computed places, as in the parts of a ``torch.cat``.  (Elsewhere
+    # this made 77 of 234 kernels faster by over 5%, and 28 slower.)
+    if any(access.guarded for access in found.values()):
+        for number, in_rows in masked.items():
+            found[number] = replace(found[number], fits_loop=in_rows, guarded=True)
     return list(found.values())
 
 
@@ -285,6 +420,10 @@ def _launch(spec: ConfigSpec, config: Config, axes: _Axes) -> _Launch:
         tuple(packets),
         cast("int", config.config.get("cute_lane_unroll") or 1),
         tuple(lanes),
+        next(
+            (walk[0] for walk, _n, each, _step in reversed(split) if each > 1),
+            order[-1],
+        ),
         tuple(
             (axis, math.prod(extents[faster] for faster in walks[0][:at]))
             for at, axis in enumerate(walks[0])
@@ -302,22 +441,28 @@ def _loads(launch: _Launch, access: _Access) -> tuple[float, int]:
     fits = access.fits_loop and flat == tuple(sorted(flat))
     # (no gaps between the rows)
     dense = (
-        bool(flat) and fits and all(access.strides[axis] == step for axis, step in flat)
+        bool(flat)
+        and fits
+        and not access.guarded
+        and all(access.strides[axis] == step for axis, step in flat)
     )
     for axis, width in enumerate(launch.widths):
         whole = min(PACKET_BYTES, width * access.size)
         if (
             width > 1
             and access.strides[axis] == 1
+            and axis not in access.uneven
+            and (axis == launch.inner or not access.guarded)
             # Where the tensor has gaps, a flattened tile finds the row of each packet, if
             # the rows of the loop have whole ones.
             and (not flat or dense or (fits and flat[-2][1] % width == 0))
             # Rows that start inside a packet are read by elements, except by a flat offset
             # into a tensor without gaps.
+            and access.first * access.size % whole == 0
             and (
                 dense
                 or all(
-                    stride * access.size % whole == 0
+                    access.uneven.get(other, stride) * access.size % whole == 0
                     for other, stride in enumerate(access.strides)
                     if other != axis
                 )
@@ -339,7 +484,8 @@ def _lines(launch: _Launch, access: _Access) -> float:
     times, packet = _loads(launch, access)
     lines = set()
     for lane in launch.lanes:
-        start = access.size * sum(map(operator.mul, lane, access.strides))
+        place = access.first + sum(map(operator.mul, lane, access.strides))
+        start = access.size * place
         lines |= {
             start // _CACHE_LINE,
             (start + packet * access.size - 1) // _CACHE_LINE,
@@ -387,16 +533,27 @@ def unsearched_pointwise_default(
     axes = _axes(env)
     if axes is None or math.prod(axes.extents) < POINTWISE_DEFAULT_ELEMENTS:
         return None
-    accesses = _accesses(device_ir, axes)
+    accesses = _accesses(env, device_ir, axes)
     if accesses is None:
+        return None
+    computed = any(access.guarded for access in accesses)
+    if len(accesses) > _MOST_ACCESSES and (
+        computed
+        or divides_an_index(device_ir)
+        or any(map(_is_subscript_of_index, _expressions(device_ir)))
+    ):
         return None
     reference = spec.autotune_reference_config().config
     configs = [spec.default_config()]
     for seed in spec.compiler_seed_configs:
         with contextlib.suppress(InvalidConfig):
             configs.append(spec.normalized_config({**reference, **seed.config}))
+    modelled = _MODELLED
+    if computed:
+        # (Any form of the guard, a branch or a predicate, costs the model nothing.)
+        modelled |= {"cute_guarded_lanes"}
     known = [
-        all(key in _MODELLED or reference.get(key) == value for key, value in given)
+        all(key in modelled or reference.get(key) == value for key, value in given)
         for given in (config.config.items() for config in configs)
     ]
     if not known[0]:
@@ -441,9 +598,10 @@ def starts_over_all_axes(
         with outside_the_kernel(), kernel.env:
             axes = _axes(kernel.env)
             assert kernel.host_function is not None
+            device_ir = kernel.host_function.device_ir
             if (
                 axes is None
-                or (accesses := _accesses(kernel.host_function.device_ir, axes)) is None
+                or (accesses := _accesses(kernel.env, device_ir, axes)) is None
             ):
                 return False
             times.append(

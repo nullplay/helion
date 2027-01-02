@@ -86,6 +86,7 @@ from ...emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
 from ...emitters.lane_packets import _CUTE_VECTOR_MAX_BYTES
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from ...emitters.lane_packets import _FLAT_GATHER_SINK_MAX_BYTES
+from ...flat_gather_lane import IndexBounds
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import _tile_index_block
 from ...flat_gather_lane import row_is_multiple_of
@@ -17805,7 +17806,11 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
 
     @staticmethod
     def tiles_are_free(
-        env: CompileEnvironment, device_ir: DeviceIR, *, turned: bool = False
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        *,
+        turned: bool = False,
+        divided: bool = False,
     ) -> bool:
         """Whether a kernel that nobody tunes may run with a seed.  A search compares the
         results of each seed with those of the reference config; without one nothing does.
@@ -17815,7 +17820,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
           Nor is it ``x[t] + (t.block_size > 64)``, of which the trace keeps the 0 of its
           own tile and no operation (``CuteEnvState.tiles_held_by_tracing``).
         - It divides no index (``divides_an_index``), which a loop over the elements of a
-          thread gets wrong below zero.
+          thread gets wrong below zero.  With ``divided`` it may, from zero on.
         - No element of the tile reads or writes what another one writes: in
           ``x[i, j] = x[i, j] + x[0, j]`` a tile of all rows loads the first one before it
           stores it, and a tile of one row may load it after.
@@ -17836,7 +17841,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         with contextlib.nullcontext() if env.has_current() else env, host:
             return (
                 same_in_any_tile(env, device_ir, host, turned=turned)
-                and not divides_an_index(device_ir)
+                and not divides_an_index(
+                    device_ir,
+                    IndexBounds(env, device_ir.noncanonical_task_origin_block_ids)
+                    if divided
+                    else None,
+                )
                 and not lanes_may_meet(env, device_ir, grid)
                 and addresses_are_traced(env, device_ir, views=True)
                 and accesses_traced_tensors(device_ir)
@@ -17928,7 +17938,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             env, device_ir, seeds[0]
         )
         state.pointwise_tiles_are_free = tile_is_modelled(env) and (
-            free or cls.tiles_are_free(env, device_ir, turned=True)
+            free or cls.tiles_are_free(env, device_ir, turned=True, divided=True)
         )
         return seeds
 
