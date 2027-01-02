@@ -33,7 +33,7 @@ from ...language.atomic_ops import atomic_xor
 from ..ast_extension import _STATEMENT_LIST_FIELDS
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
-from ..ast_read_writes import HELION_ATOMIC_ADD_VALUE_LANES_ATTR
+from ..ast_read_writes import HELION_ATOMIC_OWN_LANES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_THREAD_AXES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
@@ -529,8 +529,8 @@ def _cute_atomic_predicates(
     )
     setattr(
         atomic_expr,
-        HELION_ATOMIC_ADD_VALUE_LANES_ATTR,
-        _cute_added_value_lane_vars(state),
+        HELION_ATOMIC_OWN_LANES_ATTR,
+        _cute_own_lane_vars(state, indexed_block_ids or ()),
     )
     from .emitters.memory_access import numeric_index_bound
 
@@ -1917,28 +1917,48 @@ def _cute_uniform_lane_vars(
     )
 
 
-def _cute_added_value_lane_vars(state: CodegenState) -> frozenset[str]:
-    """The lane loops (by lane variable) whose tile axis the update value of
-    an ``hl.atomic_add`` spans (``_cute_atomic_value_tile_blocks``); none
-    for any other atomic.
+#: The atomics that change nothing when they run again with the same values.
+_REPEATABLE_ATOMICS = (
+    atomic_and,
+    atomic_cas,
+    atomic_max,
+    atomic_min,
+    atomic_or,
+    atomic_xchg,
+)
 
-    The program adds the value once for every element of such an axis, so
-    the add runs in every lane of the loop.  Recorded on the atomic call for
-    the reduction hoist (``cute/hoist_warp_reduce.py``), which refuses such
-    an add where a reduction left in the loop gives it one lane's partial
-    for the tile's value, and where the hoisted reductions would leave it to
-    run once for all lanes.  A value that does not span the axis is not
-    recorded: the partial sum of a lane-split scalar matmul
-    (``_cute_per_lane_atomic_lane_vars``) is added once a K lane, and the
-    lanes' sums add up to the contraction.
+
+def _cute_own_lane_vars(
+    state: CodegenState, indexed_block_ids: Collection[int]
+) -> frozenset[str]:
+    """The lane loops (by lane variable) in every lane of which the atomic has
+    to run: those whose tile axis its update value spans
+    (``_cute_atomic_value_tile_blocks``), or its index (``indexed_block_ids``).
+
+    The program runs it once for every element of such an axis.  Recorded on
+    the atomic call for the reduction hoist (``cute/hoist_warp_reduce.py``),
+    which refuses it where a reduction left in the loop gives it one lane's
+    partial for the tile's value, and where the hoisted reductions would leave
+    it to run once for all lanes: in
+
+        top = v.amax(-1)
+        hl.atomic_add(count, [top.to(torch.int32)[:, None].expand_as(v)], 1.0)
+
+    the call names nothing of a lane, and behind the hoisted maximum of eight
+    lanes ``count`` got an eighth.  None for an atomic that may run once for
+    all of them: a maximum, say, whose result nothing reads.  An axis that
+    neither spans is not recorded: the partial sum of a lane-split scalar
+    matmul (``_cute_per_lane_atomic_lane_vars``) is added once a K lane, and
+    the lanes' sums add up to the contraction.
     """
-    if state.fx_node is None or state.fx_node.target is not atomic_add:
+    node = state.fx_node
+    if node is None or (node.target in _REPEATABLE_ATOMICS and not node.users):
         return frozenset()
-    value_blocks = _cute_atomic_value_tile_blocks(state)
+    blocks = _cute_atomic_value_tile_blocks(state).union(indexed_block_ids)
     return frozenset(
         lane_var
         for lane_var, block_ids in _cute_lane_loop_blocks(state).items()
-        if block_ids & value_blocks
+        if block_ids & blocks
     )
 
 
@@ -2506,8 +2526,8 @@ def _codegen_tensor_index_loop_common_cute(
     )
     setattr(
         atomic_expr,
-        HELION_ATOMIC_ADD_VALUE_LANES_ATTR,
-        _cute_added_value_lane_vars(state),
+        HELION_ATOMIC_OWN_LANES_ATTR,
+        _cute_own_lane_vars(state, covered_block_ids),
     )
     leader_axes = _cute_unindexed_leader_axes(state, covered_block_ids, atomic_expr)
     _cute_refuse_packed_leader(state, leader_axes)

@@ -1112,7 +1112,9 @@ def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
         rename_groups=s.ctx.rename_groups,
         unfoldable_vec_lanes=s.fn.cute_state.lanes.unfoldable_vec_lanes,
         tensors=KernelTensors(
-            s.ctx.tensor_arg_names, frozenset(s.ctx.proven_disjoint_tensor_pairs)
+            s.ctx.tensor_arg_names,
+            frozenset(s.ctx.proven_disjoint_tensor_pairs),
+            s.fn.proven_tensor_stride_values(),
         ),
         own_block_sites=s.fn.cute_state.lanes.lane_fold_site_identities,
         memory=_lane_memory_facts(s),

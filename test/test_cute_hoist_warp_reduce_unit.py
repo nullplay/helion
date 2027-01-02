@@ -26,6 +26,8 @@ run the pass directly on parsed ASTs — no CUDA.
 from __future__ import annotations
 
 import ast
+import itertools
+import re
 import textwrap
 
 import pytest
@@ -49,6 +51,7 @@ def _run(
     input_dtypes: dict[str, str | None] | None = None,
     tensors: KernelTensors | None = None,
     memory: MemoryFacts | None = None,
+    rename_groups: dict[str, str] | None = None,
 ) -> str:
     body = hoist_warp_reduce_from_vloop(
         ast.parse(textwrap.dedent(src)).body,
@@ -56,6 +59,7 @@ def _run(
         reduce_input_dtypes=input_dtypes,
         tensors=tensors,
         memory=memory,
+        rename_groups=rename_groups,
     )
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
@@ -75,6 +79,195 @@ def test_the_fold_loops_hold_no_statement_in_common() -> None:
     ]
     first, second = ({id(stmt) for stmt in loop.body} for loop in loops)
     assert first and second and first.isdisjoint(second)
+
+
+def _at(tensor: str) -> str:
+    """The address of the lane's element in ``tensor``."""
+    return f"({tensor}.iterator + base + vec_lane_1 * {tensor}.layout.stride[0])"
+
+
+_V = f"v = cutlass.Float32({_at('x')}.load())"
+_W = f"w = cutlass.Float32({_at('y')}.load())"
+_STORE = f"{_at('out')}.store(cutlass.Float32(v))"
+_SUM = "s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))"
+_MAX = "m = cutlass.Float32(cute.arch.warp_reduction_max({}, threads_in_group=32))"
+_TENSORS = frozenset({"x", "y", "out"})
+_PAIRS = frozenset(frozenset(p) for p in itertools.combinations(sorted(_TENSORS), 2))
+
+
+def _beside_a_store(
+    *lines: str,
+    checked: bool = True,
+    written: str = "out",
+    renamed: dict[str, str] | None = None,
+    **strides: int,
+) -> str:
+    """What a lane loop of ``lines`` becomes.  The elements of two lanes lie ``strides``
+    apart in each tensor, 64 if it is not given and unknown if it is 0.  ``checked``:
+    whether every call passes tensors that share no memory, as the binding has found."""
+    steps = {name: strides.get(name, 64) for name in _TENSORS}
+    src = "for vec_lane_1 in cutlass.range_constexpr(4):\n" + "".join(
+        f"    {line}\n" for line in lines
+    )
+    return _run(
+        src,
+        input_dtypes=dict.fromkeys(("v", "w", "u", "old"), "cutlass.Float32"),
+        rename_groups=renamed,
+        tensors=KernelTensors(
+            _TENSORS, _PAIRS, {(t, 0): step for t, step in steps.items() if step}
+        ),
+        memory=MemoryFacts(
+            _TENSORS,
+            _PAIRS if checked else (),
+            written=frozenset({written}),
+            rows_apart=frozenset({written}),
+        ),
+    )
+
+
+def _loops(code: str) -> list[str]:
+    """Of each lane loop of ``code``, in order: the tensors it loads from (``x``), stores to
+    (``out=``) and has atomics for (``x+``), and its accumulators (``acc_0``)."""
+    marks = {"atomic_add(": "+", ".store(": "=", ".load()": ""}
+    loops = []
+    for loop in ast.parse(code).body:
+        if isinstance(loop, ast.For):
+            steps = []
+            for line in map(ast.unparse, loop.body):
+                if fold := re.match(r"_helion_vfold_(acc_\d+) = ", line):
+                    steps.append(fold.group(1))
+                elif tensor := re.search(r"(\w+)\.iterator", line):
+                    mark = next(mark for call, mark in marks.items() if call in line)
+                    steps.append(tensor.group(1) + mark)
+            loops.append(" ".join(steps))
+    return loops
+
+
+class TestOneFoldLoop(TestCase):
+    """Reductions beside a store of the lanes (``_reduces_of_the_first_loop``)."""
+
+    def test_the_first_loop_folds_them_all(self) -> None:
+        code = _beside_a_store(
+            _V, "w = v * v", _STORE.replace("(v)", "(w)"), _SUM, _MAX.format("w")
+        )
+        expected = f"""
+        _helion_vfold_acc_0 = cutlass.Float32(0)
+        _helion_vfold_acc_1 = cutlass.Float32(float('-inf'))
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            {_V}
+            _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32({_at("x")}.load())
+            w = v * v
+            _helion_vfold_acc_1 = cute.arch.fmax(_helion_vfold_acc_1, cutlass.Float32(v * v), nan=True)
+            {_at("out")}.store(cutlass.Float32(w))
+        {_SUM.replace("(v,", "(_helion_vfold_acc_0,")}
+        {_MAX.format("_helion_vfold_acc_1")}
+        """
+        self.assertEqual(code, ast.unparse(ast.parse(textwrap.dedent(expected))))
+
+    def test_a_loop_of_its_own_where_the_lanes_could_have_packets(self) -> None:
+        lines = _V, _W, _STORE, _SUM, _MAX.format("w")
+        one = ["x acc_0 y acc_1 out="]
+        two = ["x acc_0 out=", "y acc_1"]
+        for strides, loops in (
+            ({}, one),
+            # The store alone keeps the first loop from packets, or the load does.
+            ({"x": 1}, one),
+            ({"out": 1}, one),
+            # It can have them: one tensor strided in there would cost it those.
+            ({"x": 1, "out": 1}, two),
+            ({"x": 2, "out": -1}, two),
+            # The second reduction's own tensor can.
+            ({"y": 1}, two),
+            # Nobody knows.
+            ({"y": 0}, two),
+            ({"x": 0, "out": 0}, two),
+        ):
+            self.assertEqual(_loops(_beside_a_store(*lines, **strides)), loops, strides)
+        # What it loads from the first one's tensor is there already.
+        lines = _V, _STORE, _SUM, _MAX.format("v")
+        for strides, loops in (
+            ({"x": 1}, ["x acc_0 acc_1 out="]),
+            ({"x": 1, "out": 1}, ["x acc_0 out=", "x acc_1"]),
+        ):
+            self.assertEqual(_loops(_beside_a_store(*lines, **strides)), loops, strides)
+
+    def test_what_needs_another_reductions_result_has_a_loop_of_its_own(self) -> None:
+        less = "u = v - s", _MAX.format("u").replace("m = ", "n = ")
+        self.assertEqual(
+            _loops(_beside_a_store(_V, _STORE, _SUM, _MAX.format("v"), *less)),
+            ["x acc_0 acc_1 out=", "x acc_2"],
+        )
+        self.assertEqual(
+            _loops(_beside_a_store(_V, _STORE, _SUM, *less, _MAX.format("v"))),
+            ["x acc_0 acc_2 out=", "x acc_1"],
+        )
+
+    def test_what_may_run_ahead_of_the_first_reduction(self) -> None:
+        """Register work may: the mask of a maximum, say.  A load keeps its place, and its
+        reduction a loop of its own; so does one behind a store, as a call can pass one
+        tensor for the two."""
+        masked = "u = cutlass.Float32(w) if mask else cutlass.Float32(float('-inf'))"
+        most = _MAX.format("u")
+        for checked in (True, False):
+            for lines, loops in (
+                ((_V, _W, _STORE, _SUM, masked, most), ["x acc_0 y out= acc_1"]),
+                ((_V, _W, _STORE, _SUM, _MAX.format("w")), ["x acc_0 y acc_1 out="]),
+                ((_V, _STORE, _SUM, _W, _MAX.format("w")), ["x acc_0 out=", "y acc_1"]),
+                ((_V, _STORE, _W, _SUM, _MAX.format("w")), ["x acc_0 out=", "y acc_1"]),
+            ):
+                code = _beside_a_store(*lines, checked=checked)
+                self.assertEqual(_loops(code), loops)
+        # What is the same in every lane goes ahead of the loop that reads it.
+        scaled = "k = base * 2", masked.replace("(w)", "(w * k)"), most
+        code = _beside_a_store(_V, _W, _STORE, _SUM, *scaled)
+        self.assertEqual(_loops(code), ["x acc_0 y out= acc_1"])
+        self.assertTrue(code.startswith("k = base * 2"))
+        # Not if it binds what a statement ahead of it reads or binds, or reads what one
+        # that it passes binds: here ``k``, by its name behind the final rename.
+        for passed, moved in (
+            ("k = u", masked),
+            ("u = s * 2", masked),
+            ("n = s * 2", masked.replace("(w)", "(w * k)")),
+        ):
+            code = _beside_a_store(
+                _V, _W, _STORE, _SUM, passed, moved, most, renamed={"n": "k"}
+            )
+            self.assertEqual(_loops(code), ["x acc_0 out=", "y acc_1"], passed)
+
+    def test_loops_that_stay(self) -> None:
+        """A barrier, a store that runs behind all reductions, and none of the lanes."""
+        for lines, loops in (
+            (
+                (_V, _W, _STORE, "cute.arch.sync_threads()", _SUM, _MAX.format("w")),
+                ["x acc_0 out=", "y acc_1"],
+            ),
+            (
+                (_V, _SUM, _MAX.format("v"), _STORE),
+                ["x acc_0", "x acc_1", "x out="],
+            ),
+            ((_V, _SUM, _MAX.format("v")), ["x acc_0", "x acc_1"]),
+        ):
+            self.assertEqual(_loops(_beside_a_store(*lines)), loops)
+
+    def test_an_atomic_runs_once_for_two_reductions(self) -> None:
+        atomic = (
+            "old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, "
+            "val=one, sem='relaxed')"
+        )
+        for lines, loops in (
+            ((atomic, _SUM.replace("(v,", "(old,"), _MAX.format("old")), None),
+            (
+                (_V, atomic, _SUM.replace("(v,", "(old,"), _MAX.format("v")),
+                ["x acc_1 x+ acc_0"],
+            ),
+            (
+                (atomic, _V, _SUM, _MAX.format("old")),
+                ["x+ acc_1 x acc_0"],
+            ),
+        ):
+            code = _beside_a_store(*lines, written="x")
+            self.assertEqual(code.count("atomic_add("), 1)
+            self.assertEqual(_loops(code), loops or ["x+ acc_0 acc_1"])
 
 
 class TestHoistWarpReduceRunningSum(TestCase):

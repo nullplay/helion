@@ -57,6 +57,10 @@ first: the trailing loop asks that every per-lane statement ahead of the
 first reduce be register work that a reduction reads, and every one
 between two reduces register work that a reduction or a trailing
 statement reads (``_trailing_vloop_keeps_the_body``).
+
+Where the first fold loop stores to memory, it also folds the later reduces
+that it can (``_reduces_of_the_first_loop``): a loop of their own would load
+the same elements again behind the store.
 """
 
 from __future__ import annotations
@@ -70,7 +74,7 @@ from typing import cast
 
 from ... import exc
 from ..ast_extension import statement_from_string
-from ..ast_read_writes import HELION_ATOMIC_ADD_VALUE_LANES_ATTR
+from ..ast_read_writes import HELION_ATOMIC_OWN_LANES_ATTR
 from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ..ast_read_writes import binding_field
 from ..ast_read_writes import binding_targets
@@ -101,7 +105,11 @@ from .lane_memory_order import MemoryFacts
 from .lane_memory_order import stores_by_lane_list
 from .lane_statements import emitted_forms_only
 from .packet_access import is_store_call
+from .packet_access import match_packet_access
 from .packet_access import store_pointer
+from .persistent_branch_vec import _expand
+from .persistent_branch_vec import _memory_definition_snapshots
+from .persistent_branch_vec import _pointer_integer_affine_form
 from .reduce_call import CLUSTER_REDUCES
 from .reduce_call import LANE_FOLD_REDUCES
 from .reduce_call import direct_reduction_op
@@ -658,12 +666,12 @@ def _stores_a_partial(
     takes no packet store gets (a view of column stride 2, a store under
     the mask of dynamic shapes), and the element an atomic adds to
     (``hl.atomic_add(out, [tile_m, tile_n], total[:, None].expand_as(v))``).
-    So is an ``hl.atomic_add`` whose update value spans the loop's tile
-    axis (``_adds_for_each_element``), wherever it goes, in a loop that
-    holds a reduction over its own block (``_added_lane``, by
-    ``own_block_sites``): the program adds the value once for every
-    element of the tile, and each lane's adds would take that lane's
-    partial (``hl.atomic_add(count, [0], v - total[:, None])``,
+    So is an atomic whose update value or index spans the loop's tile axis
+    (``_runs_for_each_element``), wherever it goes, in a loop that holds a
+    reduction over its own block (``_lane_of_atomics``, by
+    ``own_block_sites``): the program runs it once for every element of
+    the tile, and each lane's would take that lane's partial
+    (``hl.atomic_add(count, [0], v - total[:, None])``,
     ``hl.atomic_add(count, [0], top[:, None].expand_as(v))``).
     A store at an address that is the same in every lane (a row output
     written inside the sweep, ``row[tile_m] = top``) is no lane's entry:
@@ -816,7 +824,7 @@ def _stores_a_partial(
             changed |= changed_by(stmt)
         return behind[::-1]
 
-    lane = _added_lane(vloop, own_block_sites or {})
+    lane = _lane_of_atomics(vloop, own_block_sites or {})
     running = final(running_sums)
 
     def value_reads(node: ast.AST, reduced: bool = True) -> set[str]:
@@ -991,10 +999,10 @@ def _stores_a_partial(
                             f"lane ({ast.unparse(stmt)})"
                         )
                 if lane is not None and any(
-                    _adds_for_each_element(node, lane) for node in own
+                    _runs_for_each_element(node, lane) for node in own
                 ):
                     return (
-                        "an atomic adds a value computed from one V lane's "
+                        "an atomic takes a value computed from one V lane's "
                         f"partial for each element of the lane ({ast.unparse(stmt)})"
                     )
                 partials |= written | stored
@@ -1332,10 +1340,10 @@ def _try_hoist_one_vloop(
     input from: the loop keeps its reduces.  It keeps them too where they
     would all hoist and a statement that reads no value of a lane appends
     to a list (``_appends_to_a_list``: a lane of a packet store whose value
-    is the same in every lane) or adds a value for each element of the lane
-    (``_adds_for_each_element``: an ``hl.atomic_add`` of a value that is the
-    same in every lane, in a loop that holds a reduction over its own
-    block, ``_added_lane`` by ``own_block_sites``), which the hoisted form
+    is the same in every lane) or is an atomic for each element of the lane
+    (``_runs_for_each_element``: an ``hl.atomic_add`` whose value and index
+    are the same in every lane, in a loop that holds a reduction over its own
+    block, ``_lane_of_atomics`` by ``own_block_sites``), which the hoisted form
     would run once for all lanes; a vector lane loop is refused for it as
     well.  So it is where a reduce reads what an atomic of the lane returns,
     or assembly that is not pure, and the fold loops of two reduces would
@@ -1568,6 +1576,18 @@ def _try_hoist_one_vloop(
         keeps_statement = True
         trailing_members = []
 
+    joined = (
+        _reduces_of_the_first_loop(
+            body,
+            closures,
+            reduce_stmt_indices,
+            v_dependent - reduce_stmt_indices - set(trailing_members),
+            vec_lane_var,
+            tensors.strides,
+        )
+        if tensors is not None and vec_lane_var is not None
+        else set()
+    )
     # ---- COMMIT PHASE: build new statements. ----
     # A loop that a statement keeps (``keeps_statement``) is taken through
     # it all the same: the end has to know whether its reduces would hoist.
@@ -1631,6 +1651,16 @@ def _try_hoist_one_vloop(
     # a ``b`` it had not defined yet.
     side_closure = _compute_dependency_closure(body, set(side)) if side else set()
     v_loop_members[0] |= (side_closure & v_dependent) - reduce_stmt_indices_in_body
+    in_first = {
+        number
+        for number in joined
+        if _may_run_ahead(
+            body, closures[number], reduce_validate[0][0], rename_groups or {}, facts
+        )
+    }
+    for number in in_first:
+        v_loop_members[0] |= v_loop_members[number]
+        v_loop_members[number] = set()
     barriers_inside, closed = _barriers_of_the_lanes(
         body, v_loop_members, [idx for idx, _op, _name in reduce_validate], facts
     )
@@ -1641,8 +1671,13 @@ def _try_hoist_one_vloop(
     # the last reduce idx < stmt_idx (or before all reduces if none).  We
     # mark each scalar stmt with a "phase" number: 0 = before first reduce,
     # k = after reduce (k-1).
+    # (What a reduce of the first loop needs runs ahead of that loop.)
+    ahead = set().union(*(closures[number] for number in in_first))
+
     def scalar_phase(i: int) -> int:
         phase = 0
+        if i in ahead:
+            return phase
         for r_idx, _l, _o, _n, _c, _s in reduce_info_copy:
             if r_idx < i:
                 phase += 1
@@ -1680,14 +1715,16 @@ def _try_hoist_one_vloop(
     for j in sorted(phase_scalars.get(0, [])):
         new_stmts.append(body_copy[j])
 
-    for reduce_pos, (
-        idx,
-        _lhs,
-        op,
-        input_name,
-        call_node,
-        reduce_stmt,
-    ) in enumerate(reduce_info_copy):
+    # Of each fold loop, what initializes its accumulators and, by the statement that binds
+    # a reduce's input, what adds a lane's value to one.  Of each reduce, what it reads
+    # then, and the dtype.
+    starts: list[list[ast.stmt]] = [[] for _ in reduce_info_copy]
+    added: list[dict[int, list[ast.stmt]]] = [{} for _ in reduce_info_copy]
+    reduced: list[tuple[str, str | None]] = []
+    for reduce_pos, (idx, _lhs, op, input_name, call_node, _stmt) in enumerate(
+        reduce_info_copy
+    ):
+        loop = 0 if reduce_pos in in_first else reduce_pos
         # Find input def idx in body_copy.
         input_def_idx = -1
         for j in range(idx - 1, -1, -1):
@@ -1738,87 +1775,84 @@ def _try_hoist_one_vloop(
         input_is_running_sum = input_name in running_sums
         if not input_is_running_sum and input_name in names_read(input_def):
             return None  # case (c): loop-carried but not a known running sum
-        input_is_loop_carried = input_is_running_sum
-
-        vloop_body: list[ast.stmt] = []
-        v_members = sorted(v_loop_members[reduce_pos])
-        acc_dtype: str | None = None
-        reduce_input = input_name
-        if input_is_loop_carried:
-            acc_name = input_name
-            for j in v_members:
-                vloop_body.append(body_copy[j])
-        else:
-            # The accumulator takes the dtype the reduce combines in.  A
-            # reduce that does not say which keeps its loop: an accumulator
-            # of another dtype would round every lane's value to it.
-            acc_dtype = fold_dtype
-            if acc_dtype is None or carrier is None:
-                return None
-            identity = _fold_identity(op, acc_dtype)
-            acc_name = f"_helion_vfold_acc_{acc_name_counter[0]}"
-            acc_name_counter[0] += 1
-            acc_init_expr = f"{carrier}({identity})"
-            new_stmts.append(statement_from_string(f"{acc_name} = {acc_init_expr}"))
-            reduce_input = (
-                acc_name if carrier == acc_dtype else f"{acc_dtype}({acc_name})"
+        if input_is_running_sum:
+            reduced.append((input_name, None))
+            continue
+        # The accumulator takes the dtype the reduce combines in.  A
+        # reduce that does not say which keeps its loop: an accumulator
+        # of another dtype would round every lane's value to it.
+        acc_dtype = fold_dtype
+        if acc_dtype is None or carrier is None:
+            return None
+        identity = _fold_identity(op, acc_dtype)
+        acc_name = f"_helion_vfold_acc_{acc_name_counter[0]}"
+        acc_name_counter[0] += 1
+        starts[loop].append(
+            statement_from_string(f"{acc_name} = {carrier}({identity})")
+        )
+        reduced.append(
+            (
+                acc_name if carrier == acc_dtype else f"{acc_dtype}({acc_name})",
+                acc_dtype,
             )
+        )
+        # Behind the input's definition the lane's value joins the
+        # accumulator: that definition converted to the acc dtype, any
+        # conversion it holds included (a narrower one rounds the value the
+        # loop reduced).
+        input_rhs = input_def_rhs
+        if _writes_and_accesses(input_def, facts)[0]:
+            # ``old = cute.arch.atomic_add(...)``, or the result of
+            # assembly with an effect: written out once more it would
+            # run twice.
+            input_rhs = ast.Name(id=input_name, ctx=ast.Load())
+        promoted_rhs = _rewrite_cast_wrapper(input_rhs, acc_dtype)
+        if carrier != acc_dtype:
+            promoted_rhs = _rewrite_cast_wrapper(promoted_rhs, carrier)
+        combine_expr = combine_template.format(a=acc_name, b=ast.unparse(promoted_rhs))
+        added[loop].setdefault(input_def_idx, []).append(
+            statement_from_string(f"{acc_name} = {combine_expr}")
+        )
 
-            # V-loop body: all V-dep stmts in this reduce's closure, in
-            # original order.  When we hit input_def_idx, also emit acc
-            # combine after it: the input's definition converted to the acc
-            # dtype, any conversion it holds included (a narrower one rounds
-            # the value the loop reduced).  Keep the
+    for reduce_pos, (*_, call_node, reduce_stmt) in enumerate(reduce_info_copy):
+        if reduce_pos not in in_first:
+            new_stmts += starts[reduce_pos]
+            # V-loop body: all V-dep stmts in the closures of this loop's
+            # reduces, in original order.  Keep the
             # original input def stmt — it may be read by later V-loop stmts
             # (the dependency closure can include paths through it), and the
             # CuTe DSL will DCE it if unused.
-            for j in v_members:
-                vloop_body.append(body_copy[j])
-                if j == input_def_idx:
-                    input_rhs = _assignment_rhs(body_copy[j])
-                    assert input_rhs is not None
-                    if _writes_and_accesses(body_copy[j], facts)[0]:
-                        # ``old = cute.arch.atomic_add(...)``, or the result of
-                        # assembly with an effect: written out once more it would
-                        # run twice.
-                        input_rhs = ast.Name(id=input_name, ctx=ast.Load())
-                    promoted_rhs = _rewrite_cast_wrapper(input_rhs, acc_dtype)
-                    if carrier != acc_dtype:
-                        promoted_rhs = _rewrite_cast_wrapper(promoted_rhs, carrier)
-                    rhs_text = ast.unparse(promoted_rhs)
-                    combine_expr = combine_template.format(a=acc_name, b=rhs_text)
-                    vloop_body.append(
-                        statement_from_string(f"{acc_name} = {combine_expr}")
-                    )
-
-        target_text = ast.unparse(vloop.target)
-        iter_text = ast.unparse(vloop.iter)
-        new_vloop_template = ast.parse(
-            f"for {target_text} in {iter_text}:\n    pass"
-        ).body[0]
-        assert isinstance(new_vloop_template, ast.For)
-        # Each loop has copies of its own: the passes behind this one rewrite statements in
-        # place.  With the same objects in two loops ``merge_literal_offset_loads`` made
-        #     for vec_lane_1 in cutlass.range_constexpr(4):
-        #         _helion_literal_vec_1 = cute.arch.load(x.iterator + ... + indices_1 * ...)
-        #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
-        #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
-        #         _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load + load_1)
-        #     for vec_lane_1 in cutlass.range_constexpr(4):
-        #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
-        #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
-        #         _helion_vfold_acc_1 = cute.arch.fmax(_helion_vfold_acc_1, ...)
-        # and every lane of the second one got the elements of lane 3.
-        new_vloop_template.body = [deep_clone(stmt) for stmt in vloop_body]
-        ast.copy_location(new_vloop_template, vloop)
-        ast.fix_missing_locations(new_vloop_template)
-        new_stmts.append(new_vloop_template)
-        if reduce_pos in closed:
-            new_stmts.append(statement_from_string("cute.arch.sync_threads()"))
+            vloop_body: list[ast.stmt] = []
+            for j in sorted(v_loop_members[reduce_pos]):
+                vloop_body += [body_copy[j], *added[reduce_pos].get(j, ())]
+            target_text = ast.unparse(vloop.target)
+            iter_text = ast.unparse(vloop.iter)
+            new_vloop_template = ast.parse(
+                f"for {target_text} in {iter_text}:\n    pass"
+            ).body[0]
+            assert isinstance(new_vloop_template, ast.For)
+            # Each loop has copies of its own: the passes behind this one rewrite statements in
+            # place.  With the same objects in two loops ``merge_literal_offset_loads`` made
+            #     for vec_lane_1 in cutlass.range_constexpr(4):
+            #         _helion_literal_vec_1 = cute.arch.load(x.iterator + ... + indices_1 * ...)
+            #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
+            #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
+            #         _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load + load_1)
+            #     for vec_lane_1 in cutlass.range_constexpr(4):
+            #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
+            #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
+            #         _helion_vfold_acc_1 = cute.arch.fmax(_helion_vfold_acc_1, ...)
+            # and every lane of the second one got the elements of lane 3.
+            new_vloop_template.body = [deep_clone(stmt) for stmt in vloop_body]
+            ast.copy_location(new_vloop_template, vloop)
+            ast.fix_missing_locations(new_vloop_template)
+            new_stmts.append(new_vloop_template)
+            if reduce_pos in closed:
+                new_stmts.append(statement_from_string("cute.arch.sync_threads()"))
 
         # Emit the reduce stmt with input -> acc, in the reduce's dtype.
         new_reduce_stmt = _replace_reduce_input(
-            reduce_stmt, call_node, reduce_input, acc_dtype
+            reduce_stmt, call_node, *reduced[reduce_pos]
         )
         if new_reduce_stmt is None:
             return None
@@ -1892,13 +1926,13 @@ def _try_hoist_one_vloop(
                 "that is not pure, twice or in another order with a memory access"
             )
         return None
-    lane = _added_lane(vloop, own_block_sites or {})
+    lane = _lane_of_atomics(vloop, own_block_sites or {})
 
     def lane_entry(stmt: ast.stmt) -> str | None:
         if _appends_to_a_list(stmt):
             return "appends a lane's entry to a list"
-        if lane is not None and _adds_for_each_element(stmt, lane):
-            return "adds a value for each element of the lane"
+        if lane is not None and _runs_for_each_element(stmt, lane):
+            return "is an atomic for each element of the lane"
         return None
 
     left_once = next(
@@ -2036,6 +2070,138 @@ def _fold_loops_reorder_a_write(
     )
 
 
+def _elements_may_pack(
+    stmt: ast.stmt,
+    definitions: dict[str, ast.expr],
+    lane: str,
+    strides: Mapping[tuple[str, int], int],
+) -> list[bool]:
+    """Of each element that the lane ``lane`` loads or stores in ``stmt``, whether the one
+    of the next lane lies beside it, or may.  ``definitions``: of the names it reads."""
+    if any(
+        isinstance(node, ast.Call) and _is_atomic_call(node) for node in ast.walk(stmt)
+    ):
+        return [False]
+    forms = [
+        _pointer_integer_affine_form(
+            _expand(access.pointer, definitions, lane), lane, strides, set(), ""
+        )
+        for node in ast.walk(stmt)
+        if (access := match_packet_access(node)) is not None
+    ]
+    # (``x[2 * i]`` beside ``x[2 * i + 1]`` are two packets, too.)
+    return [form is None or abs(form[0]) in (1, 2) for form in forms]
+
+
+def _reduces_of_the_first_loop(
+    body: list[ast.stmt],
+    closures: Sequence[set[int]],
+    reduces: Collection[int],
+    lanes: set[int],
+    lane: str,
+    strides: Mapping[tuple[str, int], int],
+) -> set[int]:
+    """Which reduces of the lane body ``body`` the fold loop of the first one folds as well,
+    by their number.  ``closures``: the statements that each of ``reduces`` needs, and
+    ``lanes`` those of the fold loops.
+
+    With a loop for each,
+        for vec_lane_1 in cutlass.range_constexpr(8):
+            load = (x.iterator + ...).load()
+            _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load)
+            (out.iterator + ...).store(cutlass.BFloat16(load))
+        for vec_lane_1 in cutlass.range_constexpr(8):
+            load = (x.iterator + ...).load()
+            _helion_vfold_acc_1 = cute.arch.fmax(_helion_vfold_acc_1, ..., nan=True)
+    the GPU loads ``x`` twice, as the compiler cannot tell that the store leaves it alone.
+    (In a call with ``x`` as ``out`` it does not, and the maximum is that of the stored
+    values.)  In the first loop the second fold takes the value from its register.
+
+    A loop takes packets only as a whole (``affine_vector_io``).  So a reduce keeps its own
+    one where the first could have packets, which it cannot with an atomic or if the elements
+    of two lanes lie apart in a tensor that it loads or stores, and where it loads a tensor
+    of its own that could be a packet there.  So it does in a loop with a barrier, and where
+    it needs the result of another reduce."""
+    later = [
+        number
+        for number, closure in enumerate(closures)
+        if number and closure.isdisjoint(reduces)
+    ]
+    if (
+        not later
+        or not any(_stores_to_memory(body[index]) for index in lanes)
+        or any(map(is_barrier, body))
+    ):
+        return set()
+    definitions = _memory_definition_snapshots(body)
+    if definitions is None:
+        return set()
+    packs = {
+        index: _elements_may_pack(body[index], definitions[index], lane, strides)
+        for index in lanes
+    }
+    beside = lanes - set().union(*closures)
+    first = closures[0] | _compute_dependency_closure(body, beside)
+    if all(all(packs[index]) for index in lanes & first):
+        return set()
+    return {
+        number
+        for number in later
+        if not any(any(packs[index]) for index in (closures[number] - first) & lanes)
+    }
+
+
+def _may_run_ahead(
+    body: list[ast.stmt],
+    needed: set[int],
+    first: int,
+    rename_groups: Mapping[str, str],
+    memory: MemoryFacts,
+) -> bool:
+    """Whether what a reduce needs, the statements ``needed`` of the lane body ``body``, may
+    all run ahead of the reduce at ``first``, in or ahead of its fold loop.
+
+    What stands behind that one has to be register work, such as the mask of the maximum in
+        (out.iterator + ...).store(cutlass.BFloat16(load))
+        sum_1 = cutlass.Float32(_cute_grouped_reduce_warp(load, 'sum', ...))
+        _mask_to = cutlass.Float32(load_1) if mask_1 else cutlass.Float32(float('-inf'))
+        amax = cutlass.Float32(_cute_grouped_reduce_warp(_mask_to, 'max', ...))
+    A load there keeps its place, and the reduce its own loop.  On several warps the first
+    reduce is a barrier, and the load may have to read what other threads store ahead of it.
+
+    So does a load behind a store.  Of ``out[m, n] = v + 1; w = y[m, n.index + 1]``, called
+    with one tensor for ``y`` and ``out``,
+        (out.iterator + ...).store(cutlass.Float32(v_1))
+        w = (y.iterator + ... + cutlass.Int32(v_2) * ...).load()
+    the first loop would load an element before the next lane has stored it.
+
+    Nor may such a statement bind a name that one ahead of it reads or binds, or read one that
+    a statement it passes binds.  Names compare as the final rename has them
+    (``rename_groups``)."""
+    accesses = [_writes_and_accesses(stmt, memory) for stmt in body]
+    behind = [index for index in sorted(needed) if index > first]
+    if not all(_is_pure(body[index]) and not accesses[index][1] for index in behind):
+        return False
+    if any(
+        accesses[index][1] and accesses[other][0]
+        for index in needed
+        for other in range(index)
+    ):
+        return False
+
+    def final(names: set[str]) -> set[str]:
+        return {rename_groups.get(name, name) for name in names}
+
+    reads = [final(names_read(stmt)) for stmt in body]
+    binds = [final(names_written(stmt) | _names_stored_into(stmt)) for stmt in body]
+    return not any(
+        binds[index] & (reads[other] | binds[other])
+        or (other >= first and other not in needed and binds[other] & reads[index])
+        for index in behind
+        for other in range(index)
+    )
+
+
 def _barriers_of_the_lanes(
     body: list[ast.stmt],
     loops: Sequence[set[int]],
@@ -2135,6 +2301,13 @@ def _is_side_computation(stmt: ast.stmt) -> bool:
     )
 
 
+def _stores_to_memory(stmt: ast.AST) -> bool:
+    """Whether ``stmt`` holds a tensor store (``is_store_call``), at any depth."""
+    return any(
+        isinstance(node, ast.Call) and is_store_call(node) for node in ast.walk(stmt)
+    )
+
+
 def _appends_to_a_list(stmt: ast.AST) -> bool:
     """Whether ``stmt`` appends to a trace-time list (``vals.append(...)``)
     at any depth: one entry of a collection, such as a lane of a packet
@@ -2147,12 +2320,12 @@ def _appends_to_a_list(stmt: ast.AST) -> bool:
     )
 
 
-def _added_lane(
+def _lane_of_atomics(
     vloop: ast.For, own_block_sites: Mapping[str, set[tuple[str, str]]]
 ) -> str | None:
-    """The lane loop that ``vloop`` walks, where the atomic adds recorded
-    for it (``_adds_for_each_element``) are judged, else None: where the
-    loop holds such an add and a reduction over its own block
+    """The lane loop that ``vloop`` walks, where the atomics recorded for
+    it (``_runs_for_each_element``) are judged, else None: where the loop
+    holds such an atomic and a reduction over its own block
     (``_keeps_own_block_site``).  Such a reduce gives one value for the
     tile, which the program adds for each element, and in a loop left in
     place one lane's partial of it.  A reduction over another block alone
@@ -2164,23 +2337,22 @@ def _added_lane(
     if not isinstance(vloop.target, ast.Name):
         return None
     lane = getattr(vloop, HELION_VEC_LANE_OF_ATTR, vloop.target.id)
-    if _adds_for_each_element(vloop, lane) and _keeps_own_block_site(
+    if _runs_for_each_element(vloop, lane) and _keeps_own_block_site(
         vloop, own_block_sites
     ):
         return lane
     return None
 
 
-def _adds_for_each_element(stmt: ast.AST, lane: str) -> bool:
-    """Whether ``stmt`` holds, at any depth, an atomic add whose update
-    value spans the tile axis of the lane loop ``lane``, by the lowering's
-    record on the call (``HELION_ATOMIC_ADD_VALUE_LANES_ATTR``): the program
-    adds the value once for every element of the tile along that axis, so
-    the add belongs to every lane and takes the tile's value in each.  A
-    call without the record is none."""
+def _runs_for_each_element(stmt: ast.AST, lane: str) -> bool:
+    """Whether ``stmt`` holds, at any depth, an atomic that has to run in
+    every lane of the lane loop ``lane``, by the lowering's record on the
+    call (``HELION_ATOMIC_OWN_LANES_ATTR``): the program runs it once for
+    every element of the tile along that axis, and it takes the tile's
+    value in each.  A call without the record is none."""
     return any(
         isinstance(node, ast.Call)
-        and lane in getattr(node, HELION_ATOMIC_ADD_VALUE_LANES_ATTR, ())
+        and lane in getattr(node, HELION_ATOMIC_OWN_LANES_ATTR, ())
         for node in ast.walk(stmt)
     )
 
@@ -2215,11 +2387,13 @@ def _memory_writes(stmt: ast.AST) -> list[tuple[bool, list[ast.expr]]]:
 
 @dataclasses.dataclass(frozen=True)
 class KernelTensors:
-    """The kernel's tensor arguments, and the pairs of them proven not to
-    alias (``DeviceFunction.proven_disjoint_tensor_pairs()``)."""
+    """The kernel's tensor arguments, the pairs of them proven not to alias
+    (``DeviceFunction.proven_disjoint_tensor_pairs()``), and the strides that
+    are known (``proven_tensor_stride_values()``)."""
 
     names: frozenset[str]
     disjoint: frozenset[frozenset[str]]
+    strides: Mapping[tuple[str, int], int] = dataclasses.field(default_factory=dict)
 
     def store_keeps_loads(self, body: list[ast.stmt], stores: list[int]) -> bool:
         """Whether each element store ``body[i]`` (``i`` in ``stores``)
@@ -3346,7 +3520,7 @@ def _hoist_in_body(
     from a tile's extent ahead of it (``_note_tile_extent()``),
     ``rename_groups`` maps a name to the one the final rename gives it, and
     ``own_block_sites`` holds the reductions recorded over each lane
-    loop's own block (``_added_lane``).
+    loop's own block (``_lane_of_atomics``).
     ``lifted`` takes what the loops of their own stand in for
     (``_LiftedRefusals``); ``lanes`` are the targets of the loops of
     several trips around ``body``.

@@ -16,6 +16,7 @@ statement or without, where every reduce of it would hoist."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import itertools
 import re
 import textwrap
@@ -25,6 +26,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler._inductor.template_buffer import inductor_call_facts
 from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from helion._compiler.ast_read_writes import binding_targets
 from helion._compiler.cute.fold_lane_reductions import fold_site_identity
@@ -54,6 +56,17 @@ def _hoist(src: str, rename_groups: dict[str, str] | None = None) -> str:
         memory=MemoryFacts.of(body, written=frozenset()),
     )
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+def _packet_loops(code: str) -> list[str]:
+    """Each vector lane loop of ``code``."""
+    return [
+        ast.unparse(node)
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id.startswith("vec_lane")
+    ]
 
 
 def test_elements_stored_behind_the_reduce_read_the_whole_reduction() -> None:
@@ -2952,6 +2965,75 @@ def test_cuda_tile_stored_between_a_max_and_a_sum_apart_matches_eager() -> None:
     torch.testing.assert_close(out, x.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(row_max, x.amax(-1), rtol=0, atol=0)
     torch.testing.assert_close(row_sum, x.sum(-1), rtol=1e-5, atol=1e-4)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _max_and_sum_behind_a_store(
+    x: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = x.shape
+    row_max = torch.empty([m], dtype=torch.float32, device=x.device)
+    row_sum = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        top = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        total = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            out[tile_m, tile_n] = (v + 1).to(out.dtype)
+            top = torch.maximum(top, torch.amax(v, dim=-1))
+            total = total + torch.sum(v, dim=-1)
+        row_max[tile_m] = top
+        row_sum[tile_m] = total
+    return row_max, row_sum
+
+
+def _calls_of(bound: helion.runtime.kernel.BoundKernel, served: str):
+    """What ``bound``'s code is generated for: its own calls (``bound``), those of a module
+    of the ahead-of-time cache, or those of a graph that runs it on its own buffers."""
+    if served == "graph":
+        return inductor_call_facts(bound, symbolic_input_layouts=False)
+    return (
+        bound.env.without_storage_facts()
+        if served == "module"
+        else contextlib.nullcontext()
+    )
+
+
+@pytest.mark.parametrize("columns", [256, 251])
+@pytest.mark.parametrize("served", ["bound", "module", "graph"])
+def test_one_loop_folds_a_max_and_a_sum_behind_a_store_of_elements_apart(
+    served: str, columns: int
+) -> None:
+    """Behind the store the GPU would load the row again (``_reduces_of_the_first_loop``)."""
+    x, out = (torch.empty(columns, 61).T for _ in range(2))
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(_max_and_sum_behind_a_store, (x, out))
+        with _calls_of(bound, served):
+            code = bound.to_code(
+                bound.config_spec.normalized_config(_STORED_BETWEEN_CONFIG)
+            )
+    (loop,) = _packet_loops(code)
+    assert "_helion_vfold_acc_0 = " in loop and "_helion_vfold_acc_1 = " in loop
+    assert loop.count(".store(") == 1
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("served", ["module", "graph"])
+def test_cuda_a_call_with_the_input_as_the_output_reduces_what_it_held(
+    served: str,
+) -> None:
+    """Such a call is not checked against the tensors that the kernel was bound to."""
+    x = torch.randn(251, 61, device=DEVICE).T
+    bound = _max_and_sum_behind_a_store.bind((x, torch.empty_like(x)))
+    config = bound.config_spec.normalized_config(_STORED_BETWEEN_CONFIG)
+    with _calls_of(bound, served):
+        launch = bound.compile_config(config)
+    held = x.clone()
+    row_max, row_sum = launch(x, x)
+    torch.testing.assert_close(x, held + 1, rtol=0, atol=0)
+    torch.testing.assert_close(row_max, held.amax(-1), rtol=0, atol=0)
+    torch.testing.assert_close(row_sum, held.sum(-1), rtol=1e-5, atol=1e-4)
 
 
 @helion.kernel(backend="cute", static_shapes=True, config=_STORED_BETWEEN_CONFIG)

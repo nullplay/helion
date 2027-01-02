@@ -35,7 +35,7 @@ import torch
 
 import helion
 from helion import exc
-from helion._compiler.ast_read_writes import HELION_ATOMIC_ADD_VALUE_LANES_ATTR
+from helion._compiler.ast_read_writes import HELION_ATOMIC_OWN_LANES_ATTR
 from helion._compiler.cute.bounded_cache_codegen import BoundedCacheRequest
 from helion._compiler.cute.fold_lane_reductions import fold_site_identity
 from helion._compiler.cute.hoist_warp_reduce import _count_name_reads
@@ -54,12 +54,12 @@ _COLLECTED_ONCE = "appends a lane's entry to a list"
 _PARTIAL_COLLECTED = "appended to a list from one V lane's partial"
 _PARTIAL_STORED = "stored at an address of the lane from one V lane's partial"
 _PARTIAL_LEFT = "is stored at an address that is the same in every lane"
-_PARTIAL_ADDED = "an atomic adds a value computed from one V lane's partial"
+_PARTIAL_ADDED = "an atomic takes a value computed from one V lane's partial"
 # The check ahead of these (``_per_lane_reduce_escape``), which answers
 # first for a reduce the pass folds whose result a compound statement or a
 # store reads, where it reads the loop's targets.
 _PARTIAL_READ = "a statement other than an assignment reads one V lane's partial"
-_ADDED_ONCE = "adds a value for each element of the lane"
+_ADDED_ONCE = "is an atomic for each element of the lane"
 
 
 def _hoist(
@@ -86,7 +86,7 @@ def _hoist(
             and isinstance(node, ast.Call)
             and ast.unparse(node.func) == "cute.arch.atomic_add"
         ):
-            setattr(node, HELION_ATOMIC_ADD_VALUE_LANES_ATTR, frozenset({adds_over}))
+            setattr(node, HELION_ATOMIC_OWN_LANES_ATTR, frozenset({adds_over}))
     sites = {"vec_lane_1": {fold_site_identity(own_block)}} if own_block else {}
     body = hoist_warp_reduce_from_vloop(
         body,
@@ -1881,6 +1881,55 @@ def _maximum_added_for_each_element(
     return total
 
 
+def _counted_at_the_maximum_for_each_element_beside_a_store(
+    x: torch.Tensor, row: torch.Tensor, aux: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            top = torch.amax(v, dim=-1)
+            acc = acc + top
+            aux[tile_m, tile_n] = v * 2.0
+            hl.atomic_add(row, [top.to(torch.int32)[:, None].expand_as(v)], 1.0)
+        total[tile_m] = acc
+    return total
+
+
+def _exchanged_at_the_maximum_for_each_element(
+    x: torch.Tensor, row: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            top = torch.amax(v, dim=-1)
+            at = top.to(torch.int32)[:, None].expand_as(v)
+            acc = acc + torch.sum(v + hl.atomic_xchg(row, [at], 1.0), dim=-1)
+        total[tile_m] = acc
+    return total
+
+
+def _counted_at_the_maximum_for_each_element(
+    x: torch.Tensor, row: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            top = torch.amax(v, dim=-1)
+            acc = acc + top
+            hl.atomic_add(row, [top.to(torch.int32)[:, None].expand_as(v)], 1.0)
+        total[tile_m] = acc
+    return total
+
+
 def _maximum_of_the_maxima_beside_a_store(
     x: torch.Tensor, count: torch.Tensor, aux: torch.Tensor
 ) -> torch.Tensor:
@@ -1894,6 +1943,23 @@ def _maximum_of_the_maxima_beside_a_store(
             acc = torch.maximum(acc, top)
             aux[tile_m, tile_n] = v * 2.0
             hl.atomic_max(count, [0], top[:, None].expand_as(v))
+        total[tile_m] = acc
+    return total
+
+
+def _swapped_at_the_maximum_for_each_element(
+    x: torch.Tensor, row: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            top = torch.amax(v, dim=-1)
+            acc = acc + top
+            at = top.to(torch.int32)[:, None].expand_as(v)
+            hl.atomic_cas(row, [at], 0.0, 1.0)
         total[tile_m] = acc
     return total
 
@@ -2636,38 +2702,51 @@ def test_a_sum_over_another_block_is_added_by_each_lane_of_n() -> None:
 
 
 @pytest.mark.parametrize(
-    ("function", "threads"),
+    ("function", "threads", "why"),
     [
-        (_element_less_carry_added_to_one_address, 32),
-        (_maximum_added_for_each_element_beside_a_store, 32),
-        (_maximum_added_for_each_element_beside_a_store, 64),
+        (_element_less_carry_added_to_one_address, 32, _PARTIAL_ADDED),
+        (_maximum_added_for_each_element_beside_a_store, 32, _PARTIAL_ADDED),
+        (_maximum_added_for_each_element_beside_a_store, 64, _PARTIAL_ADDED),
+        (_counted_at_the_maximum_for_each_element_beside_a_store, 32, _PARTIAL_STORED),
     ],
-    ids=["carry-of-the-lanes-before", "maximum", "maximum-across-warps"],
+    ids=["carry-of-the-lanes-before", "maximum", "maximum-across-warps", "index"],
 )
 def test_an_add_of_a_partial_for_each_element_is_refused_in_a_loop_that_stays(
-    function: types.FunctionType, threads: int
+    function: types.FunctionType, threads: int, why: str
 ) -> None:
     """``hl.atomic_add(count, [0], v - total[:, None])`` ahead of the
     carry's update, and ``hl.atomic_add(count, [0], top[:, None].expand_as(v))``
-    beside the store that keeps the loop: the value spans the lane's axis,
-    so the program adds it for each element, and each of the eight lanes
-    would add from the sums of the lanes before it, or its own maximum.
+    beside the store: the value spans the lane's axis, so the program adds
+    it for each element, and each of the eight lanes would add from the
+    sums of the lanes before it, or its own maximum.  So does an index that
+    spans the axis, ``[top.to(torch.int32)[:, None].expand_as(v)]``.
     The maximum of 64 threads is a grouped helper's across two warps, the
     loop's reduction over its own block as the direct call of one warp
     is."""
-    with pytest.raises(exc.BackendUnsupported, match=_PARTIAL_ADDED):
+    with pytest.raises(exc.BackendUnsupported, match=why):
         _render_stored(function, 8, 1, threads=threads)
 
 
 @pytest.mark.parametrize("threads", [32, 64], ids=["one-warp", "across-warps"])
+@pytest.mark.parametrize(
+    "function",
+    [
+        _maximum_added_for_each_element,
+        _counted_at_the_maximum_for_each_element,
+        _exchanged_at_the_maximum_for_each_element,
+    ],
+    ids=["value", "index", "result"],
+)
 def test_an_add_of_the_maximum_for_each_element_is_refused_behind_hoisted_reductions(
-    threads: int,
+    function: types.FunctionType, threads: int
 ) -> None:
-    """Without the store the maximum hoists, and the add of it, which reads
-    no value of a lane, would run once a thread where the program adds once
-    an element."""
+    """Without the store the maximum hoists, and the add of it, or the add
+    at it, which reads no value of a lane, would run once a thread where
+    the program adds once an element.  So would an exchange at it, whose
+    result each element adds: the first one gets 0 and the others the 1.0
+    that it has left."""
     with pytest.raises(exc.BackendUnsupported, match=_ADDED_ONCE):
-        _render_stored(_maximum_added_for_each_element, 8, 1, threads=threads)
+        _render_stored(function, 8, 1, threads=threads)
 
 
 def test_a_maximum_of_each_lanes_own_maximum_compiles() -> None:
@@ -2684,6 +2763,14 @@ def test_a_maximum_of_each_lanes_own_maximum_compiles() -> None:
         "_cute_atomic_max_float32(" in loop
         for loop in _lane_loops(hoisted, "vec_lane_1")
     )
+
+
+def test_an_atomic_that_changes_nothing_again_runs_once() -> None:
+    """A swap whose result nothing reads, of the same values for each element."""
+    code = _render_stored(_swapped_at_the_maximum_for_each_element, 8, 1)
+    assert "warp_reduction_max(_helion_vfold_acc_0" in code
+    assert code.count("atomic_cas(") == 1
+    assert not any("atomic_cas(" in loop for loop in _lane_loops(code, "vec_lane_1"))
 
 
 def test_an_element_store_of_the_carry_runs_in_the_fold_loop() -> None:
