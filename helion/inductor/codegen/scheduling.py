@@ -139,6 +139,31 @@ def is_flat(node: BaseSchedulerNode) -> bool:
     return len(tiling) == 2
 
 
+SMALL = 2**20
+
+
+def joins_as_a_sum(node: BaseSchedulerNode) -> bool:
+    """Whether the kernel of `node` is one loop over x that takes a short rdim whole."""
+    if (
+        not isinstance(node, (SchedulerNode, FusedSchedulerNode))
+        or node.is_template()
+        or node.is_extern()
+        or not node.is_reduction()
+    ):
+        return False
+    nodes = [*node.get_nodes()]
+    groups = {sn.group[1] for sn in nodes if sn.is_reduction()}
+    if len(groups) != 1 or masked_parts(nodes):
+        return False
+    ((numel, rnumel),) = groups
+    if not isinstance(numel, sympy.Integer) or not isinstance(rnumel, sympy.Integer):
+        return False
+    if rnumel > 1024 or moved_bytes(node) > SMALL:
+        return False
+    tiling, _ = HelionScheduling.get_tiling_and_scores(nodes, numel, rnumel)
+    return [*tiling] == ["x", "r0_"]
+
+
 def moved_bytes(node: BaseSchedulerNode) -> int:
     """What the loop of a flat `node` loads and stores, but for the boundaries that a
     torch.searchsorted in it reads (a StarDep)."""
@@ -182,8 +207,6 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
         for origin in node.node.get_origins()
         if origin.target is torch.ops.aten.cat.default
     )
-    if not lists:
-        return []
     scheduler = nodes[0].scheduler
     scheduler.nodes = nodes
     # Conditionals can run collectives, which hang if two ranks start them in another
@@ -195,6 +218,14 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
     #     return s1, s2 + g
     # a launch for s0 + f and s2 + g would run them as s0, s2, s1.
     scheduler._enforce_switch_ordering()
+    # A pair of sums over x and over r adds up the chunks of its split sums itself
+    # (partial_reductions()).
+    paired = {
+        name
+        for node in nodes
+        if isinstance(node, FusedMixOrderReductions)
+        for name in node.get_buffer_names()
+    }
     groups: list[list[BaseSchedulerNode]] = []
     # Kernels of one level do not depend on each other. Those of a list can, as in
     # torch._foreach_add_([a, b], [b, a]).
@@ -214,15 +245,18 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
                 ),
                 None,
             )
-            if origin is None or device is None or device.type != "cuda":
+            if device is None or device.type != "cuda":
                 continue
             # A split sum can leave a kernel that it did not take with the loops of the
             # split, [784, 64, 128] for the 6422528 elements of a flat one.
             restore_unfused_reindex(node)
-            if not is_flat(node):
+            if not is_flat(node) and (
+                not joins_as_a_sum(node)
+                or any(dep.name in paired for dep in node.read_writes.reads)
+            ):
                 continue
             context = scheduler._combo_kernel_context_key(node)
-            key = (origin, *context)
+            key = (*context, node.is_reduction())
             tensors = len(node.read_writes.reads) + len(node.read_writes.writes)
             group, count = last.get(key, ([], 0))
             if not group or count + tensors > config.combo_kernel_max_num_args:
@@ -1212,11 +1246,18 @@ class HelionScheduling(SIMDScheduling):
         for member in combo_kernel_node.get_subkernel_nodes():
             nodes = [*member.get_nodes()]
             check_supported(nodes)
-            numel, _ = cast("tuple[sympy.Expr, sympy.Expr]", nodes[0].group[1])
-            schedule = self.generate_node_schedule(nodes, numel, sympy.S.One)
-            features = SIMDKernelFeatures(schedule, numel, sympy.S.One)
-            tiling = self.create_tiling([numel], [sympy.S.One])
-            loops.append(HelionKernel(tiling, features=features, shares_block=True))
+            numel, rnumel = next(
+                (sn.group[1] for sn in nodes if sn.is_reduction()), nodes[0].group[1]
+            )
+            schedule = self.generate_node_schedule(nodes, numel, rnumel)
+            features = SIMDKernelFeatures(schedule, numel, rnumel)
+            tiling = self.create_tiling([numel], [rnumel])
+            kwargs = {"features": features, "shares_block": True}
+            if member.is_reduction():
+                (kernel,) = self.create_kernel_choices(features, [tiling], kwargs)
+                loops.append(kernel)
+            else:
+                loops.append(HelionKernel(tiling, **kwargs))
         # Longest first: the short tails then come together, at the end of the launch.
         # And the first loop bounds the block sizes of the search.
         loops.sort(key=lambda loop: -int(loop.extents["x"]))
