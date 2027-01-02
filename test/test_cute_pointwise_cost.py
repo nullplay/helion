@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import math
 import re
 from typing import TYPE_CHECKING
@@ -15,6 +16,9 @@ import helion
 from helion._compiler.cute.autotune import pointwise_cost
 from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
     POINTWISE_DEFAULT_CAPABILITIES,
+)
+from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
+    divides_an_index,
 )
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
@@ -93,6 +97,170 @@ def _tile_sizes(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @_kernel
+def _at_computed_places(
+    x: torch.Tensor,
+    after_four: torch.Tensor,
+    after_three: torch.Tensor,
+    by_tens: torch.Tensor,
+    tenths: torch.Tensor,
+    repeated: torch.Tensor,
+    beside_gaps: torch.Tensor,
+    twice: torch.Tensor,
+    halves: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        row, column = i.index[:, None], j.index
+        out[i, j] = (
+            x[i, j]
+            + after_four[4 + column + 256 * row]
+            + after_three[3 + column + 256 * row]
+            + by_tens[column + 256 * (9 * (row % 10) + row // 10)]
+            + tenths[9 * column + row // 10]
+            + repeated[i.index // 10, j]
+            + beside_gaps[column + 256 * (row % 10) + 2561 * (row // 10)]
+            + twice[column % 128 + 128 * row]
+            + halves[(column % 255) // 2 + 128 * row]
+        )
+    return out
+
+
+@_kernel
+def _side_by_side(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """``torch.cat([x, y.view(m, 256), z], 1)`` for 512 columns of ``x``"""
+    out = torch.empty([x.size(0), 1024], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile(out.size()):
+        of_x = hl.load(x, [i, j], extra_mask=j.index < 512)
+        place = (j.index - 512) + 256 * i.index[:, None]
+        of_y = hl.load(y, [place], extra_mask=(j.index >= 512) & (j.index < 768))
+        of_z = hl.load(z, [i, j.index - 768], extra_mask=j.index >= 768)
+        out[i, j] = of_x + of_y + of_z
+    return out
+
+
+@_kernel
+def _scaled_parts(
+    x: torch.Tensor, by_x: torch.Tensor, y: torch.Tensor, by_y: torch.Tensor
+) -> torch.Tensor:
+    """``torch.cat([x * by_x[:, :, None], (y * by_y[:, None]).view_as(x)], 1)``"""
+    out = torch.empty([x.size(0), 16, x.size(2)], dtype=x.dtype, device=x.device)
+    for h, i, j in hl.tile(out.size()):
+        upper, lower = i.index < 8, i.index >= 8
+        row = (i.index - 8) + 8 * h.index[:, None]
+        value = hl.load(x, [h, i, j], extra_mask=upper[:, None])
+        value = value + hl.load(y, [row, j], extra_mask=lower[:, None])
+        by = hl.load(by_x, [h, i], extra_mask=upper)
+        by = by + hl.load(by_y, [row], extra_mask=lower)
+        out[h, i, j] = value * by[:, :, None]
+    return out
+
+
+@_kernel
+def _left_columns(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = hl.load(x, [i, j], extra_mask=j.index < 100) * 2
+    return out
+
+
+@_kernel
+def _column_after_column(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + y[i.index.reshape([i, 1]) + 1024 * j.index]
+    return out
+
+
+@_kernel
+def _after_four_columns(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + y[i.index // 2, 4 + j.index]
+    return out
+
+
+@_kernel
+def _odd_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + y[j.index + 1023 * i.index[:, None]]
+    return out
+
+
+@_kernel
+def _at_a_product(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + y[i.index[:, None] * j.index]
+    return out
+
+
+@_kernel
+def _tenths(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + i.index.reshape([i, 1]) // 10
+    return out
+
+
+@_kernel
+def _tenths_from_below_zero(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + (i.index[:, None] - 60) // 10
+    return out
+
+
+@_kernel
+def _eighths_through_a_float(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        column = j.index.to(torch.float32).to(torch.int32)
+        out[i, j] = x[i, j] + (column - 60) // 8
+    return out
+
+
+@_kernel
+def _tenths_of_a_tile_from_below_zero(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile([-60, 0], [x.size(0) - 60, x.size(1)]):
+        out[i.index + 60, j] = x[i.index + 60, j] + i.index[:, None] // 10
+    return out
+
+
+@_kernel
+def _numbered(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + i.index[:, None]
+    return out
+
+
+@_kernel
+def _numbered_in_a_shape(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.size()):
+        out[i, j] = x[i, j] + i.index.reshape([i, 1])
+    return out
+
+
+@_kernel
+def _after_three_columns(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for i, j in hl.tile([0, 3], x.size()):
+        out[i, j] = x[i, j] + y[j.index + 1024 * i.index[:, None]]
+    return out
+
+
+@_kernel
+def _a_plane_of(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.empty([x.size(1), x.size(2)], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile(out.size()):
+        out[i, j] = x[n, i, j] * 2
+    return out
+
+
+@_kernel
 def _rows(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for i in hl.tile(x.size(0)):
@@ -132,6 +300,20 @@ def _twice_turned(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+_COMPUTED = (
+    (81, 256),
+    (4 + 81 * 256,),
+    (3 + 81 * 256,),
+    (90 * 256,),
+    (9 * 256,),
+    (9, 256),
+    (9 * 2561,),
+    (81 * 128,),
+    (81 * 128,),
+)
+_PARTS = ((4096, 8, 128), (4096, 8), (4096 * 8, 128), (4096 * 8,))
+
+
 def _bind(
     kernel: helion.Kernel[Any], *shapes: tuple[int, ...], **settings: object
 ) -> BoundKernel[Any]:
@@ -150,8 +332,10 @@ def _modelled(
     assert bound.host_function is not None
     with bound.env:
         axes = pointwise_cost._axes(bound.env)
-    assert axes is not None
-    accesses = pointwise_cost._accesses(bound.host_function.device_ir, axes)
+        assert axes is not None
+        accesses = pointwise_cost._accesses(
+            bound.env, bound.host_function.device_ir, axes
+        )
     assert accesses is not None
     return axes, accesses
 
@@ -161,6 +345,11 @@ def _modelled(
     [
         (_turned, ((2048, 2048), (2048, 2048))),
         (_reversed_axes, ((256, 128, 64),)),
+        (_at_computed_places, _COMPUTED),
+        # The seed that it takes has ``cute_guarded_lanes``.
+        (_scaled_parts, _PARTS),
+        (_tenths, ((1024, 1024),)),
+        (_numbered, ((8192, 64),)),
     ],
 )
 def test_the_choice_is_the_fastest_seed_of_the_model(
@@ -183,13 +372,16 @@ def test_the_choice_is_the_fastest_seed_of_the_model(
         for seed in spec.compiler_seed_configs
     ]
     assert chosen in seeds
+    known = pointwise_cost._MODELLED
+    if any(access.guarded for access in accesses):
+        known |= {"cute_guarded_lanes"}
     modelled = [
         seed
         for seed in seeds
         if all(
             reference.get(key) == value
             for key, value in seed.config.items()
-            if key not in pointwise_cost._MODELLED
+            if key not in known
         )
     ]
     assert microseconds(chosen) == min(map(microseconds, modelled))
@@ -269,7 +461,13 @@ def test_the_axes_of_a_tile_share_the_threads_of_a_block(
 
 def test_packets_need_rows_that_start_at_one() -> None:
     launch = pointwise_cost._Launch(
-        blocks=1, threads=128, steps=8, widths=(1, 4), unroll=1, lanes=((0, 0),)
+        blocks=1,
+        threads=128,
+        steps=8,
+        widths=(1, 4),
+        unroll=1,
+        lanes=((0, 0),),
+        inner=1,
     )
     whole, odd, gaps = (pointwise_cost._Access(4, (n, 1)) for n in (1000, 1001, 1003))
     assert pointwise_cost._loads(launch, whole) == (2, 4)
@@ -297,6 +495,123 @@ def test_packets_need_rows_that_start_at_one() -> None:
     of_rows = pointwise_cost._Access(4, (1, 0), fits_loop=False)
     assert pointwise_cost._loads(launch, of_rows) == (2, 1)
     assert pointwise_cost._loads(rows, of_rows) == (8, 1)
+
+
+def _packets(
+    bound: BoundKernel[Any],
+    axes: pointwise_cost._Axes,
+    accesses: list[pointwise_cost._Access],
+    **given: object,
+) -> list[int]:
+    """How many elements each load and the store of a kernel moves at once, by the model and
+    as its code does."""
+    spec = bound.config_spec
+    given = {"cute_vector_widths": [1, 4]} | given
+    config = spec.normalized_config({**spec.default_config().config, **given})
+    launch = pointwise_cost._launch(spec, config, axes)
+    widths = [pointwise_cost._loads(launch, access)[1] for access in accesses]
+    with gb300_target(), forbid_cuda_work():
+        code = bound.to_code(config)
+    names = [*inspect.signature(bound.kernel.fn).parameters, "out"]
+    for name, width in zip(names, widths, strict=True):
+        packet = re.search(rf"(load|store)\w*\(+{name}\.iterator", code)
+        assert (packet is not None) == (width > 1), name
+    return widths
+
+
+def test_the_places_of_a_computed_index() -> None:
+    bound = _bind(_at_computed_places, *_COMPUTED)
+    axes, accesses = _modelled(bound)
+    found = [(access.strides, access.first, access.uneven) for access in accesses]
+    assert found == [
+        ((256, 1), 0, {}),
+        ((256, 1), 4, {}),
+        ((256, 1), 3, {}),
+        # Ten rows are 9 * 256 elements apart, and the eleventh is next to the first.
+        ((9 * 256, 1), 0, {0: 256}),
+        ((0.1, 9), 0, {0: 1}),
+        ((25.6, 1), 0, {0: 256}),
+        ((256, 1), 0, {0: 1}),
+        ((128, 1), 0, {1: 1}),
+        # The last column reads what the first one reads, and column 128 is 64 further.
+        ((128, 64 / 255), 0, {1: 1}),
+        ((256, 1), 0, {}),
+    ]
+    rows = {"block_sizes": [1, 256], "num_threads": [0, 64]}
+    flat = {"block_sizes": [2, 128], "num_threads": [2, 32], "flatten_loops": [True]}
+    for given in (rows, flat):
+        widths = _packets(bound, axes, accesses, **given)
+        assert widths == [4, 4, 1, 4, 1, 4, 1, 1, 1, 4]
+    # 32 elements from the fifth one on are on two cache lines.
+    spec = bound.config_spec
+    config = spec.normalized_config({"block_sizes": [1, 32], "num_threads": [0, 32]})
+    launch = pointwise_cost._launch(spec, config, axes)
+    assert [pointwise_cost._lines(launch, access) for access in accesses[:2]] == [1, 2]
+
+
+def test_places_that_are_not_modelled() -> None:
+    with gb300_target(), forbid_cuda_work():
+        of_any = _a_plane_of._bind_isolated((torch.zeros(4, 256, 256), 2))
+    for bound in (
+        # The steps along one axis depend on the other one.
+        _bind(_at_a_product, (1024, 1024), (1024 * 1024,)),
+        # A tile that starts elsewhere, and a number of the call
+        _bind(_after_three_columns, (1024, 1024), (1024 * 1024,)),
+        of_any,
+    ):
+        assert bound.host_function is not None
+        with bound.env:
+            axes = pointwise_cost._axes(bound.env)
+            assert axes is not None
+            device_ir = bound.host_function.device_ir
+            assert pointwise_cost._accesses(bound.env, device_ir, axes) is None
+
+
+def test_packets_of_guarded_loads_are_along_the_inner_loop() -> None:
+    bound = _bind(_side_by_side, (512, 512), (512 * 256,), (512, 256))
+    axes, accesses = _modelled(bound)
+    assert [access.guarded for access in accesses] == [True, True, True, False]
+    rows = {"block_sizes": [1, 128], "num_threads": [0, 32]}
+    flat = {"block_sizes": [2, 128], "num_threads": [2, 32], "flatten_loops": [True]}
+    # The inner loop has one trip.
+    turned = rows | {"loop_orders": [[1, 0]]}
+    # Each thread walks four rows in its inner loop.
+    down = {
+        "block_sizes": [32, 128],
+        "num_threads": [8, 32],
+        "loop_orders": [[1, 0]],
+        "cute_vloop_sink": True,
+    }
+    for unroll in (1, 4):
+        for given, widths in (
+            (rows, [4, 4, 4, 4]),
+            (flat, [4, 4, 1, 4]),
+            (turned, [4, 4, 4, 4]),
+            (down, [1, 1, 1, 4]),
+        ):
+            given = given | {"cute_lane_unroll": unroll}
+            assert _packets(bound, axes, accesses, **given) == widths
+    # A flattened tile has them only if the last index of a matrix is a tile.
+    bound = _bind(_after_four_columns, (512, 1024), (256, 1028))
+    axes, accesses = _modelled(bound)
+    for given, widths in ((rows, [4, 4, 4]), (flat, [4, 1, 4])):
+        assert _packets(bound, axes, accesses, **given) == widths
+    # It has those of a computed place only in rows of whole packets.
+    bound = _bind(_odd_rows, (512, 1023), (512 * 1023,))
+    axes, accesses = _modelled(bound)
+    assert _packets(bound, axes, accesses, **flat) == [4, 1, 4]
+    # A tile with packets along the rows of ``x`` and along those of ``y``.
+    bound = _bind(_column_after_column, (1024, 1024), (1024 * 1024,))
+    axes, accesses = _modelled(bound)
+    both = {
+        "block_sizes": [16, 64],
+        "num_threads": [4, 16],
+        "cute_vector_widths": [4, 4],
+    }
+    assert _packets(bound, axes, accesses, **both) == [4, 1, 4]
+    # A mask alone is no reason for another tile.
+    _axes, accesses = _modelled(_bind(_left_columns, (512, 1024)))
+    assert not any(access.guarded for access in accesses)
 
 
 def test_which_tensors_have_the_axes_of_the_loop() -> None:
@@ -347,6 +662,9 @@ def test_each_place_of_a_tensor_is_one_access() -> None:
         # A tile of more rows would load the first one after its store.
         (_in_place, ((1024, 1024), (1024, 1024)), {}),
         (_tile_sizes, ((1024, 1024), (1024, 1024)), {}),
+        # KNOWN_GAPS.md, ``cute-quotient-of-an-index-below-zero``
+        (_tenths_from_below_zero, ((1024, 1024),), {}),
+        (_tenths_of_a_tile_from_below_zero, ((1024, 1024),), {}),
         (_rows, ((1024, 1000),), {}),
         # The seeds follow the shapes of the first call.
         (_turned, ((1024, 1024), (1024, 1024)), {"static_shapes": False}),
@@ -367,6 +685,25 @@ def test_kernels_that_keep_their_default(
     device_ir = bound.host_function.device_ir
     with gb300_target(), forbid_cuda_work():
         assert pointwise_cost.unsearched_pointwise_default(bound.env, device_ir) is None
+
+
+def test_many_loads_keep_their_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another tile may take more registers than a thread has."""
+    monkeypatch.setattr(pointwise_cost, "_MOST_ACCESSES", 1)
+    for kernel, shapes, kept in (
+        (_column_after_column, ((1024, 1024), (1024 * 1024,)), True),
+        (_tenths, ((1024, 1024),), True),
+        (_numbered, ((8192, 64),), True),
+        (_numbered_in_a_shape, ((8192, 64),), False),
+        (_turned, ((1024, 1024), (1024, 1024)), False),
+    ):
+        bound = _bind(kernel, *shapes)
+        assert bound.host_function is not None
+        with gb300_target(), forbid_cuda_work():
+            chosen = pointwise_cost.unsearched_pointwise_default(
+                bound.env, bound.host_function.device_ir
+            )
+        assert (chosen is None) == kept, kernel
 
 
 def test_a_search_starts_from_the_same_default() -> None:
@@ -419,8 +756,30 @@ def test_the_key_of_an_untuned_kernel_holds_the_number_of_sms(
     [
         (_turned, ((333, 128), (128, 333)), lambda x, y: x + y.T),
         (_reversed_axes, ((40, 24, 100),), lambda x: x.permute(2, 1, 0).relu()),
+        (
+            _at_computed_places,
+            _COMPUTED,
+            lambda x, after_four, after_three, by_tens, tenths, again, gaps, two, half: (
+                x
+                + after_four[4:].view(81, 256)
+                + after_three[3:].view(81, 256)
+                + by_tens.view(10, 9, 256).transpose(0, 1).flatten(0, 1)[:81]
+                + tenths.view(256, 9).T.repeat_interleave(10, 0)[:81]
+                + again.repeat_interleave(10, 0)[:81]
+                + gaps.view(9, 2561)[:, :2560].reshape(90, 256)[:81]
+                + two.view(81, 128).repeat(1, 2)
+                + half.view(81, 128)[:, torch.arange(256, device=DEVICE) % 255 // 2]
+            ),
+        ),
+        (
+            _scaled_parts,
+            _PARTS,
+            lambda x, by_x, y, by_y: torch.cat(
+                [x * by_x[:, :, None], (y * by_y[:, None]).view_as(x)], 1
+            ),
+        ),
     ],
-    ids=["turned", "reversed"],
+    ids=["turned", "reversed", "computed", "parts"],
 )
 def test_untuned_results(
     kernel: helion.Kernel[Any],
@@ -433,3 +792,24 @@ def test_untuned_results(
     if spec.target_device_capability in POINTWISE_DEFAULT_CAPABILITIES:
         assert bound._unsearched_default_config() != spec.default_config()
     torch.testing.assert_close(kernel(*args), reference(*args))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_quotient_below_zero_is_right_through_a_float() -> None:
+    """``divides_an_index`` does not follow an index through a float: a loop over the
+    elements of a thread is right there, other than for ``(j.index - 60) // 8``."""
+    x = torch.randn(64, 256, device=DEVICE)
+    bound = _eighths_through_a_float.bind((x,))
+    assert bound.host_function is not None
+    with bound.env:
+        assert not divides_an_index(bound.host_function.device_ir)
+    config = bound.config_spec.normalized_config(
+        {
+            "block_sizes": [1, 256],
+            "num_threads": [0, 64],
+            "cute_vector_widths": [1, 4],
+        }
+    )
+    eighths = (torch.arange(256, device=DEVICE) - 60) // 8
+    torch.testing.assert_close(bound.compile_config(config)(x), x + eighths)
