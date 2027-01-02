@@ -118,6 +118,7 @@ from .lane_loops.markers import _lane_reduce_marker_expr
 from .lane_loops.owner_guards import _has_impure_inline_asm
 from .lane_memory_order import device_ir_stores_stand_alone
 from .lane_memory_order import unversioned_aot_holds_the_code
+from .lane_shares import shares_add_up
 from .lane_value import names_a_lane
 from .math_templates import argreduce_candidate_expr
 from .matmul_fallback import _widen_lane_layout_for_barrier_phases
@@ -1128,9 +1129,10 @@ class CuteReductionEmitter(ReductionEmitter[S]):
         Two situations are unsupported:
 
         * An active *serial* device loop (over a different block) wraps this
-          reduction inside the lane scope. The post-pass splits the lane loop
-          at its top level, but here the reduction needs the lanes reduced
-          *per* serial iteration (the lane loop is outside the serial loop).
+          reduction inside the lane scope, and the lanes' shares add up
+          (``shares_add_up``): then each lane leaves its own, and needs no
+          marker. Else the reduction needs the lanes reduced *per* serial
+          iteration, and the marker makes the post-pass put them there.
         * An active ``LoopedReductionStrategy`` already rolls this block: the
           rolled loop carries its own accumulator (and vec-fold) for the lane
           reduction, so emitting a marker would double-handle it.
@@ -1197,7 +1199,16 @@ class CuteReductionEmitter(ReductionEmitter[S]):
                         and strategy._synthetic_cute_lane_var is not None
                     ):
                         continue
-                    return True
+                    # Each lane may leave its share if nothing but the whole is made of
+                    # them.  Else ``_lanes_inside_serial_loop`` puts the lanes into the
+                    # serial loop.
+                    if state.fx_node is not None and shares_add_up(
+                        state.fx_node,
+                        strategy.block_index,
+                        state.codegen.codegen_graphs,
+                        state.codegen.device_function.cute_state.lanes.shares_add_up,
+                    ):
+                        return True
         return False
 
     def _lane_reduce_owner(

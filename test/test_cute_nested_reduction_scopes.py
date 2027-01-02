@@ -18,6 +18,7 @@ from helion._compiler import tile_strategy as lanes
 from helion._compiler.ast_read_writes import ast_rename
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import nested_lane_reductions
+from helion._compiler.cute import reduction_emitter
 from helion._compiler.cute.lane_loops.markers import _create_lane_loop
 from helion._compiler.cute.lane_loops.markers import _find_lane_reduce_call
 from helion._compiler.cute.lane_loops.markers import _is_lane_reduce_marker_assign
@@ -384,7 +385,12 @@ def _loop(
     "mode",
     ["outside", "inside", "missing_owner", "missing_serial", "same_scope", "ambiguous"],
 )
-def test_serial_scope_must_be_proved_outside_reduction_owner(mode: str) -> None:
+@pytest.mark.parametrize("adds_up", [True, False])
+def test_serial_scope_must_be_proved_outside_reduction_owner(
+    mode: str, adds_up: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the serial loop inside the lanes each lane may leave its share, but only if the
+    shares add up (``shares_add_up``)."""
     owner_body: list[ast.AST] = []
     serial_body: list[ast.AST] = []
     owner = _loop(7, owner_body, lane="physical")
@@ -408,8 +414,14 @@ def test_serial_scope_must_be_proved_outside_reduction_owner(mode: str) -> None:
     strategy = object.__new__(reductions.ReductionStrategy)
     strategy.block_ids = [7]
     emitter = CuteReductionEmitter(strategy)
-    result = emitter._lane_reduce_marker_unsupported(SimpleNamespace(codegen=codegen))
-    assert result is (mode != "outside")
+    monkeypatch.setattr(reduction_emitter, "shares_add_up", lambda *_: adds_up)
+    codegen.codegen_graphs = []
+    lane_state = SimpleNamespace(shares_add_up={})
+    cute_state = SimpleNamespace(lanes=lane_state)
+    codegen.device_function = SimpleNamespace(cute_state=cute_state)
+    state = SimpleNamespace(codegen=codegen, fx_node=object())
+    result = emitter._lane_reduce_marker_unsupported(state)
+    assert result is (mode != "outside" and adds_up)
 
 
 @pytest.mark.parametrize(

@@ -87,6 +87,17 @@ def long_dims(value: object) -> list[object]:
     return [size for size in sizes if size != 1]
 
 
+def shared_size(product: torch.fx.Node) -> object:
+    """The size of the dim that the two matrices of ``product`` share."""
+    added = product.target in (
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.baddbmm.default,
+    )
+    first = product.args[1 if added else 0]
+    assert isinstance(first, torch.fx.Node)
+    return first.meta["val"].size(-1)
+
+
 class Dependence(Generic[T]):
     """What each value in the graphs that ``roots`` run depends on, as a set.
 

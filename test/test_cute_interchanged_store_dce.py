@@ -1595,17 +1595,29 @@ def test_final_pass_load_that_observes_first_store_rejects_elimination() -> None
     [
         "mask = reduced > 0",
         "index = int(reduced)",
-        "index = cursor\n        cursor = cursor + 1",
         "opaque(output)",
         "if row == 1:\n            break",
         "result = output[index] + result",
     ],
 )
 def test_unproved_coverage_or_effect_preserves_store(mutation: str) -> None:
+    assert _prune(_mutated_program(mutation))[0] == 0
+
+
+def _mutated_program(mutation: str) -> ast.For:
     loop = _program()
     source = ast.unparse(loop).replace("if mask:\n", f"{mutation}\n        if mask:\n")
     loop.body = ast.parse(source).body[0].body
-    assert _prune(loop)[0] == 0
+    return loop
+
+
+def test_a_count_over_all_lanes_declines() -> None:
+    """``cursor`` from ahead of the lanes: each nest would count again in each lane."""
+    loop = _mutated_program("index = cursor\n        cursor = cursor + 1")
+    with pytest.raises(
+        exc.BackendUnsupported, match="hands a value on to the next one"
+    ):
+        _interchanged(loop)
 
 
 @pytest.mark.parametrize(

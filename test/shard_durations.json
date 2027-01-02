@@ -275,6 +275,7 @@
  "test/test_cute_lane_merged_carries.py": 1.6,
  "test/test_cute_lane_quotients.py": 3.9,
  "test/test_cute_lane_reduction_ownership.py": 10.8,
+ "test/test_cute_lane_shares.py": 38.0,
  "test/test_cute_launch_block_dims.py": 32.0,
  "test/test_cute_launcher_alignment.py": 0.3,
  "test/test_cute_launcher_capture_ownership.py": 21.1,

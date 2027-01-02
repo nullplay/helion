@@ -1933,10 +1933,10 @@ def test_vector_lane_markers_outside_the_fold_shape_decline(text: str) -> None:
         split_lane_loop_reductions([loop])
 
 
-def test_owned_marker_in_serial_loop_without_store_declines() -> None:
+def test_owned_marker_in_serial_loop_without_store_takes_the_lanes_inside() -> None:
     """An owned marker inside a genuine serial loop that no broadcast store
     consumes has no interchange; its raw per-lane input is not a complete
-    reduction, so the pass declines rather than restoring it."""
+    reduction, so the lanes run inside the serial loop rather than restoring it."""
     serial_loop = ast.parse(
         f"for mb in range(0, 64, 8):\n"
         f"    partial = lane + mb\n"
@@ -1945,8 +1945,11 @@ def test_owned_marker_in_serial_loop_without_store_declines() -> None:
     ).body[0]
     assert _is_serial_for(serial_loop)
     loop = _create_lane_loop("lane", 8, [serial_loop])
-    with pytest.raises(helion.exc.BackendUnsupported, match="no proved complete"):
-        interchange_lane_outside_serial_reductions([loop])
+    (nest,) = interchange_lane_outside_serial_reductions([loop])
+    assert _is_serial_for(nest)
+    (lanes,) = nest.body
+    assert ast.unparse(lanes).splitlines()[0] == "for lane in range(8):"
+    assert _marker("lane") in ast.unparse(lanes)
     legacy_loop = _create_lane_loop(
         "lane",
         8,
