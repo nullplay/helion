@@ -53,6 +53,7 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import OrderedFusion
 from ..choices import SavedLoops
+from ..choices import adds_in_place
 from ..choices import cute_keeps_apart
 from ..choices import fused_reindex
 from ..choices import holds_reduction_prologue
@@ -922,6 +923,9 @@ class HelionScheduling(SIMDScheduling):
 
         Neither side takes what CuTe needs apart (cute_keeps_apart()).
 
+        Nor does a CuTe loop over splits that do not divide x take an add at an index. None
+        of its start configs compiles with one (stages_rows()).
+
         The side over x takes no producer of its reductions
         (holds_reduction_prologue()). For
             y = x * x; return x.sum(1), x.sum(0), y, y.sum(0)
@@ -949,6 +953,12 @@ class HelionScheduling(SIMDScheduling):
         joined = run is not None and run.only_joins(pair.node2, node2)
         if cute_keeps_apart(*pair.get_nodes(), node2, joined=joined):
             return False
+        if helion_config.backend == "cute" and adds_in_place(node2):
+            x, _ = MixOrderReduction.get_numel_rnumel(pair.node1)
+            if int(x) % mix_order_split(
+                int(x), cast("torch.device", pair.get_device())
+            ):
+                return False
         if joined and node2.is_reduction():
             return False
         if node1 is not pair.node2:

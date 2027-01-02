@@ -1653,6 +1653,15 @@ def cute_keeps_apart(*groups: BaseSchedulerNode, joined: bool) -> bool:
     )
 
 
+def adds_in_place(*groups: BaseSchedulerNode) -> bool:
+    """Whether `groups` add to an array at an index (accumulate=True), with an atomic."""
+    return any(
+        isinstance(dep, MemoryDep) and dep.mode is not None
+        for group in groups
+        for dep in group.read_writes.writes
+    )
+
+
 def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     """Whether a search has start configs that CuTe compiles for a loop over splits that
     do not divide x,
@@ -1668,13 +1677,9 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     rows from the last to the first at some lengths (x.flip(0) for 384 values, not for
     257). No such loop was timed, and they stay apart.
 
-    This holds for the two nodes that make up the pair. What joins them later is not
-    asked (HelionScheduling._pair_takes()).
-
-    Rows of 128 values or fewer stay in kernels of their own. The backward of a norm over
-    bf16 rows, on a GB300, one loop against those: 0.4x to 0.6x at 16 and 32 values,
-    0.8x to 1.0x at 96 and 128, 0.9x to 1.3x at 160 to 200, 0.9x to 1.5x at 257, and
-    1.1x to 1.6x at 512."""
+    This holds for the two nodes that make up the pair. Of what joins them later,
+    HelionScheduling._pair_takes() asks only whether it has such an add. Nor is it asked
+    here whether the loop pays (fusion_plan)."""
     xnumel, rnumel = map(int, MixOrderReduction.get_numel_rnumel(rows))
     computed = rows.get_buffer_names() | other.get_buffer_names()
     real = rows.scheduler.mutation_real_name
@@ -1731,13 +1736,12 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
         for size in node._body.indirect_var_ranges.values()
     ]
     return (
-        rnumel > 128
-        and staged_row_seeds()
+        staged_row_seeds()
         and any(map(loads_rows, rows.read_writes.reads))
         # Rows of a view can overlap. Then they have more elements than its storage.
         and all(indexes_with_int32([size, rnumel]) for size in (xnumel, *tables))
         and all(indexes_with_int32([size]) for size in reached)
-        and all(dep.mode is None for dep in accesses)
+        and not adds_in_place(rows, other)
     )
 
 
