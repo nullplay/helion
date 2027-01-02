@@ -2237,7 +2237,8 @@ for a loop that only adds rows to rows of a table that it looks up, the layout t
 adds them in packets (`cute_atomic_add_slots.py`, only with
 `autotune_effort="none"`), for a pointwise loop over several axes the seed that a
 model of the launch takes for the fastest (`autotune/pointwise_cost.py`: the cache
-lines that an SM serves, the blocks, and the waits of a thread for its loads), and for
+lines that an SM serves, the blocks, and the waits of a thread for its loads, also at
+places that are computed from the tiles, as in `x[j.index + 256 * i.index]`), and for
 a loop that writes or carries something for each column of its rows the first seed
 with several threads for a row (`cute_lane_carry_rows.unsearched_row_defaults`).
 Nothing compares the results of such a config with those of another one, so these
