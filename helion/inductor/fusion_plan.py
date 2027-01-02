@@ -454,7 +454,8 @@ def _launches(groups: Sequence[BaseSchedulerNode]) -> Iterator[Traffic]:
 
 def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
     """Of the groups that one run of the fusion left. The loops of a list share a
-    launch (GroupForeach)."""
+    launch (GroupForeach). Other small ones can, too, but that is no reason for a plan that
+    has more of them: a launch that it saves there can cost it as much in its large kernels."""
     groups = [
         group
         for node in nodes
@@ -462,7 +463,8 @@ def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
         if not isinstance(group, NopKernelSchedulerNode)
     ]
     # It can put a node's loops back in order. SchedulerState saves them, too.
-    joined = sum(len(loops) - 1 for loops in foreach_groups(nodes))
+    lists = foreach_groups(nodes, small=False)
+    joined = sum(len(loops) - 1 for loops in lists)
     return sum(_launches(groups), Traffic(launches=-joined))
 
 

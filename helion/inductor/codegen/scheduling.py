@@ -105,43 +105,63 @@ _HAS_MATMUL_ROW_EPILOGUE = hasattr(
 )
 
 
-class ListLoops(ForeachKernelSchedulerNode):
-    """The loops of a torch._foreach list or of the copies of a cat that share a
-    launch (HelionScheduling.codegen_combo_kernel())."""
+class JoinedLoops(ForeachKernelSchedulerNode):
+    """The loops of several kernels in one launch (HelionScheduling.codegen_combo_kernel())."""
 
 
-# What the loops of a list may load and store for each launch that they save. A launch
-# less saves about 2 us, whatever the loops do. But the loops of a launch share a block
-# size, and that can cost a part of their time, which grows with their bytes.
+# A loop that moves at most this many bytes joins any others. It takes less time than the
+# launch that this saves, about 2 us.
+SMALL_LOOP_BYTES = 2**20
+
+# What the loops of a launch may load and store for each launch that they save. Longer ones
+# than the above join if they are of one list. They share a block size with the others, and
+# that can cost a part of their time, which grows with their bytes.
 LIST_BYTES_A_LAUNCH = 32_000_000
 
 
 def is_flat(node: BaseSchedulerNode) -> bool:
-    """Whether the kernel of `node` is one loop over a single axis:
+    """Whether the kernel of `node` is one loop over a single axis, that of a reduction with
+    its whole rdim:
 
         for tile_x in hl.tile(4096):
             out0[tile_x] = in0[tile_x] + 1.5
 
-    Not for a reduction, for x[i, j] + y[j], or for a kernel with a masked part,
-    whose axis can become several loops (HelionKernel.segment_axis())."""
+        for tile_x in hl.tile(384):
+            tmp0 = in0[:, tile_x]
+            tmp1 = torch.sum(tmp0, -2)
+            out0[tile_x] = tmp1
+
+    Not for x[i, j] + y[j], for a matmul, or for a kernel with a masked part, whose axis can
+    become several loops (HelionKernel.segment_axis())."""
     if (
         not isinstance(node, (SchedulerNode, FusedSchedulerNode))
         or node.is_template()
         or node.is_extern()
-        or node.is_reduction()
     ):
         return False
     nodes = [*node.get_nodes()]
-    _, (numel, _) = nodes[0].group
-    if not isinstance(numel, sympy.Integer) or masked_parts(nodes):
+    if any(map(has_dot, nodes)) or masked_parts(nodes):
         return False
-    tiling, _ = HelionScheduling.get_tiling_and_scores(nodes, numel)
+    numel, rnumel = loop_sizes(nodes)
+    if (
+        not isinstance(numel, sympy.Integer)
+        or not isinstance(rnumel, sympy.Integer)
+        or rnumel > UNROLLED_RDIM_MAX
+    ):
+        return False
+    tiling, _ = HelionScheduling.get_tiling_and_scores(nodes, numel, rnumel)
     return len(tiling) == 2
 
 
+def loop_sizes(nodes: Sequence[BaseSchedulerNode]) -> tuple[sympy.Expr, sympy.Expr]:
+    """The elements that the kernel of `nodes` loops over, and those of its rdim."""
+    sizes = (node.group[1] for node in nodes if node.is_reduction())
+    return cast("tuple[sympy.Expr, sympy.Expr]", next(sizes, nodes[0].group[1]))
+
+
 def moved_bytes(node: BaseSchedulerNode) -> int:
-    """What the loop of a flat `node` loads and stores, but for the boundaries that a
-    torch.searchsorted in it reads (a StarDep)."""
+    """What the loop of a flat `node` (is_flat()) loads and stores, but for the boundaries
+    that a torch.searchsorted in it reads (a StarDep)."""
     names = node.get_operation_names()
     removed = node.scheduler.can_buffer_be_removed_through_fusion
     stores = (dep for dep in node.read_writes.writes if not removed(dep.name, names))
@@ -153,13 +173,18 @@ def moved_bytes(node: BaseSchedulerNode) -> int:
     )
 
 
-def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNode]]:
+def foreach_groups(
+    nodes: list[BaseSchedulerNode], *, small: bool = True
+) -> list[list[BaseSchedulerNode]]:
     """The kernels among `nodes`, a schedule after fusion, that share a launch
-    (GroupForeach): flat loops over the tensors of one list. A list leaves out its
-    longest loops until it moves at most LIST_BYTES_A_LAUNCH for each launch saved.
+    (GroupForeach): loops over one axis (is_flat()) that do not wait for each other. Those
+    of reductions have a launch of their own, as they want smaller blocks. A loop that moves
+    more than SMALL_LOOP_BYTES joins only if it is of a list, and without `small` no other
+    does. A launch leaves out its longest loops until it moves at most LIST_BYTES_A_LAUNCH for
+    each launch saved.
 
     Only for a search. The default config of a kernel is made for one loop nest, and
-    a block size that suits a loop alone need not suit a list."""
+    a block size that suits a loop alone need not suit the others."""
     if (
         not nodes
         or config.cuda_backend != "helion"
@@ -182,8 +207,14 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
         for origin in node.node.get_origins()
         if origin.target is torch.ops.aten.cat.default
     )
-    if not lists:
-        return []
+    # A pair of reductions over r and over x ends its split sums itself
+    # (HelionKernel.mix_order_partial_finishes()).
+    paired = {
+        name
+        for node in nodes
+        if isinstance(node, FusedMixOrderReductions)
+        for name in node.get_buffer_names()
+    }
     scheduler = nodes[0].scheduler
     scheduler.nodes = nodes
     # Conditionals can run collectives, which hang if two ranks start them in another
@@ -199,30 +230,30 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
     # Kernels of one level do not depend on each other. Those of a list can, as in
     # torch._foreach_add_([a, b], [b, a]).
     for level in scheduler._topological_sort_nodes():
-        # The last group of each list on a device, in a stream and a memory pool, and
-        # how many tensors it has.
+        # The last group of each kind on a device, in a stream and a memory pool, and how
+        # many tensors it has.
         last: dict[tuple[Any, ...], tuple[list[BaseSchedulerNode], int]] = {}
         for node in level:
             device = node.get_device()
-            origin = next(
-                (
-                    origin
-                    for sn in node.get_nodes()
-                    if isinstance(sn.node, ComputedBuffer)
-                    for origin in sn.node.get_origins()
-                    if origin in lists
-                ),
-                None,
-            )
-            if origin is None or device is None or device.type != "cuda":
+            if device is None or device.type != "cuda":
                 continue
+            listed = not node.is_reduction() and any(
+                origin in lists
+                for sn in node.get_nodes()
+                if isinstance(sn.node, ComputedBuffer)
+                for origin in sn.node.get_origins()
+            )
             # A split sum can leave a kernel that it did not take with the loops of the
             # split, [784, 64, 128] for the 6422528 elements of a flat one.
             restore_unfused_reindex(node)
-            if not is_flat(node):
+            if (
+                not (listed or small and moved_bytes(node) <= SMALL_LOOP_BYTES)
+                or not is_flat(node)
+                or any(dep.name in paired for dep in node.read_writes.reads)
+            ):
                 continue
             context = scheduler._combo_kernel_context_key(node)
-            key = (origin, *context)
+            key = (node.is_reduction(), *context)
             tensors = len(node.read_writes.reads) + len(node.read_writes.writes)
             group, count = last.get(key, ([], 0))
             if not group or count + tensors > config.combo_kernel_max_num_args:
@@ -239,8 +270,8 @@ def foreach_groups(nodes: list[BaseSchedulerNode]) -> list[list[BaseSchedulerNod
 
 
 class GroupForeach(CustomSchedulerPass):
-    """Inductor's post-fusion pass that puts the kernels of each list into one launch
-    (foreach_groups()).
+    """Inductor's post-fusion pass that puts small kernels, and those of a list, into one
+    launch (foreach_groups()).
 
     It comes after fusion, as fusion saves loads and stores, not only launches. For
     torch._foreach_mul([x, y], [x, x]), two loops would load x twice:
@@ -261,7 +292,7 @@ class GroupForeach(CustomSchedulerPass):
         for group in foreach_groups(nodes):
             scheduler = group[0].scheduler
             _, stream, pool = scheduler._combo_kernel_context_key(group[0])
-            loops = ListLoops(scheduler, group, use_custom_partition_algo=False)
+            loops = JoinedLoops(scheduler, group, use_custom_partition_algo=False)
             scheduler.node_to_stream[loops] = stream
             scheduler.node_to_mempool[loops] = pool
             for name in loops.get_operation_names():
@@ -1188,7 +1219,7 @@ class HelionScheduling(SIMDScheduling):
     def codegen_combo_kernel(
         self, combo_kernel_node: ForeachKernelSchedulerNode
     ) -> None:
-        """One kernel for the loops of a list (GroupForeach), a loop for each. For
+        """One kernel for loops that share a launch (GroupForeach). For
         torch._foreach_add([x, y], 1.5) over 512 and 256 elements:
 
             block_x = hl.register_block_size(512)
@@ -1202,7 +1233,7 @@ class HelionScheduling(SIMDScheduling):
                 tmp1 = 1.5
                 tmp2 = tmp0 + tmp1
                 out1[tile_x] = tmp2"""
-        if not isinstance(combo_kernel_node, ListLoops):
+        if not isinstance(combo_kernel_node, JoinedLoops):
             # SIMDScheduling's combo kernels are Triton's: "expected
             # self.kernel_type to subclass TritonKernel". Some versions of
             # PyTorch group nodes for config.combo_kernels without asking the
@@ -1212,11 +1243,14 @@ class HelionScheduling(SIMDScheduling):
         for member in combo_kernel_node.get_subkernel_nodes():
             nodes = [*member.get_nodes()]
             check_supported(nodes)
-            numel, _ = cast("tuple[sympy.Expr, sympy.Expr]", nodes[0].group[1])
-            schedule = self.generate_node_schedule(nodes, numel, sympy.S.One)
-            features = SIMDKernelFeatures(schedule, numel, sympy.S.One)
-            tiling = self.create_tiling([numel], [sympy.S.One])
-            loops.append(HelionKernel(tiling, features=features, shares_block=True))
+            numel, rnumel = loop_sizes(nodes)
+            schedule = self.generate_node_schedule(nodes, numel, rnumel)
+            features = SIMDKernelFeatures(schedule, numel, rnumel)
+            tiling = self.create_tiling([numel], [rnumel])
+            (loop,) = self.create_kernel_choices(
+                features, [tiling], {"features": features, "shares_block": True}
+            )
+            loops.append(cast("HelionKernel", loop))
         # Longest first: the short tails then come together, at the end of the launch.
         # And the first loop bounds the block sizes of the search.
         loops.sort(key=lambda loop: -int(loop.extents["x"]))
