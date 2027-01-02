@@ -1130,13 +1130,12 @@ class HelionScheduling(SIMDScheduling):
                 ws[0, tile_y, :] = part0
         and then (see ``HelionKernel.mix_order_partial_finishes()``)
             helion_partials_sum_1(
-                workspace_0[0 : 4608000].view(9000, 512), buf3.view(-1)
-            )
+                reinterpret_tensor(workspace_0, (9000, 512), (512, 1), 0), buf3)
         or, of many splits of few columns (``splits_partials_sum()``),
             buf3 = partials_sum_100003_32_cuda0(
-                [workspace_0[0 : 3200096].view(100003, 32)]
+                [reinterpret_tensor(workspace_0, (100003, 32), (32, 1), 0)]
             )[0].view([32])
-        or, at ``autotune_effort="none"`` or with dynamic extents,
+        or, at ``autotune_effort="none"``,
             buf3 = workspace_0[0 : 4608000].view(9000, 512).sum(dim=0).view([512])"""
         check_supported(node.get_nodes())
         numel, _ = MixOrderReduction.get_numel_rnumel(node.node1)

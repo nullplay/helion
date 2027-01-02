@@ -142,8 +142,8 @@ def predecessor(wrapper: PythonWrapperCodegen) -> str | None:
 
 
 def _buffer(arg: str) -> str:
-    """The buffer a call argument passes: ``buf0`` of ``buf0``,
-    ``buf0.view(64, 128, 3072)`` or ``reinterpret_tensor(buf0, ...)``."""
+    """The buffer a call argument passes: ``buf0`` of ``buf0`` or
+    ``reinterpret_tensor(buf0, ...)``."""
     inner = re.match(r"reinterpret_tensor\(\s*(\w+)", arg)
     if inner is not None:
         return inner.group(1)

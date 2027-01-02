@@ -6551,8 +6551,8 @@ class TestMixOrderPartialsSum(TestCase):
         )
         self.assertRegex(
             searched,
-            r"helion_partials_sum_\d+\(workspace_0\[[^\]]*\]\.view\(1024, 512\), "
-            r"buf\d+\.view\(-1\)\)",
+            r"helion_partials_sum_\d+\("
+            r"reinterpret_tensor\(workspace_0, \(1024, 512\), \(512, 1\), 0\), buf\d+\)",
         )
         self.assertNotIn(".sum(dim=0)", searched)
         self.assertIn("head0 = in0[:1024].view(128, 8, 512)", searched)
@@ -6572,7 +6572,8 @@ class TestMixOrderPartialsSum(TestCase):
         )
         self.assertRegex(
             code,
-            r"= partials_sum_16384_32_cuda0\(\[workspace_0\[[^\]]*\]\.view\(16384, 32\)\]\)\[0\]",
+            r"= partials_sum_16384_32_cuda0\("
+            r"\[reinterpret_tensor\(workspace_0, \(16384, 32\), \(32, 1\), 0\)\]\)\[0\]",
         )
         self.assertNotIn("helion_partials_sum", code)
         _, first, second = SOURCE_RE.findall(code)
@@ -6712,7 +6713,7 @@ class TestMixOrderPartialsSum(TestCase):
         `total`, by running its statements on the CPU."""
         body = code[code.index("def call(") : code.index("del workspace_0")]
         partials = torch.stack([total.flatten() - 1, torch.ones(total.numel())])
-        (splits,) = set(re.findall(r"\.view\((\d+), \d+\)", body))
+        (splits,) = set(re.findall(r"(?:workspace_0, |\.view)\((\d+), \d+\)", body))
         partials = torch.nn.functional.pad(partials, (0, 0, 0, int(splits) - 2))
         scope = {
             "torch": torch,

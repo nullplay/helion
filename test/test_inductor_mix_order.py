@@ -369,7 +369,8 @@ def test_the_shorter_split_has_partials_of_its_own() -> None:
         code = helion_output_code(
             _scaled, cuda_tensor(PRIME, R), autotune_effort="full"
         )
-    assert "workspace_0.view(1, 2049, 384)" in code
+    partials = "reinterpret_tensor(workspace_0, (1, 2049, 384), (786816, 384, 1), 0)"
+    assert partials in code
     # The loop loads x and stores y and the partials. Another launch adds those up.
     row = R * torch.float32.itemsize
     assert loops[-1] == fusion_plan.Traffic((2 * PRIME + 2 * 2049 + 1) * row, 2)
@@ -1467,6 +1468,29 @@ def _calls(code: str) -> int:
     return len(re.findall(calls, code.split("def call(")[1]))
 
 
+def _deletes_what_it_made(code: str) -> bool:
+    """Whether ``call`` deletes buffers that it has made, each of them once."""
+    (call,) = (
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.FunctionDef) and node.name == "call"
+    )
+    names = [
+        node
+        for node in ast.walk(call)
+        if isinstance(node, ast.Name) and re.fullmatch(r"buf\d+", node.id)
+    ]
+    alive: set[str] = set()
+    for name in sorted(names, key=lambda node: (node.lineno, node.col_offset)):
+        if isinstance(name.ctx, ast.Store):
+            alive.add(name.id)
+        elif isinstance(name.ctx, ast.Del):
+            if name.id not in alive:
+                return False
+            alive.remove(name.id)
+    return True
+
+
 def _two_casts(x, z):
     y = x * x.sum(-1, keepdim=True)
     return y, y.sum(0).bfloat16(), (y * x).sum(0).bfloat16()
@@ -1583,6 +1607,15 @@ def test_one_launch_ends_the_sums_of_a_loop(
     assert fold.count("for tile_x in hl.tile(384, block_size=block_x):") == len(casts)
     assert fold.count("for tile_r in hl.tile(256, block_size=block_r):") == len(casts)
     assert _calls(code) == launches
+    partials = r"reinterpret_tensor\(workspace_0, \(2048, 384\), \(384, 1\), (\d+)\)"
+    offsets = [int(offset) for offset in re.findall(partials, code)]
+    assert offsets == [i * 2048 * 384 for i in range(len(casts))]
+    # It stores to flat tensors, and one of these sums is [1, 384].
+    (launch,) = re.findall(r"\bhelion_partials_sum_\d+\((?!helion).*", code)
+    flat = re.findall(r"reinterpret_tensor\(buf\d+, \(384, \), \(1, \), 0\)", launch)
+    assert len(flat) == (fn is _cast_and_sum)
+    # A sum that the launch casts has no buffer.
+    assert _deletes_what_it_made(code)
 
 
 @_needs_finishes

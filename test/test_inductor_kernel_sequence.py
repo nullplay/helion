@@ -778,7 +778,7 @@ def test_a_kernel_behind_another_keys_its_module_on_the_buffers_they_share() -> 
 
     behind = key(["tmp", "out"])
     assert behind != key(["y", "out"])
-    assert behind == key(["tmp.view(4, 4)", "out"])
+    assert behind == key(["reinterpret_tensor(tmp, (4, 4), (4, 1), 0)", "out"])
 
 
 @pytest.mark.parametrize(
