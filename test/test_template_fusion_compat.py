@@ -32,6 +32,7 @@ import helion.language as hl
 from helion.runtime.kernel import BoundKernel
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.cpu_only
@@ -922,7 +923,7 @@ def _code_with_a_prologue_fused_into_x(
         epilogue_keep_store=set(),
         prologue_vars={"x": {"result": "x_res", "xindex": "x_idx", "xmask": "x_msk"}},
         prologue_fused_params={"x"},
-        prologue_has_source={"x"},
+        prologue_source_names={"x": "x_source"},
     )
     load_transform = functools.partial(
         template_buffer.HelionTemplateBuffer._codegen_prologue_fusion,
@@ -934,6 +935,293 @@ def _code_with_a_prologue_fused_into_x(
             bound, config, symbolic_input_layouts=False, load_transform=load_transform
         )
     return template_buffer.unparse(root, output_origin_lines=False)
+
+
+def _run_fused(
+    kernel: helion.Kernel,
+    sources: dict[str, str | None],
+    args: tuple[torch.Tensor, ...],
+    passed: tuple[torch.Tensor, ...],
+    texts: dict[str, str],
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_params: tuple[str, ...] = (),
+) -> str:
+    """Render ``kernel`` with a prologue fused into the load of each parameter in
+    ``sources`` (by the name of its source, None without one) and an epilogue into the
+    store of the last one.  Run it with what Inductor writes in the places of the
+    placeholders (``texts``)."""
+    from helion._compiler._inductor import template_buffer
+
+    *_, last = kernel.signature.parameters
+    metadata = template_buffer._FusionMetadata(
+        epilogue_idx_by_param={last: 0},
+        epilogue_keep_store=set(),
+        prologue_vars={
+            name: {key: f"{name}_{key}" for key in ("result", "xindex", "xmask")}
+            for name in sources
+        },
+        prologue_fused_params=set(sources),
+        prologue_source_names={n: source for n, source in sources.items() if source},
+    )
+    buffer = SimpleNamespace(_fusion_metadata=metadata, get_size=lambda: [8])
+    template = template_buffer.HelionTemplateBuffer
+    with mock_cuda_unavailable():
+        root = template_buffer.render_inductor_ast(
+            cpu_bind(kernel, args),
+            helion.Config(block_sizes=[8]),
+            symbolic_input_layouts=False,
+            load_transform=functools.partial(template._codegen_prologue_fusion, buffer),
+            store_transform=functools.partial(
+                template._codegen_epilogue_fusion, buffer
+            ),
+            extra_params=[*extra_params, "_out_ptr0"],
+            taken_names=template._names_of_text(buffer, texts),
+        )
+    code = template_buffer.unparse(root, output_origin_lines=False)
+    for placeholder, text in texts.items():
+        assert placeholder in code
+        code = code.replace(placeholder, text)
+    interpret_triton_selection(code, passed, path, monkeypatch)
+    return code
+
+
+_STORED = "tl.store(_out_ptr0 + x_epilogue0_0, _kernel_val_0 + 1.0)"
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_the_launch(
+    options: torch.Tensor, params: torch.Tensor, debug: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(params.size(0)):
+        debug[tile] = params[tile] * 4.0 + options[tile]
+    return debug
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_variables(
+    load: torch.Tensor, indices_0: torch.Tensor, v_0: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(indices_0.size(0)):
+        v_0[tile] = indices_0[tile] * 4.0 + load[tile]
+    return v_0
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_another_in_the_kernel(
+    launch_pdl_1: torch.Tensor, launch_pdl: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(launch_pdl.size(0)):
+        out[tile] = launch_pdl[tile] * 4.0 + launch_pdl_1[tile]
+    return out
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_in_the_text(
+    x: torch.Tensor, _prologue_x_source: torch.Tensor, _kernel_val_0: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _kernel_val_0[tile] = _prologue_x_source[tile] * 4.0 + x[tile]
+    return _kernel_val_0
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _with_a_view_under_the_name(
+    x: torch.Tensor, params: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    params = params.view(-1)
+    for tile in hl.tile(params.size(0)):
+        out[tile] = params[tile] * 4.0 + x[tile]
+    return out
+
+
+# Each kernel has names of another kind.  A producer without a source leaves its
+# parameter unread, which then goes from the host, by the host's name, and the kernel.
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+@pytest.mark.parametrize("inlined", [False, True])
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _named_as_the_launch,
+        _named_as_variables,
+        _named_as_another_in_the_kernel,
+        _named_as_in_the_text,
+        _with_a_view_under_the_name,
+    ],
+)
+def test_a_fusion_finds_arguments_whatever_their_names(
+    kernel: helion.Kernel,
+    inlined: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inductor knows the host's names.  In the kernel, ``options`` is ``options_1``, as
+    Triton's launch has that name for itself, and ``load_1`` can be the argument ``load``.
+    Without its placeholder, a kernel would load the producer's own input, and leave the
+    consumer's output as it was."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    first, second, _ = kernel.signature.parameters
+    second_shape = (2, 4) if kernel is _with_a_view_under_the_name else (8,)
+    args = (
+        torch.arange(8.0),
+        torch.arange(8.0).view(second_shape) + 20,
+        torch.full((8,), -1.0),
+    )
+    source = None if inlined else f"_prologue_{first}_source"
+    load = f"tl.load({source} + {first}_xindex) * 2.0"
+    if inlined:
+        load = "tl.full([8], 1.0, tl.float32)"
+    out = torch.zeros(8)
+    code = _run_fused(
+        kernel,
+        {first: source},
+        args,
+        (*args[inlined:], out),
+        {
+            f"<LOAD_INPUT_{first}>": f"{first}_result = {load}",
+            "<STORE_OUTPUT_0>": _STORED,
+        },
+        tmp_path / "fused.py",
+        monkeypatch,
+    )
+    assert not inlined or f"def {kernel.name}({second}" in code
+    produced = torch.ones(8) if inlined else args[0] * 2.0
+    assert torch.equal(out, args[1].view(-1) * 4.0 + produced + 1.0)
+    assert torch.equal(args[2], torch.full((8,), -1.0))
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+def test_the_text_of_a_fusion_overwrites_no_variable_of_the_tiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel names these before anything else: ``offset_0 = tl.program_id(0) * 8``.
+    It reads them in the store, behind the text."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    args = (torch.arange(16.0), torch.arange(16.0) + 20, torch.full((16,), -1.0))
+    out = torch.zeros(16)
+    load = "offset_0 = 3; indices_0 = offset_0 + 1; options_result = "
+    _run_fused(
+        _named_as_the_launch,
+        {"options": "_prologue_options_source"},
+        args,
+        (*args, out),
+        {
+            "<LOAD_INPUT_options>": load
+            + "tl.load(_prologue_options_source + options_xindex) + indices_0",
+            "<STORE_OUTPUT_0>": _STORED,
+        },
+        tmp_path / "fused.py",
+        monkeypatch,
+    )
+    assert torch.equal(out, args[1] * 4.0 + args[0] + 4.0 + 1.0)
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_an_extra_input_on_the_host(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    _extra_input_0 = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        _extra_input_0[tile] = x[tile] + y[tile]
+    return _extra_input_0
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _named_as_an_extra_input_in_the_loop(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _extra_input_0 = x[tile] * 2.0
+        out[tile] = _extra_input_0 + y[tile]
+    return out
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+def test_a_variable_takes_no_place_of_an_extra_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host function gets Inductor's tensor by that name.  A host variable would
+    be passed in its place, and is refused.  One of the kernel gets another name."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    from helion._compiler._inductor.template_buffer import render_inductor_ast
+
+    with (
+        mock_cuda_unavailable(),
+        pytest.raises(AssertionError, match="variables of the host: .*_extra_input_0"),
+    ):
+        render_inductor_ast(
+            cpu_bind(
+                _named_as_an_extra_input_on_the_host, (torch.zeros(8), torch.zeros(8))
+            ),
+            helion.Config(block_sizes=[8]),
+            symbolic_input_layouts=False,
+            extra_params=["_extra_input_0"],
+        )
+
+    args = (torch.arange(8.0), torch.arange(8.0) + 20, torch.full((8,), -1.0))
+    further, out = torch.arange(8.0) * 100, torch.zeros(8)
+    _run_fused(
+        _named_as_an_extra_input_in_the_loop,
+        {},
+        args,
+        (*args, further, out),
+        {
+            "<STORE_OUTPUT_0>": "tl.store(_out_ptr0 + x_epilogue0_0, _kernel_val_0"
+            " + tl.load(_extra_input_0 + x_epilogue0_0))"
+        },
+        tmp_path / "fused.py",
+        monkeypatch,
+        extra_params=("_extra_input_0",),
+    )
+    assert torch.equal(out, args[0] * 2.0 + args[1] + further)
+
+
+@helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+def _reads_a_size_of_params(
+    x: torch.Tensor, params: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(params.size(0)):
+        out[tile] = x[tile] * 3.0
+    return out
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+@pytest.mark.parametrize("source", ["_prologue_params_source", "_extra_input_0"])
+@pytest.mark.parametrize("kernel", [_named_as_the_launch, _reads_a_size_of_params])
+def test_a_source_of_several_inputs_is_read_by_one_name(
+    kernel: helion.Kernel, source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first two parameters get the same tensor, and Inductor fuses what produces it.
+    Its text has one name for the source, also for the one that the kernel does not load.
+    Or that of an argument of its own, which the epilogue reads it by."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    first, second, _ = kernel.signature.parameters
+    extra = (source,) if source.startswith("_extra") else ()
+    loads = {
+        f"<LOAD_INPUT_{name}>": f"{name}_result = tl.load({source} + {name}_xindex) * 2.0"
+        for name in (first, second)
+        if name == first or kernel is _named_as_the_launch
+    }
+    given, last, out = torch.arange(8.0), torch.full((8,), -1.0), torch.zeros(8)
+    _run_fused(
+        kernel,
+        {first: source, second: source},
+        (given, given, last),
+        (given, given, last, *([given] if extra else []), out),
+        loads | {"<STORE_OUTPUT_0>": _STORED},
+        tmp_path / "fused.py",
+        monkeypatch,
+        extra,
+    )
+    assert torch.equal(out, given * (10.0 if len(loads) > 1 else 6.0) + 1.0)
 
 
 def _a_row_in_two_reductions_args(
@@ -988,7 +1276,7 @@ def test_a_fused_input_loaded_at_two_sites_through_an_int_argument(
     # Here the prologue doubles ``x``.
     code = code.replace(
         "<LOAD_INPUT_x>",
-        "x_res = tl.load(x + x_idx, None if x_msk is True else x_msk) * 2.0",
+        "x_res = tl.load(x_source + x_idx, None if x_msk is True else x_msk) * 2.0",
     )
     x, low, high, _ = args = _a_row_in_two_reductions_args(row)
     interpret_triton_selection(code, args, tmp_path / "fused.py", monkeypatch)
@@ -1039,6 +1327,38 @@ def test_fused_loads_at_two_int_arguments_keep_failing_the_check() -> None:
             (torch.zeros(3, 8), torch.zeros(8), torch.zeros(8), 1, 0),
             helion.Config(block_sizes=[8]),
         )
+
+
+@pytest.mark.parametrize("peaks", [(None,), (1, None)])
+def test_a_search_goes_on_without_memory_statistics(
+    monkeypatch: pytest.MonkeyPatch, peaks: tuple[int | None, ...]
+) -> None:
+    """An allocator that the application installs has none, nor has a PyTorch without an
+    accelerator.  After an illegal address the device gives none any more, which must
+    not take the place of that error."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+
+    from helion._compiler._inductor.template_buffer import _peak_memory_kept
+
+    for error in (None, KeyError("search")):
+        readings = iter(peaks)
+
+        def read_peak(readings: Iterator[int | None] = readings) -> int:
+            if (peak := next(readings)) is None:
+                raise RuntimeError("no statistics")
+            return peak
+
+        monkeypatch.setattr(torch.accelerator, "max_memory_allocated", read_peak)
+        with (
+            pytest.raises(KeyError, match="search")
+            if error
+            else contextlib.nullcontext(),
+            _peak_memory_kept(),
+        ):
+            if error:
+                raise error
+        assert next(readings, "all read") == "all read"
 
 
 def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
@@ -1095,11 +1415,16 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
             )
             reads_inductor_call_facts = False
             env = SimpleNamespace(
-                backend=SimpleNamespace(autotune=autotune), process_group_name=None
+                backend=SimpleNamespace(
+                    autotune=autotune, supports_inductor_fusion=True
+                ),
+                process_group_name=None,
             )
 
             # (a kernel that searches: its refusals are no default's)
-            kernel = SimpleNamespace(_fixed_config_kind=lambda force: None)
+            kernel = SimpleNamespace(
+                _fixed_config_kind=lambda force: None, _specialization_generation=0
+            )
             _with_fallback = BoundKernel._with_fallback
 
             def _user_provided_config(self) -> None:
@@ -1111,6 +1436,7 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
         template._bound_kernel = bound  # type: ignore[assignment]
         template._autotune_args = (torch.empty(4),)
         template._shared_views = False
+        template._fusion_metadata = None
         return template, calls, bound
 
     def render(
@@ -1134,9 +1460,21 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
     monkeypatch.setattr(
         HelionTemplateBuffer,
         "_make_bench_kernel_factory",
-        lambda self, hook_outputs: lambda config: (lambda *args: None, None),
+        lambda self, hook_outputs, launch_examples: (
+            lambda config: (
+                lambda *args: None,
+                None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        HelionTemplateBuffer,
+        "_config_tuned_alone",
+        lambda self, facts: helion.Config(block_sizes=[32]),
     )
     monkeypatch.setattr(HelionTemplateBuffer, "_build_and_unparse", render)
+    # (A PyTorch without an accelerator refuses this.)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hooks = {"epilogue": "relu"}
 
     def kept(bound: object) -> list[list[int]]:
@@ -1159,13 +1497,20 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
             template._finalize_codegen(hooks)
     assert calls == [False, True]
     # A search that raises: its error, then the refusal with no search.
-    template, calls, bound = lowering(ends=(exc.NoConfigFound(),))
-    with pytest.raises(exc.NoConfigFound):
+    template, calls, bound = lowering(ends=(RuntimeError("no search"),))
+    with pytest.raises(RuntimeError, match="no search"):
         template._finalize_codegen(hooks)
     with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
         template._finalize_codegen(hooks)
     assert calls == [False, True]
     assert kept(bound) == [[8]]
+    # A search that finds no config: the kernel is tuned alone, and that is kept.
+    template, calls, bound = lowering(ends=(exc.NoConfigFound(),))
+    for _ in range(2):
+        with pytest.raises(Rendered, match="32"):
+            template._finalize_codegen(hooks)
+    assert calls == [False, True]
+    assert kept(bound) == [[32]]
     # A search that was interrupted is no answer: the next lowering asks
     # the cache and tunes again.
     template, calls, bound = lowering(ends=(KeyboardInterrupt(),))

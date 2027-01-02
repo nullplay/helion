@@ -707,6 +707,7 @@ class DeviceFunction:
             for x in config
             if x.startswith("_triton_config_")
         )
+        self.namespace._used_names.update(codegen._taken_names)
         self._variable_renames: dict[str, list[str]] = {}
         # The FX value of each merged variable (``merge_variable_names``).
         self.merged_values: dict[str, object] = {}
@@ -717,7 +718,8 @@ class DeviceFunction:
         self.placeholder_args: set[str] = set()
         # Sourceless prologue params (e.g. ones_like) that are fully inlined
         # by the prologue hook.  These should be DCE'd away and also removed
-        # from the host function signature (populated by _codegen_prologue_fusion).
+        # from the host function signature (populated by _codegen_prologue_fusion,
+        # with the host's names).
         self.sourceless_prologue_params: set[str] = set()
         self.block_size_var_cache: dict[tuple[int, ...], str] = {}
         self.expr_to_var_info: dict[sympy.Expr, VarInfo] = {}
@@ -2448,7 +2450,7 @@ class DeviceFunction:
             )
         if key not in self._tensor_properties:
             arg = self.tensor_arg(fake_value)
-            prop = prop_cls(f"{arg.name}_{prefix}_{dim}", arg, dim)
+            prop = prop_cls(self.new_var(f"{arg.name}_{prefix}_{dim}"), arg, dim)
             self.arguments.append(prop)
             self._tensor_properties[key] = prop
         return cast("_P", self._tensor_properties[key])

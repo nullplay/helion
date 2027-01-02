@@ -34,6 +34,7 @@ from .ast_read_writes import definitely_does_not_have_side_effects
 from .compile_environment import CompileEnvironment
 from .cross_loop_report import log_once
 from .device_function import DeviceFunction
+from .device_function import TensorArg
 from .emitter_protocols import KernelTransforms
 from .helper_function import CodegenInterface
 from .inductor_lowering import CodegenState
@@ -246,13 +247,15 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         store_transform: Callable[..., ast.AST] | None = None,
         load_transform: Callable[..., ast.AST] | None = None,
         extra_params: list[str] | None = None,
+        taken_names: Collection[str] = (),
         codegen_graphs: list[GraphInfo] | None = None,
     ) -> None:
         # Initialize NodeVisitor first
         NodeVisitor.__init__(self)
 
-        # Must be set before DeviceFunction is created so device_function.codegen._extra_params is available immediately.
+        # DeviceFunction reads both when it is created.
         self._extra_params: list[str] = extra_params or []
+        self._taken_names = taken_names
 
         assert not (
             collisions := {a.arg for a in func.args.args} & set(self._extra_params)
@@ -1937,6 +1940,7 @@ def generate_ast(
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
+    taken_names: Collection[str] = (),
     _codegen_graphs: list[GraphInfo] | None = None,
     _memory_counters: dict[str, int] | None = None,
     _host_prefix: list[ast.AST] | None = None,
@@ -1953,6 +1957,8 @@ def generate_ast(
     ``GenerateAST`` (``prologue_first_indexing``), so a retry starts it afresh.
     The policy may also start all of this over, from the first config
     (``RetryPolicy.run``).
+
+    ``taken_names``: no argument or variable of the kernel gets one of them.
     """
     from .device_ir import refuse_replaced_power_scalars
 
@@ -1972,6 +1978,7 @@ def generate_ast(
                         store_transform=store_transform,
                         load_transform=load_transform,
                         extra_params=extra_params,
+                        taken_names=taken_names,
                         _codegen_graphs=_codegen_graphs,
                         _memory_counters=_memory_counters,
                         _host_prefix=_host_prefix,
@@ -2041,6 +2048,7 @@ def _generate_ast(
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
+    taken_names: Collection[str] = (),
     _codegen_graphs: list[GraphInfo] | None = None,
     _memory_counters: dict[str, int] | None = None,
     _host_prefix: list[ast.AST] | None = None,
@@ -2083,6 +2091,7 @@ def _generate_ast(
             store_transform=store_transform,
             load_transform=load_transform,
             extra_params=extra_params,
+            taken_names=taken_names,
             codegen_graphs=_codegen_graphs,
         )
         if _memory_counters is not None:
@@ -2228,7 +2237,9 @@ def _generate_ast(
             # Assert sourceless prologue params were actually removed by DCE
             if codegen.device_function.sourceless_prologue_params:
                 remaining = codegen.device_function.sourceless_prologue_params & {
-                    arg.name for arg in codegen.device_function.arguments
+                    arg._host_str
+                    for arg in codegen.device_function.arguments
+                    if isinstance(arg, TensorArg)
                 }
                 assert not remaining, (
                     f"sourceless prologue params not removed by DCE: {remaining}"
@@ -2246,6 +2257,12 @@ def _generate_ast(
                     for statement in final_host_statements
                 ]
 
+            # The launch would pass a variable of the host in the place of an argument:
+            # ``_extra_input_0 = torch.empty_like(x)``.
+            written = ReadWrites.from_list(final_host_statements).writes
+            assert not (collisions := written.keys() & set(codegen._extra_params)), (
+                f"extra_params names collide with variables of the host: {collisions}"
+            )
             host_def = func.codegen_function_def(
                 final_host_statements,
                 extra_params=codegen._extra_params,

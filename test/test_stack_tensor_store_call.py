@@ -2222,7 +2222,7 @@ def test_synthetic_pointer_tables_never_reach_a_tuner(monkeypatch, given) -> Non
             buf = node.get_template_node()
             if not isinstance(buf, HelionTemplateBuffer):
                 continue
-            buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), set())
+            buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), {})
             buf._prologue_source_buffers = {}
             buf._extra_params = []
             if buf._helion_kernel is read:
@@ -2621,7 +2621,7 @@ def test_inductor_scheduler_keeps_discarded_writes(monkeypatch, caplog) -> None:
             == f"({default._named_inputs['fallback.0'].get_name()},)"
         )
         selected = scheduled[kernels.index(_existing_runtime_result)]
-        selected._fusion_metadata = _FusionMetadata({}, set(), {}, set(), set())
+        selected._fusion_metadata = _FusionMetadata({}, set(), {}, set(), {})
         selected._extra_params = []
         _, source = selected._build_and_unparse(
             selected._bound_kernel.config_spec.default_config()
@@ -3014,7 +3014,7 @@ def test_helper_write_binds_repeated_operands_for_barriers(monkeypatch) -> None:
         ]
         scratch, read, _ = buf._autotune_args
         assert (scratch is read) == (kind == "same")
-        buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), set())
+        buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), {})
         buf._extra_params = []
         _, source = buf._build_and_unparse(_helper_cross_lane.configs[0])
         counts.append(source.count("tl.debug_barrier()"))
@@ -3099,7 +3099,7 @@ def test_selected_keyword_read_and_barrier(monkeypatch) -> None:
             buf._named_inputs["scratch"].get_name()
             == first._named_inputs["items.0"].get_name()
         )
-        buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), set())
+        buf._fusion_metadata = _FusionMetadata({}, set(), {}, set(), {})
         buf._extra_params = []
         _, source = buf._build_and_unparse(_keyword_cross_lane.configs[0])
         barriers.append(source.count("tl.debug_barrier()"))

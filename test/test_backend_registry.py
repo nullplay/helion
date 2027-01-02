@@ -273,6 +273,15 @@ class TestBackendRegistry(unittest.TestCase):
         # must contain at least the triton names
         for expected in ("grid", "warmup", "num_warps", "num_stages"):
             self.assertIn(expected, result)
+        # and the options that a launch on ROCm, an XPU or TileIR has
+        for expected in (
+            "waves_per_eu",
+            "matrix_instr_nonkdim",
+            "generate_native_code",
+            "num_ctas",
+            "occupancy",
+        ):
+            self.assertIn(expected, result)
         # must be the union of all backends
         for cls in _REGISTRY.values():
             self.assertTrue(cls.reserved_launch_param_names().issubset(result))

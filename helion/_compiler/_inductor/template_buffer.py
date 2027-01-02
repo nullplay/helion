@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import ast
+from collections import defaultdict
 from contextlib import contextmanager
 from contextlib import nullcontext
+from contextlib import suppress
 import dataclasses
 import functools
 import hashlib
 import itertools
 import logging
 import os
+import textwrap
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
@@ -42,9 +45,10 @@ from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TemplateBuffer
 from torch._inductor.ir import TensorBox
 from torch._inductor.ir import is_unaligned
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.lowering import clone
 from torch._inductor.lowering import register_lowering
-from torch._inductor.select_algorithm import AlgorithmSelectorCache
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.select_algorithm import (
     ExternalTritonTemplateKernel,  # pyrefly: ignore[missing-module-attribute]
 )
@@ -55,13 +59,18 @@ from torch._inductor.utils import Placeholder
 from torch._inductor.utils import convert_shape_to_symint
 from torch._inductor.virtualized import V
 from torch._library.effects import EffectType
+from torch._prims_common import compute_required_storage_length
 from torch.utils._ordered_set import OrderedSet
 import torch.utils._pytree as pytree
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import free_symbol_is_type
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from ... import exc
 from ...autotuner.base_cache import without_a_search
+from ...autotuner.benchmark_provider import _SearchedCases
+from ...autotuner.benchmark_provider import _searching_for
 from ...language import _MEMORY_OPS
 from ...language import memory_ops
 from ...language.loops import static_range
@@ -253,13 +262,130 @@ def _input_expr(node: IRNode, base: str | None = None) -> str:
     )
 
 
+def _input_example(
+    node: IRNode, buffer: torch.Tensor, *, is_source: bool
+) -> torch.Tensor:
+    """What ``_input_expr`` names, where ``buffer`` stands for the buffer of ``node``,
+    or for the source of its prologue: in the sizes of the first call."""
+    if not isinstance(node, ReinterpretView):
+        return buffer
+    hints = V.graph.sizevars.optimization_hints
+    view = torch._C._dynamo.guards._reinterpret_tensor(  # pyrefly: ignore[missing-attribute]
+        buffer,
+        hints(node.get_size()),
+        hints(node.get_stride()),
+        *hints([node.layout.offset]),
+    )
+    return view if is_source else view.view(node.layout.dtype)
+
+
+def _span(node: IRNode) -> int:
+    """The elements from the start of ``node`` to its end, in the sizes of the first
+    call."""
+    hints = V.graph.sizevars.optimization_hints
+    return compute_required_storage_length(
+        hints(node.get_size()), hints(node.get_stride()), 0
+    )
+
+
+def _elements_read(node: SchedulerNode) -> Iterator[tuple[str, tuple[int, int]]]:
+    """The buffers that a fused ``node`` loads, each with the first element that it can
+    read in the sizes of the first call and the one behind the last.  They can lie
+    outside of a graph input, as with ``x[:8].as_strided((16,), (1,))``."""
+    hint = V.graph.sizevars.optimization_hint
+    body = node._body
+    # An index that is loaded, as in ``x[i]``, lies inside of its dim.
+    dims = {**body.var_ranges, **body.indirect_var_ranges}
+    places = {var: ValueRanges(0, max(hint(size), 1) - 1) for var, size in dims.items()}
+    for entry in body.memory_usage[MemoryUsageType.LOAD]:
+        assert entry.buffer_name is not None
+        index = sympy.sympify(body.indexing_exprs[entry.index_name])
+        sizes = index.free_symbols.difference(dims)
+        read = bound_sympy(index.subs({size: hint(size) for size in sizes}), places)
+        yield entry.buffer_name, (int(read.lower), int(read.upper) + 1)
+
+
+def _misalignment(name: str) -> int:
+    """How many elements behind an address of 16 bytes buffer ``name`` starts at the
+    first call, which Triton compiles for.  Inductor keeps the offset of a graph input
+    beside its layout.  One element where it does not know, as for what an earlier
+    kernel returned."""
+    buffer = V.graph.get_buffer(name)
+    if not is_unaligned(buffer):
+        # With ``assume_aligned_inputs`` the graph copies an input that is not.
+        return 0
+    window = max(GPU_ALIGN_BYTES // buffer.get_dtype().itemsize, 1)
+    offset = V.graph.graph_input_storage_offsets.get(name)
+    if offset is None:
+        return _example_storage_offset(buffer) % window
+    return V.graph.sizevars.optimization_hint(offset) % window
+
+
+def _buffer_example(name: str, reads: Iterable[tuple[int, int]]) -> torch.Tensor:
+    """A tensor for buffer ``name`` in a benchmark: in the sizes of the first call,
+    aligned as it is there, and with memory for all of ``reads``
+    (``_elements_read``)."""
+    buffer = V.graph.get_buffer(name)
+    hints = V.graph.sizevars.optimization_hints
+    size, stride = hints(buffer.get_size()), hints(buffer.get_stride())
+    allocated = hints(V.graph.get_allocation_size(buffer))
+    firsts, ends = zip(
+        (0, compute_required_storage_length(allocated, stride, 0)), *reads, strict=True
+    )
+    window = max(GPU_ALIGN_BYTES // buffer.get_dtype().itemsize, 1)
+    offset = _misalignment(name) - min(firsts) // window * window
+    device = buffer.get_device()
+    assert device is not None
+    return rand_strided(
+        [offset + max(ends)], [1], dtype=buffer.get_dtype(), device=device
+    ).as_strided(size, stride, offset)
+
+
+@contextmanager
+def _peak_memory_kept() -> Iterator[None]:
+    """Keep what is allocated inside out of the peak of the allocated memory.
+
+    Inductor tunes its own kernels on copies of what they write to.  It makes a copy in
+    GPU memory if that stays below the peak, and on the CPU otherwise.  A search that
+    allocates more than the graph does would have it run out of memory there.
+
+    PyTorch resets all of its peaks at once, and only this one is raised again.  Those
+    of the reserved, active and requested memory start anew if the search raised this
+    one."""
+    memory = torch.accelerator
+    peak = None
+    # No accelerator, or an allocator of the application's that keeps no statistics.
+    # Inductor reads no peak then, either.
+    with suppress(RuntimeError):
+        peak = memory.max_memory_allocated()
+    try:
+        yield
+    finally:
+        # (No lack of memory and no lost device here hides an error of the search.)
+        with suppress(RuntimeError):
+            if peak is not None and memory.max_memory_allocated() > peak:
+                # Back to what is allocated now, and up again to what it was.
+                memory.reset_peak_memory_stats()
+                missing = peak - memory.memory_allocated()
+                if missing > 0:
+                    device = memory.current_accelerator()
+                    torch.empty(missing, dtype=torch.uint8, device=device)
+
+
+# By parameter, and the memory of these that the kernel writes to, each with a copy.
+_LaunchExamples = tuple[
+    dict[str, object], list[tuple[torch.UntypedStorage, torch.UntypedStorage]]
+]
+
+
 @dataclasses.dataclass
 class _FusionMetadata:
     epilogue_idx_by_param: dict[str, int]
     epilogue_keep_store: set[str]
     prologue_vars: dict[str, dict[str, str]]
     prologue_fused_params: set[str]
-    prologue_has_source: set[str]
+    # The name in Inductor's text of the buffer that is passed for a parameter.
+    prologue_source_names: dict[str, str]
 
 
 @contextmanager
@@ -316,6 +442,7 @@ def render_inductor_ast(
     store_transform: Callable[..., ast.AST] | None = None,
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
+    taken_names: Collection[str] = (),
 ) -> ast.Module:
     """Generate ``bound_kernel``'s code for ``config`` as Inductor runs it.
 
@@ -346,6 +473,7 @@ def render_inductor_ast(
             store_transform=store_transform,
             load_transform=load_transform,
             extra_params=extra_params,
+            taken_names=taken_names,
         )
 
     with (
@@ -472,6 +600,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         self._output_spec = output_spec or {}
         self._tuning_bound_kernel: BoundKernel | None = None
         self._fusion_metadata: _FusionMetadata | None = None
+        # What ``_names_of_text`` has found.
+        self._taken_names: frozenset[str] = frozenset()
         # What the generated code reads, beyond the device loads a fused
         # prologue replaces, of the parameters each input buffer is passed
         # for: what a prologue source must match to be passed in its place
@@ -583,6 +713,22 @@ class HelionTemplateBuffer(TemplateBuffer):
                 )
         self._refresh_range_tree_node_symbols(kernel)
 
+        # Inductor's text reads a source by the host's name of a parameter that it is
+        # passed for.  In the kernel, that can be the name of something else, and a
+        # parameter that it does not load is none of its arguments.  So the source has a
+        # name of its own, or that of the argument that it is for another prologue or an
+        # epilogue.
+        sources = {
+            param_name: source
+            for param_name, source in kernel._prologue_source_buffers.items()
+            if source is not None
+        }
+        names = kernel.args.input_buffers
+        for param_name, source in sources.items():
+            names[source] = kernel._extra_inputs.get(
+                source, f"_prologue_{param_name}_source"
+            )
+
         # 2. Read pre-computed fusion metadata from kernel into a single object.
         prologue_fused_params = set(kernel._prologue_vars.keys())
         self._fusion_metadata = _FusionMetadata(
@@ -590,10 +736,8 @@ class HelionTemplateBuffer(TemplateBuffer):
             epilogue_keep_store=kernel._epilogue_keep_store,
             prologue_vars=kernel._prologue_vars,
             prologue_fused_params=prologue_fused_params,
-            prologue_has_source={
-                param_name
-                for param_name in prologue_fused_params
-                if kernel._prologue_source_buffers.get(param_name) is not None
+            prologue_source_names={
+                param_name: names[source] for param_name, source in sources.items()
             },
         )
         self._prologue_source_buffers = dict(kernel._prologue_source_buffers)
@@ -601,7 +745,10 @@ class HelionTemplateBuffer(TemplateBuffer):
         # 3. Build extra_params list from extra inputs and store targets.
         extra_params_dict: dict[str, str] = {}
         for buf, param in kernel._extra_inputs.items():
+            # An epilogue can read what an earlier kernel wrote, as the prologues above.
+            buf = real_name.get(buf, buf)
             extra_params_dict.setdefault(param, buf)
+            kernel.args.input_buffers.setdefault(buf, param)
         for buf, param in kernel._extra_store_targets.items():
             if param in extra_params_dict and extra_params_dict[param] != buf:
                 raise RuntimeError(
@@ -611,22 +758,80 @@ class HelionTemplateBuffer(TemplateBuffer):
                 )
             extra_params_dict.setdefault(param, buf)
         self._extra_params = sorted(extra_params_dict.items())
-
-        # Pre-compute benchmark example values while V.graph is available.
-        # Only needed when fusion-aware autotuning will actually run.
-        if (
-            self._autotune_args is not None
-            and self._bound_kernel.settings.autotune_with_torch_compile_fusion
-        ):
-            self._extra_param_examples = [
-                AlgorithmSelectorCache.benchmark_example_value(V.graph.get_buffer(buf))
-                for _, buf in self._extra_params
-            ]
-        else:
-            self._extra_param_examples = []
+        self._fused_epilogues = [node for node, *_ in kernel._eligible_epilogues]
 
         # Return placeholder — autotuning and AST generation happen in _finalize_codegen.
         return PartialRender("", kernel.render_hooks)
+
+    def _launch_examples(self) -> _LaunchExamples:
+        """What the launch passes (``_build_call_args``) where the kernel's own examples
+        differ from it.
+
+        In a graph of symbolic sizes the kernel's own examples have 64 in place of each
+        size.  The buffers that Inductor adds have the sizes of the first call, so the
+        code would read past their ends: there, all inputs get these sizes.  They also
+        do where the launch passes a buffer twice, for which the kernel's own examples
+        can be two."""
+        named_inputs = self._named_inputs  # pyrefly: ignore[missing-attribute]
+        sources = self._prologue_source_buffers
+        # The buffer of each parameter.  A prologue that reads none has no parameter.
+        buffer_of = {
+            param: name
+            for param, node in named_inputs.items()
+            if (name := sources.get(param, node.get_name())) is not None
+        }
+        names = [*buffer_of.values(), *dict(self._extra_params).values()]
+        all_inputs = self._symbolic_input_layouts or len({*names}) < len(names)
+        reads: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
+        for epilogue in self._fused_epilogues:
+            for read_name, read in _elements_read(epilogue):
+                reads[read_name].append(read)
+        passed: dict[str, str] = {}
+        for param, name in buffer_of.items():
+            node = named_inputs[param]
+            # Whether the kernel's own example will do, which is aligned for a prologue.
+            alike = param not in sources or (
+                _can_stand_in_for(name, node, _LAYOUT_FIELDS)
+                and not _misalignment(name)
+            )
+            if param not in sources:
+                start = (
+                    V.graph.sizevars.optimization_hint(node.layout.offset)
+                    if isinstance(node, ReinterpretView)
+                    else 0
+                )
+                reads[name].append((start, start + _span(node)))
+            else:
+                producer = V.graph.scheduler.name_to_buf[node.get_name()].defining_op
+                assert isinstance(producer, SchedulerNode)
+                for read_name, (first, end) in _elements_read(producer):
+                    if read_name == name:
+                        alike = alike and first >= 0 and end <= _span(node)
+                    reads[read_name].append((first, end))
+            if all_inputs or not alike:
+                passed[param] = name
+        # One for all parameters that the launch passes a buffer for.
+        buffers = {
+            name: _buffer_example(name, reads[name])
+            for name in {*passed.values(), *dict(self._extra_params).values()}
+        }
+        examples: dict[str, object] = {**self._constant_args_dict} if all_inputs else {}
+        for param, name in passed.items():
+            examples[param] = _input_example(
+                named_inputs[param], buffers[name], is_source=param in sources
+            )
+        if all_inputs:
+            _rebuild_container_args(examples)
+        for param, name in self._extra_params:
+            examples[param] = buffers[name]
+        mutated = {node.get_name() for node in self.mutated_inputs or ()}
+        written = {
+            name
+            for param, name in passed.items()
+            if named_inputs[param].get_name() in mutated
+        }
+        storages = [buffers[name].untyped_storage() for name in written]
+        return examples, [(storage, storage.clone()) for storage in storages]
 
     def _call_facts(self, bound_kernel: BoundKernel) -> AbstractContextManager[None]:
         """``inductor_call_facts`` of this buffer's render, for ``bound_kernel``."""
@@ -763,6 +968,39 @@ class HelionTemplateBuffer(TemplateBuffer):
             )
         return self._tuning_bound_kernel
 
+    def _config_tuned_alone(self, facts: tuple[object, ...]) -> Config:
+        """The config of the kernel without what is fused into it.  ``facts``: those of
+        the render that a tuned config is kept by."""
+        bk = self._bound_kernel
+        # A config the binding already has (an eager call tuned or set it)
+        # stays, as before, though the render may refuse it.
+        cfg = self._taken(bk._config_in_place)
+        tuned = self._tuned_config_cache.get(bk)
+        if cfg is None and tuned is not None:
+            cfg = tuned.get(facts)
+        if cfg is None and self._autotune_args is not None:
+            # A config the user gave holds whatever the facts, so it
+            # binds no tuner.
+            cfg = bk._user_provided_config() if self._tunes_on_own_binding() else None
+            if cfg is None:
+                tuner = self._tuning_kernel()
+                with self._call_facts(tuner):
+                    tuner.ensure_config_exists(
+                        self._autotune_args,  # pyrefly: ignore[bad-argument-type]
+                        stays=True,
+                    )
+                cfg = self._taken(tuner._config_in_place)
+            if self._tunes_on_own_binding():
+                if tuned is None:
+                    tuned = {}
+                    self._tuned_config_cache[bk] = tuned
+                tuned[facts] = cfg
+        assert cfg is not None, (
+            "No config available: autotune_args was not provided and "
+            "no prior compilation has set a config on BoundKernel"
+        )
+        return cfg
+
     def _finalize_codegen(
         self,
         hook_outputs: dict[str, str],
@@ -774,9 +1012,11 @@ class HelionTemplateBuffer(TemplateBuffer):
         source code and call metadata.
         """
         bk = self._bound_kernel
+        self._taken_names = self._names_of_text(hook_outputs)
         use_fusion_autotune = (
             self._autotune_args is not None
             and hook_outputs
+            and bk.env.backend.supports_inductor_fusion
             and bk.settings.torch_compile_fusion
             and bk.settings.autotune_with_torch_compile_fusion
         )
@@ -821,29 +1061,58 @@ class HelionTemplateBuffer(TemplateBuffer):
                 cfg = bk._user_provided_config()
                 if cfg is None:
                     tuner = self._tuning_kernel()
-                    with self._call_facts(tuner):
-                        fusion_context_hash = hashlib.sha256(
-                            repr(fusion_key[0]).encode()
-                        ).hexdigest()
-                        adapter = _FusionAutotuneAdapter(
-                            tuner,
-                            self._make_bench_kernel_factory(hook_outputs),
-                            fusion_context_hash,
-                        )
-                        cfg = tuner.env.backend.autotune(
-                            adapter,  # pyrefly: ignore[bad-argument-type]
-                            self._autotune_args,  # pyrefly: ignore[bad-argument-type]
-                            force=False,
-                        )
+                    fusion_context_hash = hashlib.sha256(
+                        repr(fusion_key[0]).encode()
+                    ).hexdigest()
+                    # One set for all configs, as the search keeps the functions of
+                    # those that it may time again.
+                    examples = functools.cache(self._launch_examples)
+                    adapter = _FusionAutotuneAdapter(
+                        tuner,
+                        self._make_bench_kernel_factory(hook_outputs, examples),
+                        fusion_context_hash,
+                    )
 
-                    def search() -> Config:
-                        with self._call_facts(tuner):
-                            return tuner.env.backend.autotune(
-                                adapter,  # pyrefly: ignore[bad-argument-type]
-                                self._autotune_args,  # pyrefly: ignore[bad-argument-type]
-                                force=True,
+                    # Gets the autotune cache of the search.
+                    searched = _SearchedCases(
+                        tuner.kernel,
+                        [(adapter, self._autotune_args)],  # pyrefly: ignore[bad-argument-type]
+                        tuner.kernel._specialization_generation,
+                        stays=True,
+                    )
+
+                    @_peak_memory_kept()
+                    def search(force: bool) -> Config:
+                        try:
+                            with self._call_facts(tuner), _searching_for(searched):
+                                return tuner.env.backend.autotune(
+                                    adapter,  # pyrefly: ignore[bad-argument-type]
+                                    self._autotune_args,  # pyrefly: ignore[bad-argument-type]
+                                    force=force,
+                                )
+                        except exc.NoConfigFound:
+                            # For one thing, the examples may not fit beside the tensors
+                            # of a large first call.  In a dynamic graph the kernel's
+                            # own ones are small.
+                            log.warning(
+                                "No config of %s runs in the benchmark with what is "
+                                "fused into it; tuning it alone, as without "
+                                "autotune_with_torch_compile_fusion",
+                                self._helion_kernel.name,
+                                exc_info=True,
                             )
+                        finally:
+                            examples.cache_clear()
+                        # (The allocator would keep the memory from a benchmark worker.)
+                        torch.accelerator.empty_cache()
+                        config = self._config_tuned_alone(facts)
+                        # (No search has found a config that the application set.)
+                        if searched.cache is not None and not bk._config_in_place[1]:
+                            # A later process looks for the fused kernel's config first.
+                            searched.cache._save_for_left_search(config)
+                        return config
 
+                    cfg = search(force=False)
                     if adapter._selected_from_cache is cfg:
                         hit_key = fusion_key
                         if not (
@@ -851,43 +1120,15 @@ class HelionTemplateBuffer(TemplateBuffer):
                             or os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
                             or tuner.env.process_group_name is not None
                         ):
-                            retune = search
+                            retune = functools.partial(search, force=True)
                 if bk_cache is None:
                     bk_cache = {}
                     self._fusion_config_cache[bk] = bk_cache
                 bk_cache[fusion_key] = cfg
         else:
-            # A config the binding already has (an eager call tuned or set it)
-            # stays, as before, though the render may refuse it.
-            cfg = self._taken(bk._config_in_place)
-            tuned = self._tuned_config_cache.get(bk)
-            if cfg is None and tuned is not None:
-                cfg = tuned.get(facts)
-            if cfg is None and self._autotune_args is not None:
-                # A config the user gave holds whatever the facts, so it
-                # binds no tuner.
-                cfg = (
-                    bk._user_provided_config() if self._tunes_on_own_binding() else None
-                )
-                if cfg is None:
-                    tuner = self._tuning_kernel()
-                    with self._call_facts(tuner):
-                        tuner.ensure_config_exists(
-                            self._autotune_args,  # pyrefly: ignore[bad-argument-type]
-                            stays=True,
-                        )
-                    cfg = self._taken(tuner._config_in_place)
-                if self._tunes_on_own_binding():
-                    if tuned is None:
-                        tuned = {}
-                        self._tuned_config_cache[bk] = tuned
-                    tuned[facts] = cfg
+            cfg = self._config_tuned_alone(facts)
 
         # Generate final AST with chosen config.
-        assert cfg is not None, (
-            "No config available: autotune_args was not provided and "
-            "no prior compilation has set a config on BoundKernel"
-        )
         render = functools.partial(
             self._build_and_unparse, rename_with_placeholders=True
         )
@@ -953,11 +1194,32 @@ class HelionTemplateBuffer(TemplateBuffer):
             call_args=call_args,
         )
 
+    def _names_of_text(self, hook_outputs: dict[str, str]) -> frozenset[str]:
+        """The names in the text of the fused kernels, and those that the kernel sets for
+        it (``_codegen_prologue_fusion``, ``_codegen_epilogue_fusion``).  They are in the
+        scope of the kernel, so none of its own arguments and variables gets one of them:
+        for the text ``tmp0 = tl.load(..)``, an argument ``tmp0`` is ``tmp0_1``."""
+        names = {
+            node.id
+            for text in hook_outputs.values()
+            for node in ast.walk(ast.parse(textwrap.dedent(text)))
+            if isinstance(node, ast.Name)
+        }
+        fused = self._fusion_metadata
+        if fused is not None:
+            names.update(*(each.values() for each in fused.prologue_vars.values()))
+            for i in fused.epilogue_idx_by_param.values():
+                names |= {f"_kernel_val_{i}", f"_kernel_output_{i}", f"_tile_mask_{i}"}
+                names.update(f"x_epilogue{i}_{d}" for d in range(len(self.get_size())))
+        return frozenset(names)
+
     def _make_bench_kernel_factory(
         self,
         hook_outputs: dict[str, str],
+        launch_examples: Callable[[], _LaunchExamples],
     ) -> Callable[[Config], tuple[Callable[..., object], str | None]]:
-        """Build a closure that compiles the fused kernel for a given config.
+        """Build a closure that compiles the fused kernel for a given config, and calls
+        it with ``launch_examples`` (``_launch_examples``).
 
         The returned closure captures ``self`` (for ``_build_and_unparse``).
         This is safe because the factory is only used synchronously within
@@ -967,13 +1229,16 @@ class HelionTemplateBuffer(TemplateBuffer):
         Returns ``(kernel_fn, cached_path)`` — the callable plus the
         file path of the compiled module (for diagnostic logging).
         """
-        extra_tensors = self._extra_param_examples
         kernel_name = self._bound_kernel.kernel.name
+        params = self._helion_kernel.signature.parameters
 
         def _compile_for_config(
             config: Config,
         ) -> tuple[Callable[..., object], str | None]:
             root, source = self._build_and_unparse(config)
+            # Made here, as the ranks of a process group agree ahead of the launch that
+            # each of them has its own.
+            launch_examples()
 
             def _const(v: str) -> Callable[[], str]:
                 return lambda: v
@@ -1000,10 +1265,41 @@ class HelionTemplateBuffer(TemplateBuffer):
             fused_code = all_imports + finalized
             module = PyCodeCache.load(fused_code)
             compiled_fn = getattr(module, kernel_name)
+            # (Without those whose prologue reads no buffer, and with extra inputs.)
+            host_args = _function_def(root, kernel_name).args
+            host_params = [arg.arg for arg in (*host_args.posonlyargs, *host_args.args)]
 
-            def kernel_fn(*args: object) -> object:
-                return compiled_fn(*args, *extra_tensors)
+            known = ExactWeakKeyDictionary()
 
+            def kernel_fn(*args: object, **launcher: object) -> object:
+                examples, written = launch_examples()
+                # The search makes new copies of what the kernel writes to wherever it
+                # starts from first values, and passes them from the warmup on.  (An
+                # ``autotune_benchmark_fn`` may time the copies made here, once for each
+                # config.)  On ROCm, or in a warm L2 regime, the final selection gives
+                # each finalist copies of its own, so that none finds in L2 or in its
+                # tensors what another one left.  Here all of them share one set, as
+                # one for each could take much memory.
+                new = [
+                    arg
+                    for arg in (pytree.tree_leaves(args) if written else ())
+                    if isinstance(arg, torch.Tensor) and arg not in known
+                ]
+                # With a ``_launcher`` the call ends ahead of the launch
+                # (``benchmark_provider._triton_compile``).  Its host code may have
+                # written to them, so the next call starts from first values, too.
+                for arg in () if launcher else new:
+                    known[arg] = True
+                for storage, values in written if new else ():
+                    storage.copy_(values)
+                passed = {**dict(zip(params, args, strict=True)), **examples}
+                return compiled_fn(
+                    *(passed[param] for param in host_params), **launcher
+                )
+
+            # Its kernel may keep the arguments of its last launch
+            # (``benchmarking.clear_jit_fast_path_caches``).
+            kernel_fn.__wrapped__ = compiled_fn  # pyrefly: ignore[missing-attribute]
             # The timers read how many kernels a call launches from the host
             # function (benchmarking._launches_several_kernels), which this
             # wrapper hides.
@@ -1443,6 +1739,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             if fm.prologue_fused_params
             else None,
             extra_params=[p for p, _ in self._extra_params],
+            taken_names=self._taken_names,
         )
         _strip_host_annotations(root, self._helion_kernel.name)
         if self._flatten_result:
@@ -1498,7 +1795,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             return relu(y), y
         """
         assert self._fusion_metadata is not None
-        param_name = state.device_function.tensor_arg(tensor).name
+        param_name = state.device_function.tensor_arg(tensor).host_str()
         epilogue_idx = self._fusion_metadata.epilogue_idx_by_param.get(param_name)
         if epilogue_idx is None:
             return codegen_store(
@@ -1612,7 +1909,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         every placeholder again.
         """
         assert self._fusion_metadata is not None
-        param_name = state.device_function.tensor_arg(tensor).name
+        param_name = state.device_function.tensor_arg(tensor).host_str()
         if param_name not in self._fusion_metadata.prologue_fused_params:
             return codegen_load(
                 state,
@@ -1644,15 +1941,22 @@ class HelionTemplateBuffer(TemplateBuffer):
             for enclosing in codegen.statements_stack
         )
         if param_name not in prologue_first_indexing:
-            # Exempt param from DCE only if it has a source buffer — the
-            # tensor pointer appears only in finalize_hook string substitutions.
+            # The pointer of a param with a source buffer appears only in the text
+            # of the hook, so the param is exempt from DCE.  The text has a name
+            # of its own for it (two params with one source: the same pointer):
+            #     _prologue_options_source = options_1
             # Sourceless prologues (e.g. ones_like) are fully inlined by the
             # hook, so the param should be DCE'd away and also removed from
             # the host function signature.
-            if param_name in self._fusion_metadata.prologue_has_source:
-                state.device_function.placeholder_args.add(param_name)
-            else:
+            source = self._fusion_metadata.prologue_source_names.get(param_name)
+            if source is None:
                 state.device_function.sourceless_prologue_params.add(param_name)
+            else:
+                arg = state.device_function.tensor_arg(tensor)
+                state.device_function.placeholder_args.add(arg.name)
+                state.device_function.preamble.append(
+                    statement_from_string(f"{source} = {arg.name}")
+                )
         # The linearized offset + mask where the placeholder is emitted;
         # elsewhere only the per-dimension offsets, to check them.  The
         # sites are compared by the text of their offsets, so the select
