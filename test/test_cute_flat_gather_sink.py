@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.cute.flat_gather_lane import _PrefixBounds
+from helion._compiler.cute.flat_gather_lane import IndexBounds
 from helion._compiler.cute.flat_gather_lane import match_flat_gather_lane
 from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._compiler.device_ir_analysis import _placeholder_resolver
@@ -1783,7 +1783,7 @@ def test_the_prefix_intervals_of_integer_forms(cpu_only: None) -> None:
             ),
         )
     device_ir = bound.host_function.device_ir
-    bounds = _PrefixBounds(bound.env, device_ir.noncanonical_task_origin_block_ids)
+    bounds = IndexBounds(bound.env, device_ir.noncanonical_task_origin_block_ids)
     found: dict[str, tuple[int, int] | None] = {}
     for info in device_ir.graphs:
         for node in info.graph.nodes:
@@ -1847,7 +1847,7 @@ def test_the_prefix_intervals_stop_at_the_depth_bound_and_floats(
 
     def interval(node: torch.fx.Node) -> tuple[int, int] | None:
         # A fresh analysis each: it memoizes each node's interval.
-        bounds = _PrefixBounds(bound.env, device_ir.noncanonical_task_origin_block_ids)
+        bounds = IndexBounds(bound.env, device_ir.noncanonical_task_origin_block_ids)
         return bounds.interval(node)
 
     assert interval(adds[59]) == (60, 63)

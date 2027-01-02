@@ -215,11 +215,24 @@ def test_the_loop_over_tiles_of_all_axes(
         assert (f"{kernel.name}__loop_0" in bound.to_code(config)) == starts
 
 
+@_kernel
+def _scaled_by_one_of_seven(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        out[i, :] = x[i, :] * hl.load(scale, [i.index % 7, None])
+    return out
+
+
 def test_what_an_untuned_loop_keeps_its_form_for() -> None:
-    """A few elements take as long as their launch, and the constants of the model are not
-    those of a Hopper GPU.  A search can still take the other form."""
+    """A few elements take as long as their launch, the constants of the model are not
+    those of a Hopper GPU, and no loop with a computed place was timed in both forms.  A
+    search can still take the other form."""
     hopper = cpu_bind(_columns, (torch.zeros(512, 96),) * 2, capability=(9, 0))
-    for bound in (_bind(_columns, (64, 32), (64, 32)), hopper):
+    for bound in (
+        _bind(_columns, (64, 32), (64, 32)),
+        hopper,
+        _bind(_scaled_by_one_of_seven, (512, 96), (7,)),
+    ):
         assert loop_launches_of(bound.config_spec) is not None
         with bound.env, forbid_cuda_work():
             config = bound.env.backend.unsearched_default_config(bound)
@@ -420,7 +433,25 @@ def _positions(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-# Each of the nine has a reason of its own (in its docstring).
+@_kernel
+def _numbered_rows(x: torch.Tensor) -> torch.Tensor:
+    """The subscript of an index is none of a tensor."""
+    out = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        out[i, :] = x[i, :] + i.index[:, None]
+    return out
+
+
+@_kernel
+def _tenths(x: torch.Tensor) -> torch.Tensor:
+    """A loop over the elements of a thread gets some quotients of an index wrong."""
+    out = torch.empty_like(x)
+    for j in hl.tile(x.size(1)):
+        out[:, j] = x[:, j] + j.index // 10
+    return out
+
+
+# Each of the eleven has a reason of its own (in its docstring).
 @pytest.mark.parametrize(
     ("kernel", "shapes"),
     [
@@ -433,6 +464,8 @@ def _positions(x: torch.Tensor) -> torch.Tensor:
         (_a_store_of_rows_alone, ((256, 1000), (256,))),
         (_shifted_rows, ((256, 1000),)),
         (_positions, ((256, 1000),)),
+        (_numbered_rows, ((512, 96),)),
+        (_tenths, ((512, 96),)),
     ],
     ids=lambda value: value.name if isinstance(value, helion.Kernel) else "",
 )
