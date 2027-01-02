@@ -600,6 +600,7 @@
  "test/test_cute_warp_per_row_layout.py": 2.2,
  "test/test_cute_warp_row_reduce_gpu.py": 1.1,
  "test/test_cute_warp_tf32_swizzle.py": 0.1,
+ "test/test_cute_wide_integer_sums.py": 7.2,
  "test/test_cute_widen_lane_words.py": 13.7,
  "test/test_cute_window_gather_packets.py": 17.7,
  "test/test_cute_worklist_program.py": 228.6,

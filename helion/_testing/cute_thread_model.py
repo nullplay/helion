@@ -415,6 +415,7 @@ def execute_thread_program(
         "_cute_python_mod": operator.mod,
         "_cute_checked_block_dims": checked_thread_block_dims,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
+        "_cute_own_register": lambda value: value,
         "cutlass": SimpleNamespace(
             Int32=int,
             Int64=int,

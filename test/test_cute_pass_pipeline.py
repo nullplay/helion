@@ -199,6 +199,8 @@ KERNEL_DEF_PASS_NAMES = [
     # A barrier among the lanes of a packet, run once for all: behind every pass that
     # reads these lanes as one loop.
     "split_lanes_at_barriers",
+    # It changes casts that the passes before it know by their form.
+    "keep_wide_sums_apart",
     # Last, over final names: the sine and the cosine of one value.
     "share_sincos",
 ]

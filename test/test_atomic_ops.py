@@ -2256,6 +2256,7 @@ def _simulate_local_atomic_program(source, x, shape):
         environment = {
             "operator": operator,
             "_cute_python_mod": operator.mod,
+            "_cute_own_register": lambda value: value,
             "cutlass": SimpleNamespace(
                 Int32=np.int32,
                 Uint32=np.uint32,
@@ -2748,6 +2749,7 @@ def _simulate_register_load_program(
     env = {
         "operator": operator,
         "_cute_python_mod": operator.mod,
+        "_cute_own_register": lambda value: value,
         "cutlass": SimpleNamespace(
             Int32=np.int32,
             Uint32=np.uint32,

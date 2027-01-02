@@ -100,6 +100,7 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         "_cute_lane_value": lambda value, *lanes: value,
         "_default_cute_launcher": launcher,
         "_cute_join_cast": lambda value, like, exact=False: value,
+        "_cute_own_register": lambda value: value,
         "_cute_python_mod": operator.mod,
     }
     exec(compile(tree, "<generated CuTe>", "exec"), scope)

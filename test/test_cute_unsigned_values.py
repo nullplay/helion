@@ -1530,9 +1530,13 @@ def test_a_scan_converts_its_functions_result_by_the_results_dtype(
 @pytest.mark.parametrize(
     ("dtype", "target", "conversion"),
     [
-        (torch.int32, torch.uint64, _THROUGH_INT64),
+        (
+            torch.int32,
+            torch.uint64,
+            "cutlass.Uint64(cutlass.Int64(_cute_own_register({})))",
+        ),
         (torch.int8, torch.uint32, _THROUGH_INT32),
-        (torch.int32, torch.int64, "cutlass.Int64({})"),
+        (torch.int32, torch.int64, "cutlass.Int64(_cute_own_register({}))"),
     ],
     ids=["int32_to_uint64", "int8_to_uint32", "int32_to_int64"],
 )
@@ -1540,7 +1544,8 @@ def test_a_row_fragments_sum_converts_its_elements_by_their_dtype(
     dtype: torch.dtype, target: torch.dtype, conversion: str
 ) -> None:
     """The reduction of a row fragment converts each element to the dtype of
-    ``sum(dtype=...)`` with code of its own, and by the same rule."""
+    ``sum(dtype=...)`` with code of its own, and by the same rule.  (What it widens
+    to 64 bits is in a register of its own: ``wide_integer_sums.py``.)"""
     args = (
         torch.empty(5, 4),
         torch.empty(1, dtype=dtype),
