@@ -2235,7 +2235,8 @@ applies: a launch for each top-level loop (section 3.3), the tile of a loop whos
 loads wait for their addresses (`cute_launch_bounds.unsearched_gather_default`),
 for a pointwise loop over several axes the seed that a model of the launch
 takes for the fastest (`autotune/pointwise_cost.py`: the cache lines that an SM
-serves, the blocks, and the waits of a thread for its loads), and for a loop that
+serves, the blocks, and the waits of a thread for its loads, also at places that are
+computed from the tiles, as in `x[j.index + 256 * i.index]`), and for a loop that
 writes or carries something for each column of its rows the first seed with several
 threads for a row (`cute_lane_carry_rows.unsearched_row_defaults`). Nothing compares
 the results of such a config with those of another one, so these rules ask that every
