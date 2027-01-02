@@ -155,9 +155,17 @@ def test_clear_fast_path_caches_handles_single_and_multi_kernel_hosts(monkeypatc
     clear_jit_fast_path_caches(host)
     legacy.clear_fast_path_caches.assert_called_once_with()
 
+    def wrapper():
+        host()
+
+    wrapper.__wrapped__ = host
+    clear_jit_fast_path_caches(wrapper)
+    assert legacy.clear_fast_path_caches.call_count == 2
+    legacy.reset_mock()
+
     first, second = Mock(), Mock()
     host._helion_cute_kernels = (first, second)
     clear_jit_fast_path_caches(host)
     first.clear_fast_path_caches.assert_called_once_with()
     second.clear_fast_path_caches.assert_called_once_with()
-    legacy.clear_fast_path_caches.assert_called_once_with()
+    legacy.clear_fast_path_caches.assert_not_called()

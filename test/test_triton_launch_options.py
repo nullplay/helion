@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import enum
+import inspect
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,7 @@ import helion
 from helion import _compat
 from helion import exc
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -139,7 +142,8 @@ def test_the_launch_takes_an_option_of_helion_once(
     option: str, tuned: object, config: dict[str, object], launch: str | None
 ) -> None:
     """Twice, as in ``_launcher(.., num_warps=4, num_warps=8)``, it is a SyntaxError of
-    the generated module.  The kernel hears of its tunable if that is another value."""
+    the generated module.  The kernel hears of its tunable if that is another value.  (No
+    argument of a kernel has the name of such an option.)"""
     options = {
         "has_barrier": option == "launch_cooperative_grid",
         "fp_contraction": option != "enable_fp_fusion",
@@ -153,6 +157,7 @@ def test_the_launch_takes_an_option_of_helion_once(
     }
     same = ast.literal_eval(of_helion.partition("=")[2])
     assert _launch_options(config | {key: same}, **options) == (args, set())
+    assert option in TritonBackend.reserved_launch_param_names()
 
 
 @pytest.mark.cpu_only
@@ -232,6 +237,83 @@ def test_a_kernel_of_a_handoff_launches_with_pdl(kernel: Kernel[torch.Tensor]) -
     # (``ast.parse`` takes a repeated keyword, the compile does not.)
     compile(code, "<kernel>", "exec")
     assert code.count("launch_pdl=") == code.count("launch_pdl=True") == 1
+
+
+# The options that Triton or Helion passes in a launch on CUDA, in some configs at least,
+# and the names that Triton's own function has for its arguments and options.
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _named_as_the_launch(
+    debug: torch.Tensor,
+    enable_fp_fusion: torch.Tensor,
+    enable_reflect_ftz: torch.Tensor,
+    fpsan_homomorphic_casts: torch.Tensor,
+    instrumentation_mode: torch.Tensor,
+    launch_cooperative_grid: torch.Tensor,
+    launch_pdl: torch.Tensor,
+    maxnreg: torch.Tensor,
+    num_stages: torch.Tensor,
+    num_warps: torch.Tensor,
+    ptx_options: torch.Tensor,
+    sanitize_overflow: torch.Tensor,
+    backend: torch.Tensor,
+    options: torch.Tensor,
+    params: torch.Tensor,
+    specialize_impl: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.empty_like(debug)
+    for tile in hl.tile(debug.size(0)):
+        total = debug[tile] + 2 * enable_fp_fusion[tile] + 4 * enable_reflect_ftz[tile]
+        total += 8 * fpsan_homomorphic_casts[tile] + 16 * instrumentation_mode[tile]
+        total += 32 * launch_cooperative_grid[tile] + 64 * launch_pdl[tile]
+        total += 128 * maxnreg[tile] + 256 * num_stages[tile] + 512 * num_warps[tile]
+        total += 1024 * ptx_options[tile] + 2048 * sanitize_overflow[tile]
+        total += 4096 * backend[tile] + 8192 * options[tile]
+        out[tile] = total + 16384 * params[tile] + 32768 * specialize_impl[tile]
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("reads compiled code, which ref mode does not build")
+def test_an_argument_can_have_a_name_of_the_launch() -> None:
+    pytest.importorskip("triton")
+    from triton import knobs
+    from triton.runtime.jit import JITFunction
+    from triton.runtime.jit import create_function_from_signature
+
+    names = [*inspect.signature(_named_as_the_launch.fn).parameters]
+    given = [torch.empty(8) for _ in names]
+    with cpu_render_target(capability=(9, 0), num_sm=132):
+        bound = cpu_bind(_named_as_the_launch, tuple(given))
+        launch = bound.compile_config(
+            bound.config_spec.default_config(), allow_print=False
+        )
+    if knobs.runtime.interpret:
+        pytest.skip("Triton's interpreter launches no function of Triton's")
+    launched = []
+
+    def run(kernel, *args, grid, warmup, **options):
+        # As ``JITFunction.run``, with every option, and before it asks for a device.
+        options = dict.fromkeys(names[: names.index("backend")]) | options
+        backend = SimpleNamespace(get_tensor_specialization=lambda *_, **__: "D")
+        bind = create_function_from_signature(kernel.signature, kernel.params, backend)
+        launched.append(bind(*args, **options))
+
+    with patch.object(JITFunction, "run", run):
+        out = launch(*given)
+    ((arguments, _, options),) = launched
+    assert [*arguments] == [*(f"{name}_1" for name in names), "out"]
+    assert all(a is b for a, b in zip(arguments.values(), [*given, out], strict=True))
+    assert options["num_warps"] is not None
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("launches a kernel of the backend")
+def test_a_kernel_with_such_arguments_is_right() -> None:
+    values = [float(3 + bit % 5) for bit in range(16)]
+    given = [torch.full((8,), value, device=DEVICE) for value in values]
+    expected = sum(2**bit * value for bit, value in enumerate(values))
+    assert _named_as_the_launch(*given).tolist() == [expected] * 8
 
 
 if __name__ == "__main__":
