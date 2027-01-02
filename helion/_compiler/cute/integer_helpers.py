@@ -4,12 +4,26 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from cutlass import Int32
+from cutlass import Int64
 from cutlass import Integer
 from cutlass._mlir.dialects import arith
 from cutlass.cutlass_dsl import dsl_user_op
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ._mlir_compat import ir
+
+
+def in_int64(
+    operation: Callable[[object, object], object], lhs: object, rhs: object
+) -> object:
+    """``operation(lhs, rhs)`` of 32-bit numbers, computed with 64 bits
+    (``counted_quotients.py``).  Other numbers have no need of it."""
+    if not isinstance(cast("Any", lhs) + rhs, Int32):
+        return operation(lhs, rhs)
+    return Int32(operation(Int64(lhs), rhs))
 
 
 @dsl_user_op

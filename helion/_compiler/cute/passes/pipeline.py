@@ -2603,6 +2603,12 @@ def _share_sincos(s: _KernelDefState) -> None:
     share_sincos(s.definition.body)
 
 
+def _widen_counted_quotients(s: _KernelDefState) -> None:
+    from ..counted_quotients import widen_counted_quotients
+
+    widen_counted_quotients(s.definition, s.ctx.constexpr_values)
+
+
 def _predicate_element_loads(s: _KernelDefState) -> None:
     from ..predicated_element_loads import predicate_element_loads
     from ..scalar_integer import integer_address_parameter_kinds
@@ -3985,6 +3991,13 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _share_sincos,
         # Last: every pass before it reads a sine and a cosine as two ordinary
         # calls, and names are variables only after the renames.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "counted_quotients",
+        _always,
+        _widen_counted_quotients,
+        # Behind every pass that reads a quotient or writes one.
         requires=(RENAMED,),
     ),
 )

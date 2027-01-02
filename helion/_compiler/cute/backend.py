@@ -4966,6 +4966,7 @@ class CuteBackend(Backend):
             "_cute_mbar_wait_shared_cluster": "from helion._compiler.cute.cluster_helpers import mbar_wait_shared_cluster as _cute_mbar_wait_shared_cluster",
             "_cute_issue_clc_query_nomulticast": "from helion._compiler.cute.clc_helpers import issue_clc_query_nomulticast as _cute_issue_clc_query_nomulticast",
             "_cute_python_mod": "from helion._compiler.cute.integer_helpers import python_mod as _cute_python_mod",
+            "_cute_in_int64": "from helion._compiler.cute.integer_helpers import in_int64 as _cute_in_int64",
             "_cute_flex_tanh": "from helion._compiler.cute.flex_score_mod_runtime import tanh_f32 as _cute_flex_tanh",
             "_cute_flex_load_vec": "from helion._compiler.cute.flex_score_mod_runtime import load_vec as _cute_flex_load_vec",
             "_cute_flex_load_run": "from helion._compiler.cute.flex_score_mod_runtime import load_run as _cute_flex_load_run",
