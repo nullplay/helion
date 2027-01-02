@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 
 from torch._inductor import lowering as inductor_lowering
+from torch._ops import OpOverload
 
 from ..fx_passes.explicit_casts import FOREACH_MAP
 from ..fx_passes.explicit_casts import lowering_of_explicit_cast
@@ -23,6 +24,7 @@ from .bucketize import SEARCH
 from .bucketize import lowering_of_bucketize
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
+from .computed_again import lowering_of_value
 from .division_modes import DIV_MODES
 from .division_modes import lowering_of_division_modes
 from .in_place_copies import COPY
@@ -91,7 +93,15 @@ def register_lowerings() -> None:
             lowering = wrap(current)
             setattr(lowering, _WRAPPER, True)
             inductor_lowering.user_lowerings[op] = lowering
+    for op in [op for op in inductor_lowering.lowerings if isinstance(op, OpOverload)]:
+        current = inductor_lowering.user_lowerings.get(op)
+        if not getattr(current, _VALUE, False):
+            lowering = lowering_of_value(op, current)
+            setattr(lowering, _WRAPPER, True)
+            setattr(lowering, _VALUE, True)
+            inductor_lowering.user_lowerings[op] = lowering
 
 
 # Marks the user lowerings register_lowerings() installed.
 _WRAPPER = "_helion_lowering"
+_VALUE = "_helion_value"

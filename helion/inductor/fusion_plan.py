@@ -51,12 +51,15 @@ from torch._inductor.scheduler import FusedMixOrderReductions
 from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import GroupedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import NodeUser
 from torch._inductor.scheduler import NopKernelSchedulerNode
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.scheduler import refresh_group_node_dependencies
 from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import ModularIndexing
 
 from .._compiler.inductor_lowering_extra import _EXACT_STEPS
 from . import config
@@ -69,6 +72,13 @@ from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import foreach_groups
 from .codegen.scheduling import with_merged_loops
 from .codegen.tiling import UNROLLED_RDIM_MAX
+from .lowering.computed_again import ADDS_PER_BYTE
+from .lowering.computed_again import Arithmetic
+from .lowering.computed_again import Products
+from .lowering.computed_again import compute_again
+from .lowering.computed_again import forget_counts
+from .lowering.computed_again import is_noted
+from .lowering.computed_again import set_again
 from .mix_order import in_order
 from .mix_order import join_sums_over_x
 from .mix_order import loop_term
@@ -184,6 +194,9 @@ class Traffic:
     gathers: tuple[_Gather, ...] = dataclasses.field(default=(), compare=False)
     # By node. Without those of a mixed pair, whose kernel reads each row as one block.
     means: dict[str, _Mean] = dataclasses.field(default_factory=dict, compare=False)
+    # How much longer the arithmetic of the kernels takes than what they move, in bytes
+    # that are moved meanwhile. Only counted to compare values that are computed again.
+    waits: float = dataclasses.field(default=0, compare=False)
 
     def __add__(self, other: Traffic) -> Traffic:
         return Traffic(
@@ -191,6 +204,7 @@ class Traffic:
             self.launches + other.launches,
             self.gathers + other.gathers,
             self.means | other.means,
+            self.waits + other.waits,
         )
 
     def in_place_of(self, own: Traffic) -> Traffic:
@@ -335,7 +349,7 @@ def _moved(
 
 
 def _mixed_launches(
-    pair: FusedMixOrderReductions, finished: set[str]
+    pair: FusedMixOrderReductions, finished: set[str], *, waits: bool = False
 ) -> Iterator[Traffic]:
     """Of a mixed pair, the sums of [x, r] over r and over x, step by step as
     SIMDScheduling._codegen_mix_order_reduction() emits it. Adds to `finished` the last
@@ -350,8 +364,9 @@ def _mixed_launches(
     partials = row * ((x + split - 1) // split)
     # One loop runs both, and stores float32 partials of each sum over x: a row for each
     # split of x.
-    loop = _moved(rows, [loop_term(node) for node in sums])
-    yield loop + Traffic(partials * len(sums))
+    terms = [loop_term(node) for node in sums]
+    loop = _moved(rows, terms) + Traffic(partials * len(sums))
+    yield loop + Traffic(waits=_waits([*rows, *terms], loop) if waits else 0)
     for node in sums:
         if is_split(node):
             (total,) = node.get_outputs()
@@ -403,13 +418,40 @@ def _means(
     return dict.fromkeys(names, mean)
 
 
-def _launches(groups: Sequence[BaseSchedulerNode]) -> Iterator[Traffic]:
+def _loop_vars(node: SchedulerNode) -> tuple[list[sympy.Symbol], list[sympy.Symbol]]:
+    """Names for the loops of `node` by their place: the last loop of a pointwise node is
+    the r of a reduction."""
+    x, r = (len(sizes) for sizes in node._sizes)
+    index = [sympy.Symbol(f"x{i}", integer=True) for i in range(x + r)]
+    return index[:x], index[x:]
+
+
+def _waits(nodes: Sequence[BaseSchedulerNode], moved: Traffic) -> float:
+    """Of the kernel of `nodes`, which loads and stores `moved` (Traffic.waits). What two
+    of them compute alike counts once."""
+    work = Arithmetic()
+    elements = 0
+    with V.set_ops_handler(work):
+        for node in nodes:
+            if not isinstance(node, SchedulerNode) or node._body is None:
+                continue
+            node._body(*_loop_vars(node))
+            elements = max(
+                elements, _hint(sympy_product(itertools.chain(*node._sizes)))
+            )
+    num_bytes = moved.num_bytes + sum(gather.num_bytes for gather in moved.gathers)
+    return max(0.0, elements * work.adds / ADDS_PER_BYTE - num_bytes)
+
+
+def _launches(
+    groups: Sequence[BaseSchedulerNode], *, waits: bool = False
+) -> Iterator[Traffic]:
     """Of each launch. A matmul whose product is summed counts as one, though a second
     launch can add up the partials of that sum."""
     finished: set[str] = set()
     for group in groups:
         if isinstance(group, FusedMixOrderReductions):
-            yield from _mixed_launches(group, finished)
+            yield from _mixed_launches(group, finished, waits=waits)
     for group in groups:
         if isinstance(group, FusedMixOrderReductions):
             continue
@@ -421,10 +463,12 @@ def _launches(groups: Sequence[BaseSchedulerNode]) -> Iterator[Traffic]:
             accesses = group.get_read_write_buffer_accesses(True, True)
             yield Traffic(sum(accesses.values()), 1)
         elif nodes:
-            yield _moved(nodes) + Traffic(means=_means(group, nodes))
+            moved = _moved(nodes)
+            extra = _waits(nodes, moved) if waits else 0
+            yield moved + Traffic(means=_means(group, nodes), waits=extra)
 
 
-def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
+def traffic(nodes: list[BaseSchedulerNode], *, waits: bool = False) -> Traffic:
     """Of the groups that one run of the fusion left. The loops of a list share a
     launch (GroupForeach)."""
     groups = [
@@ -435,7 +479,208 @@ def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
     ]
     # It can put a node's loops back in order. SchedulerState saves them, too.
     joined = sum(len(loops) - 1 for loops in foreach_groups(nodes))
-    return sum(_launches(groups), Traffic(launches=-joined))
+    return sum(_launches(groups, waits=waits), Traffic(launches=-joined))
+
+
+# What a plan with values that are computed again has to save for each array or launch that
+# it has more. The host allocates the array and passes it on, and a graph of many short
+# kernels waits for the host. In a graph of 35 kernels 69 more arrays took the host 360 us
+# more, 5.2 us each. In that time a GB200 moves about 40 MB.
+BYTES_A_CALL = 40_000_000
+
+
+def _loads_at_split_index(kernel: BaseSchedulerNode) -> int:
+    """The bytes that `kernel` loads at an index with a // or % of a loop. For a v of
+    [A * R, K, C], Inductor splits the sum over the first and the last dim in two, and the
+    first kernel loads
+        for tile_y, tile_x in hl.tile([A, K]):
+            for tile_r in hl.tile(R * C):
+                tmp0 = in0[C*tile_x + K*C*(tile_r // C) + R*K*C*tile_y + tile_r % C]
+    A kernel that computes v has such an index for each array that v comes from. One with
+    two large arrays of that kind took 206 us, and 153 with in0[tile_y, tile_x, tile_r] in
+    their place (GB200)."""
+    computed = kernel.get_buffer_names()
+    loads = {}
+    for node in kernel.get_nodes():
+        # (Merged loops can only have fewer of them.)
+        if isinstance(node, SchedulerNode) and _split_reads(node):
+            loads |= {
+                dep.name: _hint(V.graph.get_numel(dep.name))
+                * V.graph.get_dtype(dep.name).itemsize
+                for dep in _split_reads(with_merged_loops([node]))
+                if dep.name not in computed
+            }
+    return sum(loads.values())
+
+
+def _split_reads(node: BaseSchedulerNode) -> list[MemoryDep]:
+    return [
+        dep
+        for dep in node.read_writes.reads
+        if isinstance(dep, MemoryDep) and dep.index.has(FloorDiv, ModularIndexing)
+    ]
+
+
+class _Plan(NamedTuple):
+    """Of a whole plan, to compare one in which readers compute values with one in which
+    they load them. To be counted before its nodes fuse again."""
+
+    traffic: Traffic
+    # How many arrays its kernels store
+    arrays: int
+    # How many loops that also sum over x store an array out of order
+    out_of_order: int
+    # The bytes loaded at an index with a // or % of a loop (_loads_at_split_index())
+    split_loads: int
+
+    @classmethod
+    def of(cls, nodes: list[BaseSchedulerNode]) -> _Plan:
+        stored = sum(
+            not node.scheduler.can_buffer_be_removed_through_fusion(
+                name, node.get_operation_names()
+            )
+            for node in nodes
+            for name in node.get_buffer_names()
+        )
+        return cls(
+            traffic(nodes, waits=True),
+            stored,
+            sum(map(_stores_out_of_order, _loops(nodes))),
+            sum(map(_loads_at_split_index, nodes)),
+        )
+
+    def is_faster_than(self, old: _Plan) -> bool:
+        """Whether this plan saves more than a hundredth of the time of the `old` one, or a
+        launch. No plan takes more launches, or a mean and variance out of a loop over the
+        rows (Traffic.improves_on()). A loop that stores an array out of order is slow
+        (_stores_out_of_order()), and so is one that loads at an index with a // or %."""
+        new, own = self.traffic.in_place_of(old.traffic), old.traffic
+        saved = own.num_bytes + own.waits - new.num_bytes - new.waits
+        whole = own.num_bytes + own.waits + sum(g.num_bytes for g in own.gathers)
+        calls = self.arrays - old.arrays + new.launches - own.launches
+        return (
+            new.launches <= own.launches
+            and saved >= max(0, calls) * BYTES_A_CALL
+            and (saved > 0.01 * whole or new.launches < own.launches)
+            and self.out_of_order <= old.out_of_order
+            and self.split_loads - old.split_loads <= 0.01 * whole
+            and new.keeps_means_of(own)
+        )
+
+
+class ComputedAgain:
+    """The nodes before the fusion with the values that their readers compute
+    (lowering.computed_again), and what undoes that."""
+
+    def __init__(self, scheduler: Scheduler, unfused: SchedulerState) -> None:
+        self.scheduler, self.graph = scheduler, V.graph
+        self.nodes = unfused.restore()
+        self.names = compute_again(self.graph)
+        by_name = {node.get_name(): node for node in self.nodes}
+        # What else waits for the value has to go on doing so.
+        for name, ops in [*self.names.items()]:
+            readers = {op.get_operation_name() for op in ops}
+            users = scheduler.name_to_buf[name].users
+            if any(user.is_weak or user.get_name() not in readers for user in users):
+                del self.names[name]
+                set_again(self.graph, [name], again=False)
+        self.values = {
+            name: scheduler.name_to_buf[name].defining_op_name() for name in self.names
+        }
+        # By the name of a node, those of the values that it computes, also for others of
+        # them. (A value is stored before the values that are computed from it.)
+        self.computes: dict[str, set[str]] = collections.defaultdict(set)
+        for name, op in self.values.items():
+            for reader in self.names[name]:
+                self.computes[reader.get_operation_name()] |= {op, *self.computes[op]}
+        self.changed = [
+            by_name[op] for op in self.computes if op not in self.values.values()
+        ]
+        self.origins = {
+            node: cast("ir.Operation", node.node).origins for node in self.changed
+        }
+        self.donated = {
+            name: list(buffer.users)
+            for name, buffer in scheduler.name_to_donated_buffer.items()
+        }
+
+    def unfused(self) -> SchedulerState:
+        """Of the nodes that are left, which read what the values are computed from."""
+        scheduler = self.scheduler
+        gone = set(self.values.values())
+        operations = {op.get_operation_name(): op for op in self.graph.operations}
+        nodes = [node for node in self.nodes if node.get_name() not in gone]
+        for node in self.changed:
+            op = cast("ir.Operation", node.node)
+            for value in self.computes[node.get_name()]:
+                op.origins = op.origins | operations[value].origins
+            forget_counts(op)
+            cast("SchedulerNode", node).recompute_size_and_body()
+        buffers = {**scheduler.name_to_buf, **scheduler.name_to_donated_buffer}
+        for buffer in buffers.values():
+            buffer.users = [
+                user for user in buffer.users if user.get_name() not in gone
+            ]
+        for node in self.changed:
+            for dep in node.read_writes.reads:
+                buffer = buffers.get(dep.name)
+                if buffer is not None and not isinstance(dep, WeakDep):
+                    buffer.set_users(
+                        [*buffer.users, NodeUser(node, node.can_inplace(dep), False)]
+                    )
+        for name in gone:
+            del scheduler.name_to_fused_node[name]
+        # Kept by the changes to the loops of a node, whatever its body is.
+        scheduler._tiling_memory_cache.clear()
+        scheduler.nodes = scheduler.topological_sort_schedule(nodes)
+        scheduler.compute_ancestors()
+        scheduler.compute_input_distances()
+        return SchedulerState(scheduler, scheduler.nodes)
+
+    def keep(self) -> None:
+        self.graph.removed_buffers |= self.names.keys()
+        self.graph.removed_operations |= self.values.values()
+
+    def rounding(
+        self, kernels: Sequence[BaseSchedulerNode], own: dict[str, frozenset[str]]
+    ) -> frozenset[str]:
+        """The nodes whose kernel has to round as eager mode does, for a value to have the
+        same bits in all `kernels` that compute it. These are the kernels that compute one
+        again, and those that the plan `own` (_kernel_of_each()) does not have. In
+            u = (x - mean) * w + c; v = u * scale * b; neg = u < 0
+            return neg, (torch.where(neg, (-v).log(), 0.0) / neg.sum()).sum(1)
+        the last kernel computes v, and the one of neg does not store it any more. And any
+        other kernel that has a product which one of these has, too. By what the product is
+        computed from: two kernels can have their loops in two orders."""
+        members = [frozenset(kernel.get_operation_names()) for kernel in kernels]
+        products = []
+        for kernel in kernels:
+            found = Products(SAME_BITS)
+            with V.set_ops_handler(found):
+                for node in kernel.get_nodes():
+                    if isinstance(node, SchedulerNode) and node._body is not None:
+                        node._body(*_loop_vars(node))
+            products.append(found.found)
+        rounds = {
+            i
+            for i, names in enumerate(members)
+            if names != own.get(min(names)) or not names.isdisjoint(self.computes)
+        }
+        while True:
+            shared = set().union(*(products[i] for i in rounds))
+            more = {i for i, each in enumerate(products) if not shared.isdisjoint(each)}
+            if more <= rounds:
+                return frozenset().union(*(members[i] for i in rounds))
+            rounds |= more
+
+    def undo(self) -> None:
+        set_again(self.graph, self.names, again=False)
+        for node, origins in self.origins.items():
+            op = cast("ir.Operation", node.node)
+            op.origins = origins
+            forget_counts(op)
+        for name, users in self.donated.items():
+            self.scheduler.name_to_donated_buffer[name].users = users
 
 
 # The ops of a node whose value has the same bits wherever it is computed: under fast_math
@@ -850,7 +1095,12 @@ def _has_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
         _splits_have_producers(nodes)
         or _reductions_in_two_orders(nodes)
         or bool(sums_over_x(nodes))
+        or _has_values(nodes)
     )
+
+
+def _has_values(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    return any(is_noted(node.node) for node in nodes)
 
 
 class _FusionPass(CustomSchedulerPass):
@@ -902,6 +1152,59 @@ class LeastTraffic(_FusionPass):
         unfused: SchedulerState,
         nodes: list[BaseSchedulerNode],
     ) -> list[BaseSchedulerNode]:
+        """The plan for the values in buffers as Inductor has them, or the one in which
+        their readers compute them, if it is faster (_Plan.is_faster_than())."""
+        kernels = _kernel_of_each(nodes)
+        first = _Plan.of(nodes) if _has_values(unfused.nodes) else None
+        nodes = self._least(scheduler, unfused, nodes)
+        rounding: frozenset[str] = frozenset()
+        if first is not None:
+            plan, old = SchedulerState(scheduler, nodes), _Plan.of(nodes)
+            again = ComputedAgain(scheduler, unfused)
+            found = self._computed_again(scheduler, again, plan, first, old)
+            if found is not None:
+                again.keep()
+                rounding = again.rounding(found, _kernel_of_each(plan.nodes))
+                # These get no more bits of a 16-bit float than a kernel that loads it.
+                kernels |= dict.fromkeys(rounding, frozenset())
+                nodes = found
+            else:
+                again.undo()
+                nodes = plan.restore()
+        # What a node loads from memory in Inductor's kernels it gets as the buffer holds it.
+        loads = frozenset(_joined_reads(nodes, kernels))
+        for backend in _backends(scheduler):
+            backend.rounded_loads = loads
+            backend.rounding = rounding
+        return nodes
+
+    def _computed_again(
+        self,
+        scheduler: Scheduler,
+        again: ComputedAgain,
+        plan: SchedulerState,
+        first: _Plan,
+        old: _Plan,
+    ) -> list[BaseSchedulerNode] | None:
+        """The plan in which readers compute the values of `again`, None if it is not
+        faster than `plan`, which moves `old`. The orders and loops of _least() take most of
+        the time of a fusion. So they are tried only if Inductor's own fusion is faster with
+        these values than `first`, its own one without."""
+        if not again.names:
+            return None
+        unfused = _with_conditionals_as_in(plan.nodes, again.unfused())
+        nodes = scheduler.fuse_nodes(unfused.restore())
+        if not _Plan.of(nodes).is_faster_than(first):
+            return None
+        nodes = self._least(scheduler, unfused, nodes)
+        return nodes if _Plan.of(nodes).is_faster_than(old) else None
+
+    def _least(
+        self,
+        scheduler: Scheduler,
+        unfused: SchedulerState,
+        nodes: list[BaseSchedulerNode],
+    ) -> list[BaseSchedulerNode]:
         # Inductor does this after the pass. Its estimate for a conditional counts the
         # one before as loaded then, so that all plans need it to compare.
         scheduler.nodes = nodes
@@ -932,10 +1235,6 @@ class LeastTraffic(_FusionPass):
         nodes = best.restore()
         if sums:
             nodes = self._join_sums(scheduler, unfused, nodes, sums)
-        # What a node loads from memory in Inductor's kernels it gets as the buffer holds it.
-        loads = frozenset(_joined_reads(nodes, kernels))
-        for backend in _backends(scheduler):
-            backend.rounded_loads = loads
         return nodes
 
     def _join_sums(

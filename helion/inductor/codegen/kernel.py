@@ -990,6 +990,7 @@ def _kernel_header(
     after_fast_math: Sequence[str] = (),
     *,
     searches: bool = True,
+    contracts: bool = True,
 ) -> tuple[list[str], str]:
     """The common import lines and ``@helion.kernel(...)`` settings string for
     every Helion kernel helion.inductor emits (``codegen_kernel()`` and
@@ -1041,7 +1042,11 @@ def _kernel_header(
         # (HELION_FAST_MATH, too: PyCodeCache runs one source with the setting of its first
         # load.)
         *(["fast_math=True"] if uses_fast_math() else []),
-        *(["fp_contraction=False"] if inductor_config.emulate_precision_casts else []),
+        *(
+            ["fp_contraction=False"]
+            if inductor_config.emulate_precision_casts or not contracts
+            else []
+        ),
         *after_fast_math,
     ]
     return imports, ", ".join(parts)
@@ -1421,8 +1426,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # The order of the values in each partial of a mix-order pair, by the
         # buffer of its reduction over x (partial_order()).
         self.partial_orders: dict[str, list[int]] = {}
-        # HelionScheduling.rounded_loads
+        # HelionScheduling.rounded_loads, and whether a product may fuse into a sum
         self.rounded_loads: frozenset[tuple[str, str]] = frozenset()
+        self.contracts = True
         # Values stored outside the current reduction loop; see disable_reduction().
         self.outer_stores: dict[str, CSEVariable] = {}
         # Whether an indirect index needs a bounds check; see check_bounds().
@@ -3102,6 +3108,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             after_fast_math=after_fast_math,
             # The autotuner takes the device from a tensor.
             searches=any(param.args for param in kernel_params),
+            contracts=self.contracts,
         )
         code.writelines(imports)
         code.writeline(f"@helion.kernel({settings})")
