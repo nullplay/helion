@@ -56,6 +56,7 @@ from ..choices import SavedLoops
 from ..choices import cute_keeps_apart
 from ..choices import fused_reindex
 from ..choices import holds_reduction_prologue
+from ..choices import keeps_staged_rows
 from ..choices import orders_partials
 from ..choices import reduced_sizes
 from ..choices import restore_unfused_reindex
@@ -69,6 +70,7 @@ from ..support import factory_names_rdim
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
+from ..support import splits_evenly
 from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
 from .kernel import SPLIT_ONCE
@@ -922,6 +924,9 @@ class HelionScheduling(SIMDScheduling):
 
         Neither side takes what CuTe needs apart (cute_keeps_apart()).
 
+        Nor does a CuTe loop over splits that do not divide x take what leaves it without
+        start configs that compile (keeps_staged_rows()).
+
         The side over x takes no producer of its reductions
         (holds_reduction_prologue()). For
             y = x * x; return x.sum(1), x.sum(0), y, y.sum(0)
@@ -949,6 +954,13 @@ class HelionScheduling(SIMDScheduling):
         joined = run is not None and run.only_joins(pair.node2, node2)
         if cute_keeps_apart(*pair.get_nodes(), node2, joined=joined):
             return False
+        if helion_config.backend == "cute":
+            x, r = map(int, MixOrderReduction.get_numel_rnumel(pair.node1))
+            device = cast("torch.device", pair.get_device())
+            if not splits_evenly(x, device) and not keeps_staged_rows(
+                x, r, node2, computed=pair.get_buffer_names()
+            ):
+                return False
         if joined and node2.is_reduction():
             return False
         if node1 is not pair.node2:

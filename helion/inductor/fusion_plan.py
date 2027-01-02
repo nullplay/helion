@@ -79,6 +79,7 @@ from .mix_order import sums_over_x
 from .refusals import Refusals
 from .support import MIX_ORDER_FINISHES
 from .support import mix_order_split
+from .support import splits_evenly
 from .support import splits_partials_sum
 from .support import uses_fast_math
 
@@ -500,6 +501,12 @@ MIN_SAVED_IN_LOOP = 28 * 2**20
 # that save 1.9 to 2.0 bytes a value ran at 0.76x to 0.84x, and the eight that save 3.7
 # to 11.8 at 1.00x to 1.80x. Longer rows need no such limit: eight programs that save
 # less than 3 run at 1.06x to 1.29x.
+# Where no split divides x, a loop over rows shorter than that has to save as much for
+# each sum over x. The backward of a LayerNorm over bf16 rows has two such sums and saves 4
+# bytes a value: seven sizes with 80 to 112 values a row ran at 0.85x to 1.15x in the loop.
+# 27 other programs with such rows save 3.8 to 12 bytes for each sum, and ran at 1.05x to
+# 1.73x. Six with four sums save 1.3 to 1.5 for each. They stay apart, though they ran at
+# 1.13x to 1.50x in the loop (GB300, full searches).
 SHORT_ROW = 128
 MIN_SAVED_A_VALUE = 3
 
@@ -512,16 +519,21 @@ class _Cost(NamedTuple):
     """Of some kernels of a plan. To be counted before their nodes fuse again."""
 
     traffic: Traffic
-    # How many values their loops that also sum over x take in rows of up to SHORT_ROW
+    # How many values their loops that also sum over x take in rows of up to SHORT_ROW,
+    # and in shorter ones, where no split divides x, once for each of these sums
     values: int
 
     @classmethod
     def of(cls, kernels: Sequence[BaseSchedulerNode]) -> _Cost:
-        sizes = [
-            map(_hint, MixOrderReduction.get_numel_rnumel(loop.node1))
-            for loop in _loops(kernels)
-        ]
-        values = sum(x * r for x, r in sizes if r <= SHORT_ROW)
+        values = 0
+        for loop in _loops(kernels):
+            x, r = map(_hint, MixOrderReduction.get_numel_rnumel(loop.node1))
+            if r > SHORT_ROW:
+                continue
+            device = cast("torch.device", loop.get_device())
+            one_by_one = r < SHORT_ROW and not splits_evenly(x, device)
+            sums = sum(node.is_reduction() for node in loop.node2.get_nodes())
+            values += x * r * (sums if one_by_one else 1)
         return cls(sum(_launches(kernels), Traffic()), values)
 
     def pays(self, old: _Cost) -> bool:

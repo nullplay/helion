@@ -1653,6 +1653,118 @@ def cute_keeps_apart(*groups: BaseSchedulerNode, joined: bool) -> bool:
     )
 
 
+def whole_rows(
+    dep: MemoryDep, xnumel: int, rnumel: int, *, split: bool = False
+) -> tuple[sympy.Expr, sympy.Expr] | None:
+    """Where the first row of [x, r] begins that a loop loads at `dep`, and how many
+    elements later the next one does, if the loop can load its rows as a view of the
+    array: 300*d0 + 100*d1 + d2 is in0[tile_x, :] over [x, 300], and (0, 300). One row for
+    all x or one value for each has no such view, nor have rows in pieces, rows from the
+    last to the first, as of x.flip(0), and rows of a table, t[i].
+
+    With `split`, `dep` is of a split sum over x. Its loops are [x // split, r, split], and
+    cover whole splits, as 169400 rows for an x of 169343."""
+    loops = [*zip(dep.var_names, dep.size, strict=True)]
+    if split:
+        loops.insert(1, loops.pop())
+    begin, pitch = cast("Any", sympy.expand(dep.index)), cast("Any", sympy.S.Zero)
+    columns, rows = 1, 1
+    for var, size in reversed(loops):
+        step = begin.coeff(var)
+        begin -= step * var
+        if columns < rnumel:
+            if step != columns:
+                return None
+            columns *= int(size)
+            continue
+        if rows == 1:
+            pitch = step
+        elif step != pitch * rows:
+            return None
+        rows *= int(size)
+    if columns != rnumel or rows < xnumel:
+        return None
+    if not begin.is_Integer or not pitch.is_positive:
+        return None
+    return begin, pitch
+
+
+def keeps_staged_rows(
+    xnumel: int, rnumel: int, *groups: BaseSchedulerNode, computed: Iterable[str] = ()
+) -> bool:
+    """Whether the start configs of stages_rows() have code with `groups` in the loop, and
+    are fast. They need Int32 indices for all that it accesses, and take no add at an index
+    (accumulate=True), which is an atomic. `computed` are the buffers of its other nodes.
+
+    If the rows have 128 values or fewer, CuTe also has to be able to copy them to shared
+    memory, in each array but those with one row for all x or one value for each. It copies
+    rows in one piece, not from a table, and by 4 bytes or more: in bf16 no row of 81
+    values, none of g[:, 1:], which begin at an odd one, and only every second of g[:, :80]
+    for a g with 81 columns. Of 21 programs with such rows in one or all arrays 12 ran at
+    0.62x to 0.86x in the loop and 9 at 1.00x to 1.35x (GB300)."""
+    nodes = [
+        node
+        for group in groups
+        for node in group.get_nodes()
+        if isinstance(node, SchedulerNode)
+    ]
+    own = {*computed, *(name for node in nodes for name in node.get_buffer_names())}
+    accesses = OrderedSet(
+        dep
+        for node in nodes
+        for dep in node.read_writes.reads_and_writes()
+        if isinstance(dep, MemoryDep)
+    )
+    # What a view can reach: the last row of x.as_strided((65537, 4096), (32768, 1))
+    # starts 2**31 elements behind the first of x, whose own layout can be shorter.
+    real = groups[0].scheduler.mutation_real_name
+    arrays = {dep: V.graph.get_buffer(real.get(dep.name, dep.name)) for dep in accesses}
+    ranges = map(storage_range, arrays.values())
+    reached = [cast("Any", stop) - first for first, stop in ranges]
+    # t[i] loads its rows from a view of [len(t), r]. (v[i], one value for each row, does
+    # not, and counts as well.)
+    tables = [
+        size
+        for node in nodes
+        if node._body is not None
+        for size in node._body.indirect_var_ranges.values()
+    ]
+
+    def copies_rows(node: SchedulerNode, dep: Dep) -> bool:
+        if not isinstance(dep, MemoryDep) or dep.name in own:
+            return True
+        if dep.is_indirect():  # (v[i], one value for each row, stays out with t[i].)
+            return False
+        # One row for all x, or one value for each. (Inductor leaves out the loops behind
+        # the last one that an index takes. A split has the one over its rows behind r.)
+        loops = dep.get_numel() if is_split(node) else sympy_product(dep.size)
+        if dep.get_numel() <= rnumel or loops < 2 * xnumel:
+            return True
+        place = whole_rows(dep, xnumel, rnumel, split=is_split(node))
+        if place is None:
+            return False
+        begin, pitch = place
+        itemsize = arrays[dep].get_dtype().itemsize
+        return all(
+            count * itemsize % 4 == 0
+            for count in (rnumel, begin + storage_offset(arrays[dep]), pitch)
+        )
+
+    return (
+        all(indexes_with_int32([size, rnumel]) for size in tables)
+        and all(indexes_with_int32([size]) for size in reached)
+        and all(dep.mode is None for dep in accesses)
+        and (
+            rnumel > 128
+            or all(
+                copies_rows(node, dep)
+                for node in nodes
+                for dep in node.read_writes.reads
+            )
+        )
+    )
+
+
 def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     """Whether a search has start configs that CuTe compiles for a loop over splits that
     do not divide x,
@@ -1664,17 +1776,13 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
     reduction schedule "resident" or "pipelined". Beside what any such loop needs
     (has_fast_rows()) they take rows that the loop loads whole,
         tmp0 = in0[tile_x, :]
-    Int32 indices, and no atomic add. Rows in pieces have such configs too, and so have
-    rows from the last to the first at some lengths (x.flip(0) for 384 values, not for
-    257). No such loop was timed, and they stay apart.
+    and what keeps_staged_rows() asks for. Rows in pieces have such configs too, and so
+    have rows from the last to the first at some lengths (x.flip(0) for 384 values, not
+    for 257). No such loop was timed, and they stay apart.
 
-    This holds for the two nodes that make up the pair. What joins them later is not
-    asked (HelionScheduling._pair_takes()).
-
-    Rows of 128 values or fewer stay in kernels of their own. The backward of a norm over
-    bf16 rows, on a GB300, one loop against those: 0.4x to 0.6x at 16 and 32 values,
-    0.8x to 1.0x at 96 and 128, 0.9x to 1.3x at 160 to 200, 0.9x to 1.5x at 257, and
-    1.1x to 1.6x at 512."""
+    This holds for the two nodes that make up the pair. Of what joins them later,
+    HelionScheduling._pair_takes() asks keeps_staged_rows(). Whether the loop saves enough
+    is not asked here (fusion_plan)."""
     xnumel, rnumel = map(int, MixOrderReduction.get_numel_rnumel(rows))
     computed = rows.get_buffer_names() | other.get_buffer_names()
     real = rows.scheduler.mutation_real_name
@@ -1685,59 +1793,21 @@ def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
         return V.graph.get_buffer(real.get(dep.name, dep.name))
 
     def loads_rows(dep: Dep) -> bool:
-        """Whether the kernel can load the loop's rows as a view of the array: 300*d0 +
-        100*d1 + d2 is in0[tile_x, :] over [x, 300]. One row for all x or one value for
-        each has no such view, nor have rows from the last to the first, as of
-        x.flip(0), and rows outside of the storage, as of a pad (affine_view())."""
         if not isinstance(dep, MemoryDep) or dep.name in computed:
             return False
-        offset, count = cast("Any", sympy.expand(dep.index)), 1
-        pitch = cast("Any", 0)  # from a row to the next, once there is a whole one
-        for var, size in reversed([*zip(dep.var_names, dep.size, strict=True)]):
-            step = offset.coeff(var)
-            if count == rnumel:
-                pitch = step
-            if step != (count if count < rnumel else pitch * (count // rnumel)):
-                return False
-            offset -= step * var
-            count *= int(size)
-        if count != xnumel * rnumel or not offset.is_Integer or not pitch > 0:
+        if (place := whole_rows(dep, xnumel, rnumel)) is None:
             return False
-        last = offset + (xnumel - 1) * pitch + rnumel - 1
-        return stays_in_storage(buffer(dep), offset, last)
+        # Rows outside of the storage, as of a pad, have no view either (affine_view()).
+        begin, pitch = place
+        last = begin + (xnumel - 1) * pitch + rnumel - 1
+        return stays_in_storage(buffer(dep), begin, last)
 
-    nodes = [
-        node
-        for group in (rows, other)
-        for node in group.get_nodes()
-        if isinstance(node, SchedulerNode)
-    ]
-    accesses = OrderedSet(
-        dep
-        for node in nodes
-        for dep in node.read_writes.reads_and_writes()
-        if isinstance(dep, MemoryDep)
-    )
-    # What a view can reach: the last row of x.as_strided((65537, 4096), (32768, 1))
-    # starts 2**31 elements behind the first of x, whose own layout can be shorter.
-    ranges = [storage_range(buffer(dep)) for dep in accesses]
-    reached = [cast("Any", stop) - first for first, stop in ranges]
-    # t[i] loads its rows from a view of [len(t), r]. (v[i], one value for each row, does
-    # not, and counts as well.)
-    tables = [
-        size
-        for node in nodes
-        if node._body is not None
-        for size in node._body.indirect_var_ranges.values()
-    ]
     return (
-        rnumel > 128
-        and staged_row_seeds()
+        staged_row_seeds()
         and any(map(loads_rows, rows.read_writes.reads))
         # Rows of a view can overlap. Then they have more elements than its storage.
-        and all(indexes_with_int32([size, rnumel]) for size in (xnumel, *tables))
-        and all(indexes_with_int32([size]) for size in reached)
-        and all(dep.mode is None for dep in accesses)
+        and indexes_with_int32([xnumel, rnumel])
+        and keeps_staged_rows(xnumel, rnumel, rows, other)
     )
 
 
