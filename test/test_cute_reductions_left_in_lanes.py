@@ -379,6 +379,56 @@ def test_a_kernel_that_only_a_loop_of_its_own_compiles_keeps_no_reduce_in_a_vect
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _maximum_of_both_arms_behind_a_signed_maximum(
+    x: torch.Tensor, flags: torch.Tensor, r4: torch.Tensor, r5: torch.Tensor
+) -> torch.Tensor:
+    """Sweep 1 adds its maximum or subtracts it.  Sweep 2 adds up the maxima of ``u``,
+    which both arms of an ``if`` bind: the hoist leaves them in its vector lane loop
+    (KNOWN_GAPS.md, vector-lane-reduction-hoist)."""
+    for tile_r in hl.tile(x.size(0)):
+        a4 = hl.zeros([tile_r], dtype=torch.float32)
+        a5 = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_c in hl.tile(x.size(1)):
+            top = torch.amax(x[tile_r, tile_c], dim=-1)
+            if flags[0] > 0:
+                a4 = a4 + top
+            else:
+                a4 = a4 - top
+        for tile_d in hl.tile(x.size(1)):
+            v = x[tile_r, tile_d]
+            if flags[0] > 0:
+                u = v * 2.0
+            else:
+                u = v - 1.0
+            a5 = a5 + torch.amax(u, dim=-1)
+        r4[tile_r] = a4
+        r5[tile_r] = a5
+    return r5
+
+
+def test_an_if_that_runs_once_for_its_lanes_keeps_no_reduce_in_another_sweep(
+    cpu_target: None,
+) -> None:
+    """At two packets a thread, sweep 1 folds its lanes only as the ``if`` on ``flags``
+    runs once for them.  Without that the kernel is refused, and so it is beside a sweep
+    that keeps a V lane's partial.  One element a lane leaves none there."""
+    args = (torch.empty(4, 512), torch.zeros(1), torch.empty(4), torch.empty(4))
+
+    def code(vector: int) -> str:
+        return _static_code(
+            _maximum_of_both_arms_behind_a_signed_maximum,
+            args,
+            block_sizes=[1, 256, 128],
+            num_threads=[0, 32, 32],
+            cute_vector_widths=[1, 4, vector],
+        )
+
+    with pytest.raises(exc.BackendUnsupported, match="is not a plain assignment"):
+        code(4)
+    assert "_fold_parts_" in code(1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _stored_carry(x: torch.Tensor, o3: torch.Tensor, r5: torch.Tensor) -> torch.Tensor:
     """The row stored minus the maximum of the tiles before, behind the
     maximum that the carry takes."""

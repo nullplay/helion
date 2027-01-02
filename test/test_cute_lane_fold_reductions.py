@@ -16,6 +16,7 @@ import ast
 from functools import cache
 import os
 import re
+import textwrap
 from unittest.mock import patch
 
 import pytest
@@ -135,6 +136,26 @@ def weighted_softmax_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             running_max = new_max
         sums[tile_m] = running_sum
     return sums
+
+
+def sums_beside_values_of_the_row(
+    x: torch.Tensor, y: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sums over the tile beside loads that are the same for all of its columns: an
+    addend, and a limit that the tile loop sets, in a branch too."""
+    m, n = x.size()
+    totals = torch.empty([m], dtype=torch.float32, device=x.device)
+    limits = torch.empty_like(totals)
+    for tile_m in hl.tile(m, block_size=1):
+        total = hl.zeros([tile_m], dtype=torch.float32)
+        limit = y[tile_m, 0] + 0.0
+        for tile_n in hl.tile(n):
+            limit = y[tile_m, 2] + 1.0
+            if flags[tile_m.id] > 0:
+                limit = limit * 2.0
+            total = total + y[tile_m, 1] + x[tile_m, tile_n].sum(-1)
+        totals[tile_m], limits[tile_m] = total, limit
+    return totals, limits
 
 
 def two_same_op_loops(x: torch.Tensor) -> torch.Tensor:
@@ -707,6 +728,64 @@ def test_pass_recomputes_a_lane_value_read_outside_the_device_loop() -> None:
     assert ast.unparse(out[1]) == "tail = lane_base_1 + 1"
 
 
+def test_pass_rejects_a_lane_value_that_the_tile_loop_carries() -> None:
+    """``keep_1`` is the ``keep`` of the next tile once the final rename has run.  Nobody
+    reads it under its own name, and the fold dropped it as dead."""
+    body = _lane_body("keep_1 = lane_base_1 + v_2")
+    body.append(ast.parse("tail = keep").body[0])
+    with pytest.raises(exc.BackendUnsupported, match="which the tile loop carries"):
+        fold_lane_reductions(body, _sites(body), _new_var_factory(), {"keep_1": "keep"})
+
+
+@pytest.mark.parametrize("effect", [False, True])
+def test_pass_runs_a_branch_that_no_lane_changes_once(effect: bool) -> None:
+    """``limit`` belongs to the tile, in a branch too; a store there is refused."""
+    body = _lane_body()
+    lanes = [stmt for stmt in body[0].body if isinstance(stmt, ast.For)][-1]  # type: ignore[attr-defined]
+    update = "(limits.iterator + 0).store(limit)" if effect else "limit = limit + 1"
+    branch = ast.parse(f"if flag > 0:\n    {update}").body[0]
+    lanes.body.insert(0, branch)
+    if effect:
+        with pytest.raises(exc.BackendUnsupported, match="inside lane_1 is not"):
+            fold_lane_reductions(body, _sites(body), _new_var_factory())
+        return
+    body.append(ast.parse("tail = limit").body[0])
+    out = fold_lane_reductions(body, _sites(body), _new_var_factory())
+    once = ast.unparse(branch)
+    assert once in [ast.unparse(stmt) for stmt in out[0].body]  # type: ignore[attr-defined]
+    assert sum(ast.unparse(node) == once for node in ast.walk(out[0])) == 1
+
+
+@pytest.mark.parametrize("twice", [False, True])
+def test_pass_keeps_the_order_of_a_branch_and_a_value_the_tile_loop_carries(
+    twice: bool,
+) -> None:
+    """``scale_1`` is ``scale`` once the final rename has run.  Ahead of the lanes, its
+    branch would hand them the scale of the next tile; and the lane loops of two sums
+    that read ``v`` would each run the branch that binds both."""
+    update = "v = cutlass.Float32(lane_1)\n            scale_1 = scale + 1"
+    source = f"""
+    for lane_1 in cutlass.range_constexpr(2):
+        v = scale * cutlass.Float32(lane_1 + 1)
+        if flag > 0:
+            {update if twice else "scale_1 = scale + 1"}
+        acc = cutlass.Float32(0)
+        acc = acc + v
+        red = cutlass.Float32(cute.arch.warp_reduction_sum(acc, threads_in_group=32))
+        acc2 = cutlass.Float32(0)
+        acc2 = acc2 + v * v
+        red2 = cutlass.Float32(cute.arch.warp_reduction_sum(acc2, threads_in_group=32))
+    tail = scale + red + red2
+    """
+    body = ast.parse(textwrap.dedent(source)).body
+    key = fold_site_key("cute.arch.warp_reduction_sum(acc, threads_in_group=32)")
+    reason = "which the tile loop carries" if twice else "ahead of that read"
+    with pytest.raises(exc.BackendUnsupported, match=reason):
+        fold_lane_reductions(
+            body, {"lane_1": {key}}, _new_var_factory(), {"scale_1": "scale"}
+        )
+
+
 def test_pass_rejects_a_recomputed_lane_value_whose_input_a_site_assigns() -> None:
     """``keep`` reads ``red`` before the reduction assigns it; the trailing
     loop would read the folded ``red``."""
@@ -939,6 +1018,30 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
             torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
             self.assertIn("_fold_parts_", code)
             self.assertEqual(_device_loop_body(code).count(REDUCE), 1)
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    def test_sums_beside_values_of_the_row_keep_their_updates(self) -> None:
+        # Every thread has two packets of a tile or more, and its lanes share the loads.
+        x = (torch.arange(8 * 256, device=DEVICE) * 37 % 13).float().view(8, 256)
+        y = (torch.arange(8 * 4, device=DEVICE) * 29 % 7).float().view(8, 4) + 1
+        flags = torch.arange(8, dtype=torch.int32, device=DEVICE) % 2
+        limits = (y[:, 2] + 1) * (1 + flags)
+        for block, threads, vec in ((64, 8, 4), (128, 32, 2), (64, 2, 4)):
+            expected = (x.sum(-1) + 256 // block * y[:, 1], limits)
+            with self.subTest(block=block, threads=threads, vec=vec):
+                code, got = code_and_output(
+                    helion.kernel(
+                        sums_beside_values_of_the_row,
+                        backend="cute",
+                        static_shapes=True,
+                    ),
+                    (x, y, flags),
+                    block_sizes=[block],
+                    num_threads=[threads],
+                    cute_vector_widths=[1, vec],
+                )
+                self.assertIn("_fold_parts_", code)
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
     @skipIfRefEager("per-config lane counts and generated code")
     def test_online_pair_special_values_match_the_single_packet_form(self) -> None:
