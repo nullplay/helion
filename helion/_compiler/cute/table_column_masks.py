@@ -25,6 +25,7 @@ from .emitters.memory_access import _cute_scalar_load_expr
 from .emitters.memory_access import _cute_scalar_storage_dtype
 from .emitters.memory_access import numeric_tensor_index
 from .state import CUTE_MASK_COLUMN_VALUES
+from .state import CUTE_MEMBER_MASK_COLUMN
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
     from ..inductor_lowering import GraphInterpreter
 
-_MEMBER_COLUMN = "cute_member_mask_column"
 _INVARIANT = "cute_member_mask_column_invariant"
 
 _VIEWS = {
@@ -350,7 +350,7 @@ def prepare_column_mask(member: torch.fx.Node, *, protected: bool) -> None:
     if varying is False:
         member.meta[_INVARIANT] = True
     elif varying:
-        member.meta[_MEMBER_COLUMN] = (columns, axis)
+        member.meta[CUTE_MEMBER_MASK_COLUMN] = (columns, axis)
         for producer, dim in marked:
             specs = producer.meta.setdefault(CUTE_MASK_COLUMN_VALUES, [])
             if (columns, dim) not in specs:
@@ -579,7 +579,7 @@ def capture_pointwise(interp: GraphInterpreter, node: torch.fx.Node) -> None:
 
 
 def member_columns(state: CodegenState, member: torch.fx.Node) -> str | None:
-    info = member.meta.get(_MEMBER_COLUMN)
+    info = member.meta.get(CUTE_MEMBER_MASK_COLUMN)
     if info is None:
         return None
     mask = member.args[2]

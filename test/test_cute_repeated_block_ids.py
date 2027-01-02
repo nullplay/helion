@@ -973,23 +973,21 @@ def test_a_broadcast_store_through_another_wide_index_tensor_is_refused() -> Non
     # the load's: the load's own node where it is the load's one index
     # tensor along the dim, in a modeled kernel a node on the lane of each
     # of them, and a plain range for the load's one plain range of the
-    # same arguments.  An index tensor of two dims makes two dims of the
-    # value and is compared along both: the sum of two ranges written a
-    # second time, and a copy of it in a variable of its own (another node
-    # of the graph), are refused.
+    # same arguments.  In an index tensor of two dims, the sum of two ranges,
+    # no range has a thread axis, and all of these are refused, the load's own
+    # node included.  On the tile's lanes it stored 20 of 80 elements at a
+    # block of 2 rows.
     for kernel in (
         _wide_index_store_through_another_node,
         _wide_index_store_through_a_copy,
+        _wide_index_store_through_the_loads_node,
     ):
         for block in (2, 8):
             with pytest.raises(
                 helion.exc.BackendUnsupported,
-                match="whose index tensor differs from the loaded value's",
+                match="requires an active tile/reduction axis",
             ):
                 _broadcast_row_code(kernel, block)
-    # Through the load's own node the store keeps its loop.
-    code = _broadcast_row_code(_wide_index_store_through_the_loads_node, 8)
-    assert re.search(r"for bcast_lane\w* in range\(8\)", code), code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -1031,14 +1029,9 @@ def test_a_broadcast_store_through_one_of_two_index_tensors_of_a_dim_is_refused(
     # Two index tensors of the load that broadcast together size the last
     # dim of the loaded value: its element ``j`` is read at ``first[j]`` and
     # ``second[j]``.  The store's index tensor is one of the two, the load's
-    # own node, and nothing shows that the other runs on its coordinate.
-    # The store is refused through the second of the two and through the
-    # first.  As one loop the store through the first, two plain ranges,
-    # differs from reference mode in 864 of 6,400 elements at a block of 4
-    # and in 1,632 at 8.  (At these blocks, multiples of the ranges' length,
-    # each range takes the tile's thread axis by its size and the store's
-    # walk is asked; at a block of 1 or 2 the two would get a thread axis
-    # each, and the ranges' own lowering refuses the pair.)
+    # own node, and nothing shows that the other runs on its coordinate: the
+    # two would get a thread axis each, and the ranges' lowering refuses the
+    # pair, whichever of them the store goes through.
     args = (torch.empty(10, 8, 4, 4), _ROW_STORE_ARGS[1])
     for kernel in (
         _store_through_one_of_two_ranges_of_a_dim,
@@ -1048,7 +1041,7 @@ def test_a_broadcast_store_through_one_of_two_index_tensors_of_a_dim_is_refused(
         for block in (4, 8):
             with pytest.raises(
                 helion.exc.BackendUnsupported,
-                match="whose index tensor differs from the loaded value's",
+                match="run along one dim of the shape they broadcast to",
             ):
                 _broadcast_row_code(kernel, block, args)
 

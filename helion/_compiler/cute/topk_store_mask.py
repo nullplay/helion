@@ -949,8 +949,8 @@ def _lanes_have_their_own_columns(store: torch.fx.Node) -> bool:
 
     Under a mask it does not with flags along another dim than the last that are not
     known to be on its lanes (``_flag_sources`` places those of the last dim only).  Those
-    of an ``hl.arange`` are not: it takes the lanes of a dim that has its length in the
-    config, which may be the tile."""
+    of an ``hl.arange`` are not: it can have lanes of its own, or those of a row that it
+    meets (``cute_range_lanes``)."""
     target, _, _, mask = store.args
     if isinstance(target, tuple):
         return True
@@ -1225,9 +1225,9 @@ def cute_topk_store_mask_lane(
     Loaded flags sit on the row the store is written through: a mask's dims
     are bound to the blocks the subscript addresses, a literal dim to the
     row that holds it by its size (``store_rebound_dims``).  An
-    ``hl.arange`` finds the lanes of its length itself, and those are the
-    row's only where its length is known to be the row's: the thread is not
-    named for a literal length beside a row of symbolic size, nor for an
+    ``hl.arange`` has lanes of its own, or those of what it meets, and those are
+    taken for the row's only where its length is known to be the row's: the
+    thread is not named for a literal length beside a row of symbolic size, nor for an
     index without a row under a mask of a range or one whose last dim is
     the dim of no one active row or tile.  Nor is it for a row whose loop
     the store is not part of (``_store_is_in_the_loop_of``), nor for rows
@@ -1262,8 +1262,8 @@ def cute_topk_store_mask_lane(
     through_a_row = row is not None
     if not through_a_row:
         # Loaded flags alone name the lanes of the mask's own last dim.  A
-        # range finds lanes of its length itself, and a dim of that size may
-        # be another's (a tile of as many rows as the mask has columns).
+        # range can have lanes of its own, and a dim of that size may be
+        # another's (a tile of as many rows as the mask has columns).
         if sources.loaded and not range_lengths and lane_expr is not None:
             row = _resolve_dim_block_id(state.codegen, flags, last_dim)
         unknown = (

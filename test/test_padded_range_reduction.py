@@ -299,7 +299,7 @@ class TestPaddedRangeReduction(TestCase):
         with cpu_render_target():
             bound = _bind(_range_summed_directly_and_through_a_load, (16, 5))
             with self.assertRaisesRegex(
-                exc.BackendUnsupported, "does not run on the reduction's lanes"
+                exc.BackendUnsupported, "along two dims with lanes of their own"
             ):
                 bound.to_code(bound.config_spec.default_config())
 
