@@ -314,6 +314,7 @@ def execute(
         # The printer's integer remainder (integer_helpers.python_mod): the
         # floor remainder, Python's own.
         "_cute_python_mod": operator.mod,
+        "_cute_own_register": lambda value: value,
         **(extra_globals or {}),
     }
     Uint32.mlir_type = "i32"

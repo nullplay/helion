@@ -254,6 +254,7 @@ def _simulate_fragment_warp_reduction(
         environment: dict[str, Any] = {
             "operator": operator,
             "_cute_python_mod": operator.mod,
+            "_cute_own_register": lambda value: value,
             "_run_warp": run_warp,
             "cutlass": SimpleNamespace(
                 Float16=np.float16,

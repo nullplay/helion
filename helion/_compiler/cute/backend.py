@@ -132,6 +132,7 @@ from .thread_budget import is_leader_test
 from .thread_budget import linear_thread_index
 from .thread_budget import referenced_thread_axes
 from .thread_budget import thread_idx_axis
+from .wide_integer_sums import HELPER_IMPORTS as WIDE_SUM_IMPORTS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -308,6 +309,7 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_gelu_erf_exact_f32x2",
         "_cute_gelu_tanh_exact_f32x2",
         "_cute_log1p_exact_f32x2",
+        "_cute_own_register",
         "_cute_rounded_mul_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
         "_cute_silu_exact_f32x2",
@@ -2487,7 +2489,8 @@ class CuteBackend(Backend):
         for name in ("_cute_select_small_alloc_class", "_cute_tmem_store_atom"):
             if helper := imports.get(name):
                 helpers.append(helper)
-        return launcher, tuple(HALF_ATOMIC_IMPORTS.values()), tuple(helpers)
+        always = (*HALF_ATOMIC_IMPORTS.values(), *WIDE_SUM_IMPORTS.values())
+        return launcher, always, tuple(helpers)
 
     @property
     def reads_aot_export_facts(self) -> bool:
@@ -5070,6 +5073,7 @@ class CuteBackend(Backend):
             **COMPENSATED_SUM_IMPORTS,
             **LANE_QUOTIENT_IMPORTS,
             **HALF_ATOMIC_IMPORTS,
+            **WIDE_SUM_IMPORTS,
             "_cute_atomic_add_slots": "from helion._compiler.cute.atomic_add_slots_runtime import atomic_add_slots as _cute_atomic_add_slots",
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",

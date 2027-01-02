@@ -239,6 +239,7 @@ def _namespace(context: threading.local) -> dict[str, object]:
         "torch": torch,
         "_cute_python_mod": operator.mod,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
+        "_cute_own_register": lambda value: value,
         "_cute_numeric_extremum": _numeric_extremum,
         # ``fold_valid_groups.py``: a bare float is an fp32 value of the device.
         "_cute_fold_device_value": lambda value: (
