@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import NoReturn
 from typing import cast
 import unittest
 from unittest.mock import ANY
@@ -2659,6 +2660,25 @@ class TestPrecompileFailures(unittest.TestCase):
                     )
                     self.assertEqual(dumped, [logged_error])
 
+    def test_a_kernel_whose_load_has_failed_is_an_expected_failure(self) -> None:
+        # The first compile may have said why, such as a lack of memory.  A later one in
+        # this process only finds that it failed (``_triton_compile``, which also
+        # prepares what torch.compile's fusion makes of the kernel).
+        with tempfile.TemporaryDirectory() as tmpdir, _precompiler_launch():
+            batch = _FailingCompileBatch(PTXASError("compiled again"), tmpdir)
+            failed_kernel = Mock()
+            _set_helion_compilation_success(failed_kernel, False)
+            batch.jit_fn.device_caches[0][0]["cache-key"] = failed_kernel
+            error = benchmark_provider_module._triton_compile(
+                batch.compiled_config,
+                (),
+                Config(block_sizes=[1]),
+                batch.search.kernel,
+            )
+            self.assertEqual(batch.compiled_by(), [])
+        assert error is not None
+        self.assertEqual(classify_triton_exception(error), "debug")
+
     def test_only_what_compiles_through_triton_is_compiled_ahead(self) -> None:
         # The step gets nothing else compiled.
         for precompiles, launcher, group in (
@@ -2827,6 +2847,59 @@ class TestPrecompileFailures(unittest.TestCase):
                 Config(block_sizes=[1]), Mock()
             )
         self.assertIsNone(kept[0]())
+
+    def test_a_function_that_fails_ahead_of_its_launch_keeps_no_memory(self) -> None:
+        # Under torch.compile's fusion it makes tensors to run on and its results, and
+        # the next config needs the memory.  (Mocks would keep what they are called with.)
+        def no_precompiler(*_: object) -> Callable[..., object]:
+            def refuse(*_: object, **__: object) -> NoReturn:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+
+            return refuse
+
+        for launches in (False, True):
+            kept = []
+
+            def fused(
+                _launcher: Callable[..., object],
+                launches: bool = launches,
+                kept: list[weakref.ref[torch.Tensor]] = kept,
+            ) -> None:
+                part = torch.zeros(4)
+                kept.append(weakref.ref(part))
+                if launches:
+                    _launcher(None, (1,), part)
+                try:
+                    raise RuntimeError("no block of this size")
+                except RuntimeError:
+                    raise torch.OutOfMemoryError("CUDA out of memory") from None
+
+            search = mock_search(
+                Settings(
+                    autotune_accuracy_check=False, autotune_log_level=logging.CRITICAL
+                ),
+                bench_compile_config=lambda *_, fused=fused, **__: fused,
+            )
+            search.kernel.env.process_group_name = "group"
+            gc.disable()
+            self.addCleanup(gc.enable)
+            with (
+                self.subTest(launches=launches),
+                patch("torch.accelerator.synchronize"),
+                patch.object(
+                    benchmark_provider_module, "make_precompiler", no_precompiler
+                ),
+                patch.object(
+                    benchmark_provider_module,
+                    "all_gather_object",
+                    lambda entry, process_group_name: [entry],
+                ),
+            ):
+                result = search.benchmark_provider._benchmark_function(
+                    Config(block_sizes=[1]), Mock()
+                )
+                self.assertEqual(result, math.inf)
+                self.assertEqual([part() for part in kept], [None])
 
     def test_a_compile_error_that_cannot_change_is_a_failed_config(self) -> None:
         # Its attributes are read-only. The other ranks have agreed to go on by then.

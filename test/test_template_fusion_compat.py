@@ -32,6 +32,7 @@ import helion.language as hl
 from helion.runtime.kernel import BoundKernel
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.cpu_only
@@ -1041,6 +1042,38 @@ def test_fused_loads_at_two_int_arguments_keep_failing_the_check() -> None:
         )
 
 
+@pytest.mark.parametrize("peaks", [(None,), (1, None)])
+def test_a_search_goes_on_without_memory_statistics(
+    monkeypatch: pytest.MonkeyPatch, peaks: tuple[int | None, ...]
+) -> None:
+    """An allocator that the application installs has none, nor has a PyTorch without an
+    accelerator.  After an illegal address the device gives none any more, which must
+    not take the place of that error."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+
+    from helion._compiler._inductor.template_buffer import _peak_memory_kept
+
+    for error in (None, KeyError("search")):
+        readings = iter(peaks)
+
+        def read_peak(readings: Iterator[int | None] = readings) -> int:
+            if (peak := next(readings)) is None:
+                raise RuntimeError("no statistics")
+            return peak
+
+        monkeypatch.setattr(torch.accelerator, "max_memory_allocated", read_peak)
+        with (
+            pytest.raises(KeyError, match="search")
+            if error
+            else contextlib.nullcontext(),
+            _peak_memory_kept(),
+        ):
+            if error:
+                raise error
+        assert next(readings, "all read") == "all read"
+
+
 def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1095,11 +1128,16 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
             )
             reads_inductor_call_facts = False
             env = SimpleNamespace(
-                backend=SimpleNamespace(autotune=autotune), process_group_name=None
+                backend=SimpleNamespace(
+                    autotune=autotune, supports_inductor_fusion=True
+                ),
+                process_group_name=None,
             )
 
             # (a kernel that searches: its refusals are no default's)
-            kernel = SimpleNamespace(_fixed_config_kind=lambda force: None)
+            kernel = SimpleNamespace(
+                _fixed_config_kind=lambda force: None, _specialization_generation=0
+            )
             _with_fallback = BoundKernel._with_fallback
 
             def _user_provided_config(self) -> None:
@@ -1134,9 +1172,21 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
     monkeypatch.setattr(
         HelionTemplateBuffer,
         "_make_bench_kernel_factory",
-        lambda self, hook_outputs: lambda config: (lambda *args: None, None),
+        lambda self, hook_outputs, launch_examples: (
+            lambda config: (
+                lambda *args: None,
+                None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        HelionTemplateBuffer,
+        "_config_tuned_alone",
+        lambda self, facts: helion.Config(block_sizes=[32]),
     )
     monkeypatch.setattr(HelionTemplateBuffer, "_build_and_unparse", render)
+    # (A PyTorch without an accelerator refuses this.)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hooks = {"epilogue": "relu"}
 
     def kept(bound: object) -> list[list[int]]:
@@ -1159,13 +1209,20 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
             template._finalize_codegen(hooks)
     assert calls == [False, True]
     # A search that raises: its error, then the refusal with no search.
-    template, calls, bound = lowering(ends=(exc.NoConfigFound(),))
-    with pytest.raises(exc.NoConfigFound):
+    template, calls, bound = lowering(ends=(RuntimeError("no search"),))
+    with pytest.raises(RuntimeError, match="no search"):
         template._finalize_codegen(hooks)
     with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
         template._finalize_codegen(hooks)
     assert calls == [False, True]
     assert kept(bound) == [[8]]
+    # A search that finds no config: the kernel is tuned alone, and that is kept.
+    template, calls, bound = lowering(ends=(exc.NoConfigFound(),))
+    for _ in range(2):
+        with pytest.raises(Rendered, match="32"):
+            template._finalize_codegen(hooks)
+    assert calls == [False, True]
+    assert kept(bound) == [[32]]
     # A search that was interrupted is no answer: the next lowering asks
     # the cache and tunes again.
     template, calls, bound = lowering(ends=(KeyboardInterrupt(),))
