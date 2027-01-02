@@ -7,10 +7,13 @@ from unittest import mock
 import pytest
 import torch
 
+from helion._compat import supports_triton_stage_hooks
 from helion.runtime.settings import _get_backend
 
 if _get_backend() != "triton":
     raise unittest.SkipTest("the gluon tests run in the triton lane")
+if not supports_triton_stage_hooks():
+    raise unittest.SkipTest("the pass needs a hook of Triton 3.6")
 
 import triton
 from triton.runtime.jit import JITFunction

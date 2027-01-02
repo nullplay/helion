@@ -25,6 +25,7 @@ from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
 from torch.utils._pytree import tree_leaves
 
+from .. import _compat
 from .. import exc
 from .. import language as language_module
 from ..language._decorators import get_device_func_replacement
@@ -3622,14 +3623,15 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
                 # No code left to prefetch.
                 raise exc.PdlPlacement
             # The cubin pass resolves sm_90+ relocations (``.rela.nv.global.init``;
-            # older targets emit ``.rel``) of kernels Triton compiles: elsewhere
-            # the call does nothing.
+            # older targets emit ``.rel``) of kernels Triton compiles: elsewhere, and
+            # with a Triton that has no hook for the pass, the call does nothing.
             capability = env.ptx_capability
             site = later if seen_loop else None
             if (
                 capability is not None
                 and capability >= (9, 0)
                 and env.backend.uses_triton_compiler
+                and _compat.supports_triton_stage_hooks()
                 and site not in env.prefetch_code_sites
             ):
                 env.prefetch_code_sites.append(site)

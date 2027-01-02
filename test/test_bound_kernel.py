@@ -13,10 +13,12 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+from packaging.version import Version
 import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler.backend import Backend
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -250,9 +252,12 @@ class TestExportRefusedForCodePrefetch(TestCase):
         the import of its module installs. The helion-free export drops the
         import, and left a module that calls an unbound name: refused, for
         every config, before any code is generated."""
-        with cpu_render_target():
-            bound = _prefetch_code_add.bind((torch.zeros(256),))
-            config = helion.Config(block_sizes=[64])
+        config = helion.Config(block_sizes=[64])
+        with (
+            cpu_render_target(),
+            patch.object(_compat, "get_triton_version", lambda: Version("3.6.0")),
+        ):
+            bound = _prefetch_code_add._bind_isolated((torch.zeros(256),))
             with (
                 patch("helion.runtime.kernel.generate_ast") as generate_ast,
                 self.assertRaisesRegex(
@@ -262,6 +267,16 @@ class TestExportRefusedForCodePrefetch(TestCase):
                 bound.to_code(config, options=_FREE)
             generate_ast.assert_not_called()
             self.assertIn("helion_prefetch_code.prefetch_code(", bound.to_code(config))
+
+    def test_kernel_without_the_call_has_a_helion_free_export(self) -> None:
+        """Triton 3.5 has no such hook, and the kernel no call."""
+        with (
+            cpu_render_target(),
+            patch.object(_compat, "get_triton_version", lambda: Version("3.5.0")),
+        ):
+            bound = _prefetch_code_add._bind_isolated((torch.zeros(256),))
+            code = bound.to_code(helion.Config(block_sizes=[64]), options=_FREE)
+        self.assertNotIn("helion_prefetch_code", code)
 
 
 @onlyBackends(["triton", "cute"])

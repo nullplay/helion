@@ -21,10 +21,12 @@ from typing import TYPE_CHECKING
 from typing import TypeVar
 from unittest.mock import patch
 
+from packaging.version import Version
 import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion import _dist_utils
 from helion import _process_state
 from helion._compiler.backend_registry import get_backend_class
@@ -669,14 +671,24 @@ def test_a_process_that_a_search_spawns_compiles_to_its_directory(
     monkeypatch.setattr(benchmark_worker, "SupervisedWorker", start)
     monkeypatch.setattr(process_utils, "SupervisedPrecompile", start)
     monkeypatch.setattr(precompile_future, "_serialize_compiled_fn", lambda _: None)
-    # (It reads a knob that Triton has only since 3.6.)
-    monkeypatch.setattr(precompile_future, "_stage_passes", tuple)
     compiler = get_backend_class(_get_backend())()
     users = _cache_directory()
     with compiler.make_ephemeral_cache():
         directory = _cache_directory()
         assert directories_there() == [directory] * 2
     assert directories_there() == [users] * 2
+
+
+@skipUnlessBackends(["triton"])
+def test_triton_3_5_has_no_compiler_passes_of_helion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """So a spawned precompile installs none."""
+    import triton
+
+    monkeypatch.setattr(triton.knobs, "runtime", SimpleNamespace())
+    monkeypatch.setattr(_compat, "get_triton_version", lambda: Version("3.5.0"))
+    assert precompile_future._stage_passes() == ()
 
 
 @skipUnlessBackends(["triton"])

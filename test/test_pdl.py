@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from unittest import mock
 
+from packaging.version import Version
 import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler import compile_environment
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
@@ -18,6 +20,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 import helion.language as hl
 from helion.runtime.settings import _get_backend
@@ -465,6 +468,22 @@ class TestPdl(RefEagerTestBase, TestCase):
                 code_and_output(kernel, args, block_sizes=[64])
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["triton"])
+@skipIfTileIR("TileIR's compiler takes no such pass")
+@skipIfRefEager("renders compiled code, which ref mode does not build")
+@pytest.mark.parametrize("version, calls", [("3.5.0", 0), ("3.6.0", 1)])
+def test_prefetch_code_needs_a_hook_of_triton(
+    version: str, calls: int, cpu_codegen: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its module adds a pass to Triton's compiler.  With Triton 3.5 the call does
+    nothing, as on a GPU before sm_90."""
+    monkeypatch.setattr(_compat, "get_triton_version", lambda: Version(version))
+    bound = cpu_bind(prefetch_code_add, (torch.zeros(256),))
+    code = bound.to_triton_code(helion.Config(block_sizes=[64]))
+    assert code.count("helion_prefetch_code.prefetch_code(tl.program_id(0))") == calls
+
+
 class TestPrefetchCodeBackends(RefEagerTestBase, TestCase):
     def test_prefetch_code_runs_on_every_backend(self) -> None:
         # Only Triton and Gluon on sm_90+ emit the prefetch; elsewhere the call
@@ -474,4 +493,4 @@ class TestPrefetchCodeBackends(RefEagerTestBase, TestCase):
         torch.testing.assert_close(out, x + 1)
         if _get_backend() not in ("triton", "gluon"):
             # The source comments quote hl.prefetch_code(); check the emitted call.
-            self.assertNotIn("helion_prefetch_code.prefetch_code()", code)
+            self.assertNotIn("helion_prefetch_code.prefetch_code(", code)

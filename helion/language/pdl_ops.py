@@ -81,7 +81,7 @@ def prefetch_code() -> None:
     their own (packet dispatch, barrier phases, a non-persistent launch, a root
     continuing an earlier root's tasks) it runs at entry. Every 16th CTA reads
     a share of the text. It does nothing outside the Triton and Gluon backends
-    on NVIDIA GPUs of compute capability 9.0 or newer.
+    on NVIDIA GPUs of compute capability 9.0 or newer, nor with Triton 3.5.
     """
     raise exc.NotInsideKernel
 
