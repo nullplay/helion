@@ -1093,6 +1093,9 @@ class CuteLaneState:
     # The variables that tell whether a chunk of a rolled full slice lies inside
     # it (``LaneLoopContext.chunk_full_var``).
     whole_chunk_flags: set[str] = dataclasses.field(default_factory=set)
+    # Whether the lanes of a tile may leave their shares of its reductions, by the graph
+    # of the tile's loop and the tile's block (``shares_add_up``).
+    shares_add_up: dict[tuple[int, int], bool] = dataclasses.field(default_factory=dict)
     # The tiles whose elements their vector lanes do not divide, by lane variable.
     # Such a tile stores whole packets and its last elements one by one, beside loads
     # that may stay elements (``vectorize_affine_tile_lanes``).

@@ -85,6 +85,8 @@ _COMBINES: dict[str, Callable[..., Any]] = {
 # reduction types (``warp_reduction_max`` also passes its NaN-propagating
 # ``op``, which a combine of integers does not need).
 _WARP_REDUCTIONS = {"warp_reduction_sum": "sum", "warp_reduction_max": "max"}
+# The same by the function that ``cute.arch.warp_reduction`` joins two values with.
+_WARP_COMBINES = {"_cute_nan_max": "max", "_cute_nan_min": "min"}
 
 
 class _GroupedReduce(NamedTuple):
@@ -157,6 +159,16 @@ def _warp_reduction(
     return _GroupedReduce(value, reduction_type, None, 1, threads_in_group, None, None)
 
 
+def _propagating(combine: Callable[..., float]) -> Callable[..., float]:
+    """``cute.math.max`` or ``min``, whose result is a NaN if an operand is one."""
+
+    def call(left: float, right: float, *, propagate_nan: bool) -> float:
+        assert propagate_nan
+        return left + right if left != left or right != right else combine(left, right)
+
+    return call
+
+
 def _mod(left: float, right: float) -> float:
     if isinstance(left, float) or isinstance(right, float):
         if math.isinf(left) or right == 0:
@@ -208,14 +220,16 @@ class _Barriers(ast.NodeTransformer):
                 ],
             )
             return ast.copy_location(ast.Yield(value=request), node)
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in _WARP_REDUCTIONS
-            and ast.unparse(node.func.value) == "cute.arch"
-        ):
+        name = ast.unparse(node.func).removeprefix("cute.arch.")
+        kind = (
+            _WARP_COMBINES[ast.unparse(node.args[1])]
+            if name == "warp_reduction"
+            else _WARP_REDUCTIONS.get(name)
+        )
+        if isinstance(node.func, ast.Attribute) and kind is not None:
             request = ast.Call(
                 func=ast.Name(id="_warp_reduction", ctx=ast.Load()),
-                args=[node.args[0], ast.Constant(_WARP_REDUCTIONS[node.func.attr])],
+                args=[node.args[0], ast.Constant(kind)],
                 keywords=[
                     keyword
                     for keyword in node.keywords
@@ -439,6 +453,11 @@ def execute_thread_program(
             math=SimpleNamespace(
                 RoundingMode=SimpleNamespace(NEAREST_EVEN="rn"),
                 div=lambda a, b, rounding=None: operator.truediv(a, b),
+                # (Two roundings, where the device has one.)
+                fma=lambda a, b, c: a * b + c,
+                max=_propagating(max),
+                min=_propagating(min),
+                sqrt=lambda a: math.sqrt(a) if a >= 0 else math.nan,
             ),
         ),
         "_default_cute_launcher": launcher,

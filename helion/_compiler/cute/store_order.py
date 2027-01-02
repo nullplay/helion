@@ -58,6 +58,7 @@ from .dependence import SAME_VALUE
 from .dependence import Dependence
 from .dependence import is_elementwise
 from .dependence import long_dims
+from .dependence import shared_size
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -182,17 +183,6 @@ def _number(store: torch.fx.Node) -> tuple[str, object] | None:
         dtype = value.meta["val"].dtype
         value = value.args[1]
     return (repr(value), dtype) if isinstance(value, (bool, int, float)) else None
-
-
-def _shared_size(product: torch.fx.Node) -> object:
-    """The size of the dim that the two matrices of ``product`` share."""
-    added = product.target in (
-        torch.ops.aten.addmm.default,
-        torch.ops.aten.baddbmm.default,
-    )
-    first = product.args[1 if added else 0]
-    assert isinstance(first, torch.fx.Node)
-    return first.meta["val"].size(-1)
 
 
 class _Body(Dependence[str]):
@@ -333,7 +323,7 @@ class _Body(Dependence[str]):
             # if the two matrices share one: ``v[j, j] @ v[j, j]`` keeps two of them.
             left = self._own_dims(value)
             if all(self._own_dims(argument) <= left for argument in inputs) and not (
-                target in MATMUL_TARGETS and self._of(_shared_size(node))
+                target in MATMUL_TARGETS and self._of(shared_size(node))
             ):
                 return operands
         # Even of equal elements it can tell how many there are, as a sum does: the

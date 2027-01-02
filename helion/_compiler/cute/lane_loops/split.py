@@ -7180,6 +7180,130 @@ def _lane_carry_trip_nest(
     return outer
 
 
+def _lanes_inside_serial_loop(
+    loop: ast.For,
+    lane_var: str,
+    serial_index: int,
+    rename_groups: Mapping[str, str],
+) -> list[ast.AST] | None:
+    """``loop``, a lane loop, with its lanes inside the serial loop at ``serial_index`` of its body, which reduces over them, None if they cannot go there::
+
+        for lane in range(4):            total = total + 1.0
+            total = total + 1.0          for row in range(2):
+            for row in range(2):             for lane in range(4):
+                load = x[row, lane]              load = x[row, lane]
+                total = total + <sum>            total = total + <sum>
+
+    That is the order of the program, in which a statement is done for all elements of a
+    tile before the next one.  Around the serial loop each lane would add its own share of
+    the sum, and everything else once more.
+
+    What holds no lane value runs once.  A definition that does runs again where it is read,
+    so it must not load what the loop writes, nor read what changes behind it.  No lane can
+    hand a value of its own on through the serial loop or to what follows it.
+    """
+
+    def canonical(names: Iterable[str]) -> set[str]:
+        return {rename_groups.get(name, name) for name in names}
+
+    def reads(statement: ast.AST) -> set[str]:
+        return canonical(ReadWrites.from_ast(statement).reads)
+
+    def writes(statement: ast.AST) -> set[str]:
+        return canonical(ReadWrites.from_ast(statement).writes)
+
+    serial = cast("ast.For", loop.body[serial_index])
+    prefix = list(loop.body[:serial_index])
+    suffix = list(loop.body[serial_index + 1 :])
+    statements = [*prefix, *serial.body, *suffix]
+    varying = _lane_varying_names(
+        [s for s in statements if _is_lane_reduce_marker_assign(s) is None],
+        lane_var,
+        rename_groups,
+    )
+
+    def in_lanes(statement: ast.AST) -> bool:
+        return _is_lane_varying_statement(statement, lane_var, varying, rename_groups)
+
+    bound = set[str]().union(*map(writes, serial.body))
+    carried = canonical(exposed_reads(serial.body, renames=rename_groups)) & bound
+    behind = set[str]().union(*map(reads, suffix))
+    if (reads(serial.iter) | carried | (behind & bound)) & (varying | {lane_var}):
+        return None
+    stores = _has_observable_memory_write(loop)
+    again: list[ast.AST] = []
+    for index, statement in enumerate(prefix):
+        if not in_lanes(statement):
+            continue
+        later = [
+            s
+            for s in (*prefix[index + 1 :], *statements[len(prefix) :])
+            if s not in again
+        ]
+        if not _is_proven_relocatable_assignment(
+            cast("ast.stmt", statement), allow_load=not stores
+        ) or (reads(statement) | writes(statement)) & set[str]().union(
+            *(writes(s) for s in later if not in_lanes(s))
+        ):
+            return None
+        again.append(statement)
+    result: list[ast.AST] = [s for s in prefix if not in_lanes(s)]
+    inner = _clone_lane_loop_with_body(
+        loop, [*map(_rerun_copy, again), *cast("list[ast.AST]", serial.body)]
+    )
+    serial.body = [cast("ast.stmt", inner)]
+    result.append(serial)
+    if any(map(in_lanes, suffix)):
+        last = _clone_lane_loop_with_body(loop, [*map(_rerun_copy, again), *suffix])
+        setattr(last, HELION_LANE_KEPT_ATTR, frozenset[str]())
+        result.append(last)
+    else:
+        result += suffix
+    return result
+
+
+def _handed_to_the_next_lane(
+    body: Sequence[ast.AST],
+    lane_var: str,
+    varying: set[str],
+    rename_groups: Mapping[str, str],
+) -> dict[str, bool]:
+    """The names that a lane loop's ``body`` reads before it assigns them and assigns then, and for each whether all its assignments are of a lane's own::
+
+    total = total + load  # True: each lane adds its element
+    count = count + 1.0  # False
+    """
+    assigned: dict[str, bool] = {}
+
+    def names(statement: ast.AST) -> set[str]:
+        return {
+            rename_groups.get(node.id, node.id)
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
+
+    def visit(statements: Iterable[ast.AST], each_lane: bool) -> None:
+        for statement in statements:
+            head = statement
+            if isinstance(statement, ast.For):
+                head = statement.iter
+            elif isinstance(statement, (ast.If, ast.While)):
+                head = statement.test
+            own = each_lane or _is_lane_varying_statement(
+                head, lane_var, varying, rename_groups
+            )
+            if head is not statement:
+                branch = cast("ast.For | ast.If | ast.While", statement)
+                visit([*branch.body, *branch.orelse], own)
+                continue
+            for name in names(statement):
+                assigned[name] = assigned.get(name, True) and own
+
+    visit(body, each_lane=False)
+    exposed = exposed_reads(body, renames=rename_groups, defines=names)
+    return {name: own for name, own in assigned.items() if name in exposed}
+
+
 def _interchange_one_lane_loop(
     loop: ast.For,
     lane_var: str,
@@ -7268,6 +7392,10 @@ def _interchange_one_lane_loop(
         # consumers are lane carries folds it across its thread group, while
         # any other owned marker denotes a full reduction over the lane that
         # a raw per-lane input cannot complete and declines loudly.
+        if all(marker.owner_lane == lane_var for _, marker in markers):
+            nest = _lanes_inside_serial_loop(loop, lane_var, mb_index, rename_groups)
+            if nest is not None:
+                return nest
         _restore_per_lane_markers(mb_loop, markers, lane_var=lane_var)
         setattr(
             loop,
@@ -7422,6 +7550,17 @@ def _interchange_one_lane_loop(
             )
         if index < len(keep_prefix_a):
             rerun_uses |= uses_a[index]
+
+    # Nest B runs its statements once a lane, and Nest A runs behind all of it.  So none may
+    # be for all lanes at once, ``count = count + 1.0`` with a ``count`` from ahead of the
+    # lanes, and Nest A may not read what the lanes hand on.  With the lanes inside the
+    # serial loop such a statement runs once.
+    handed_on = _handed_to_the_next_lane(body, lane_var, lane_varying, rename_groups)
+    repeated = {name for name, each_lane in handed_on.items() if not each_lane}
+    if repeated or handed_on.keys() & reads_a:
+        nest = _lanes_inside_serial_loop(loop, lane_var, mb_index, rename_groups)
+        if nest is not None:
+            return nest
 
     if _has_impure_inline_asm(loop):
         # Both nests can retain the original producers. The in-place restore
@@ -7627,5 +7766,10 @@ def _interchange_one_lane_loop(
     )
     if not nest_b.body:
         return nest_a
+    if repeated or handed_on.keys() & reads_a:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a lane hands a value on to the next one around an interchanged lane reduction",
+        )
 
     return [nest_b, *nest_a]
