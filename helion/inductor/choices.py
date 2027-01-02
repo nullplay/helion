@@ -13,6 +13,7 @@ from typing import cast
 import weakref
 
 import sympy
+from sympy.utilities.iterables import connected_components
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor.choices import FusionScore
@@ -73,6 +74,7 @@ from .codegen.kernel import SPLIT_ONCE
 from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
+from .codegen.kernel import first_origins
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
 from .codegen.kernel import partial_is_result
@@ -182,6 +184,10 @@ def rereads_one_pass_rdim(features: SIMDKernelFeatures) -> bool:
         and any(rereads_rdim(features, t) for t in types)
     )
 
+
+# A reduction takes one launch if its kernel takes at most this many bytes of each rdim
+# (element_bytes()).
+SHORT_RDIM_BYTES = 4096
 
 # The shortest contiguous run a split reduction's chunk is made of
 # (HelionChoices.layout_split()): over fewer values, the first kernel's
@@ -2701,15 +2707,16 @@ class NormalizeRegion:
 
 
 def sum_reduced_dims(node: torch.fx.Node) -> frozenset[int] | None:
-    """The canonical non-negative dims FX node `node`, an aten.sum, reduces,
-    or None unless its input tensor rank and reduced dims are static ints."""
+    """The canonical non-negative dims FX node `node`, a reduction, reduces, or
+    None unless its input tensor rank and reduced dims are static ints."""
     assert callable(node.target)
     normalized = normalize_function(
         node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
     )
     if normalized is None:
         return None
-    inp = normalized.kwargs.get("input")
+    # prepare_softmax_online() names its input a.
+    inp = normalized.kwargs.get("input", normalized.kwargs.get("a"))
     if not isinstance(inp, torch.fx.Node) or not isinstance(
         value := inp.meta.get("val"), torch.Tensor
     ):
@@ -3035,6 +3042,227 @@ def fills_the_sms(
         return True
     sms = DeviceProperties.create(device).multi_processor_count
     return numel >= PERSISTENT_CHANNELS_PER_SM * sms
+
+
+def nearest_divisor(split: int, rdim: int) -> int:
+    """The number nearest to `split`, within a factor of 2, that divides `rdim`, or else
+    `split`."""
+    divisors = [d for d in sympy.divisors(rdim) if max(2, split // 2) <= d <= 2 * split]
+    return min(divisors, key=lambda d: abs(d - split), default=split)
+
+
+# The FX node meta key of element_bytes()
+ELEMENT_BYTES = "helion_element_bytes"
+# The FX node meta key of a reduction that takes its rdim, or the chunks of a longer one,
+# whole by element_bytes(): whether Inductor's chunks would divide it (chunks_keep_apart())
+WHOLE_RDIM = "helion_whole_rdim"
+WELFORDS = OrderedSet(
+    [torch.ops.aten.var_mean.correction, torch.ops.aten.var.correction]
+)
+
+
+def element_bytes(node: torch.fx.Node) -> float:
+    """The bytes that the kernel of FX node `node`, a reduction, loads and stores for each
+    [r, x]: 2 for x.sum(0) of a bf16 x.
+
+    With an rdim of 1024 and 384 x, Inductor has two kernels for that sum, and the second
+    one adds up eight chunks:
+
+        for tile_y, tile_x in hl.tile([8, 384]):
+            for tile_r in hl.tile(128):
+                ... in0[tile_y, tile_r, tile_x] ...
+
+    One kernel takes the whole rdim, and with blocks of 16 x that is faster than a second
+    launch: 2.1 us, not 3.3 (GB300, CuTe, each after a search). A block reads about 64 bytes
+    a ns, so 16 rdims of 4 KB take as long as that launch.
+
+    Infinite for a var_mean, for what is no reduction (reduces()), and if a size is
+    symbolic."""
+    if ELEMENT_BYTES not in node.meta:
+        mark_element_bytes(node.graph)
+    return node.meta.setdefault(ELEMENT_BYTES, math.inf)
+
+
+def reduces(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a reduction, the online softmax among them."""
+    target = node.target
+    return isinstance(target, torch._ops.OpOverload) and (
+        torch.Tag.reduction in target.tags
+        or target is torch.ops.prims.prepare_softmax_online.default
+    )
+
+
+def mark_element_bytes(graph: torch.fx.Graph) -> None:
+    """Keep element_bytes() of each reduction of `graph` in its meta.
+
+    Inductor asks for the chunks before it fuses, so this estimates which reductions share a
+    kernel, and what the kernel takes:
+
+    - Those over the same r that share an array over [r, x]: x.sum(0) and (x * w).sum(0)
+      read x together. (Inductor also fuses two that share a smaller one. They count apart.)
+      Not (x - x.mean(0)).sum(0), which needs the mean: another kernel reads x again
+      (chunks_keep_apart()).
+    - What the kernel computes and something else needs, it also stores: x * w if the graph
+      returns it. But y = x * x.sum(-1, True) is stored by the kernel of the sum over the
+      other dim, so that y.sum(0) takes y alone. Beside x.sum(0), which reads x anyway, one
+      kernel takes x and y.
+
+    Kernels whose results one value over x is computed from get their average:
+    x.sum(0) + y.sum(0) takes a launch for x, one for y and one for the chunks of both, or
+    one that reads x and y.
+
+    A var_mean keeps its chunks. Over its whole rdim the kernel can add up values whose sum
+    overflows, where the one of a chunk does not (HelionKernel.welford())."""
+
+    def result(value: torch.fx.Node) -> torch.Tensor | None:
+        tensor = value.meta.get("val")
+        # Of a softmax or a var_mean the first one
+        if isinstance(tensor, (list, tuple)) and tensor:
+            tensor = tensor[0]
+        return tensor if isinstance(tensor, torch.Tensor) else None
+
+    def numel(value: torch.fx.Node) -> int:
+        tensor = result(value)
+        count = None if tensor is None else tensor.numel()
+        return count if isinstance(count, int) else 0
+
+    def computed(value: torch.fx.Node) -> bool:
+        # A getitem takes a result of a reduction, or else a slice of an array.
+        return computed_in_kernel(value) and (
+            value.target is not operator.getitem or reduces(value.all_input_nodes[0])
+        )
+
+    # The elements that a reduction takes and leaves, and its dims
+    Loop = tuple[int, int, frozenset[int] | None]
+    # A kernel over r, and how many reductions of the same loop come before it, each one
+    # behind the last
+    Kernel = tuple[Loop, int]
+    # Of each value, the arrays of its size that a kernel loads to compute it: the value
+    # itself if it is stored, and then sources has what it is computed from
+    loads: dict[torch.fx.Node, set[torch.fx.Node]] = {}
+    sources: dict[torch.fx.Node, set[torch.fx.Node]] = {}
+    # How many reductions of each loop come before it, and the loops whose results it takes
+    before: dict[torch.fx.Node, dict[Loop, int]] = {}
+    behind: dict[torch.fx.Node, set[Loop]] = {}
+    # Of a value over x, reductions that it is computed from, one of each kernel
+    results: dict[torch.fx.Node, dict[Kernel, torch.fx.Node]] = {}
+    # What each reduction's kernel takes, and pairs of reductions whose results meet
+    takes: dict[torch.fx.Node, set[tuple[Kernel, torch.fx.Node]]] = {}
+    meet: list[tuple[torch.fx.Node, torch.fx.Node]] = []
+
+    def taken(kernel: Kernel, arrays: set[torch.fx.Node]) -> set[torch.fx.Node]:
+        """`arrays` and what `kernel` computes those of them from that it stores."""
+        loop, number = kernel
+        found, todo = set(), [*arrays]
+        while todo:
+            array = todo.pop()
+            if array in found:
+                continue
+            found.add(array)
+            # An earlier kernel over r can have stored it, or one of another loop.
+            if before[array].get(loop, 0) == number and behind[array] <= {loop}:
+                todo += sources[array]
+        return found
+
+    for value in graph.nodes:
+        size, operands = numel(value), value.all_input_nodes
+        loads[value], sources[value], results[value] = {value}, set(), {}
+        before[value], behind[value] = {}, set()
+        for operand in operands:
+            for loop, number in before[operand].items():
+                before[value][loop] = max(number, before[value].get(loop, 0))
+        if size and computed(value):
+            arrays = set()
+            for operand in operands:
+                behind[value] |= behind[operand]
+                if numel(operand) == size:
+                    arrays |= loads[operand]
+                    for kernel, reduction in results[operand].items():
+                        first = results[value].setdefault(kernel, reduction)
+                        meet.append((first, reduction))
+            if all(computed(user) or reduces(user) for user in value.users):
+                loads[value] = arrays
+            else:
+                sources[value] = arrays
+        elif size and reduces(value) and (count := numel(operands[0])):
+            loop = count, size, sum_reduced_dims(value)
+            kernel = loop, before[value].get(loop, 0)
+            before[value][loop] = kernel[1] + 1
+            behind[value], results[value] = {loop}, {kernel: value}
+            # A value computed from no array of its size, as a mask, counts as one.
+            arrays = taken(kernel, loads[operands[0]] or {operands[0]})
+            takes[value] = {(kernel, array) for array in arrays}
+    arrays = set().union(*takes.values())
+    shared = [(value, array) for value, taken_ in takes.items() for array in taken_]
+    shared += [
+        ((kernel, value), (kernel, array))
+        for kernel, value in arrays
+        for array in sources[value]
+        if (kernel, array) in arrays
+    ]
+    kernels = connected_components(([*takes, *arrays], shared))
+    kernel_of = {x: i for i, kernel in enumerate(kernels) for x in kernel}
+    pairs = [(kernel_of[a], kernel_of[b]) for a, b in meet]
+    for group in connected_components((range(len(kernels)), pairs)):
+        members = [x for i in group for x in kernels[i]]
+        reductions = [x for x in members if isinstance(x, torch.fx.Node)]
+        arrays = [result(x[1]) for x in members if isinstance(x, tuple)]
+        total = sum(array.dtype.itemsize for array in arrays if array is not None)
+        if any(reduction.target in WELFORDS for reduction in reductions):
+            total = math.inf
+        for reduction in reductions:
+            reduction.meta[ELEMENT_BYTES] = total / len(group)
+
+
+def chunks_keep_apart(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    """Whether a kernel of `node1` and `node2` would have a reduction over a whole rdim
+    (WHOLE_RDIM) and a loop over [r, x] that stays out of the kernel of its chunks.
+
+    Between two kernels a bf16 value is rounded. For s = x.sum(0); return s, (x == s).sum(0),
+    with an x in bf16 that adds up to 257, the second kernel loads an s of 256. In one
+    kernel the comparison would take the 257:
+
+        tmp1 = torch.sum(tmp0, -2)
+        tmp2 = tmp0 == tmp1
+        out0[tile_x] = tmp1.to(torch.bfloat16)
+
+    So what reads over r a value over x that the kernel computes stays out of it. And what
+    the reduction is computed from, as p = x + 1 before (p == 256).sum(0), is only in its
+    kernel if the chunks would take it (reindex_onto_reduction()): not if they do not divide
+    the rdim, as 3 of 86 for one of 257, and not from masked loads, as of a pad."""
+    nodes = [
+        node
+        for node in (*node1.get_nodes(), *node2.get_nodes())
+        if isinstance(node, SchedulerNode)
+    ]
+    chunks_divide = {
+        node: origin.meta[WHOLE_RDIM]
+        for node in nodes
+        if node.is_reduction()
+        for origin in first_origins(cast("ComputedBuffer", node.node).get_origins())
+        if WHOLE_RDIM in origin.meta
+    }
+    if not chunks_divide:
+        return False
+    for pointwise in (node1, node2):
+        names = pointwise.get_operation_names()
+        if not pointwise.is_reduction() and any(
+            names & reduction.ancestors
+            and (not divide or any(map(masked_loads, pointwise.get_nodes())))
+            for reduction, divide in chunks_divide.items()
+        ):
+            return True
+    numels = {
+        buffer.get_name(): cast("ComputedBuffer", node.node).get_numel()
+        for node in nodes
+        for buffer in node.get_outputs()
+    }
+    return any(
+        dep.name in numels
+        and numels[dep.name] != sympy_product(itertools.chain(*node.get_ranges()))
+        for node in nodes
+        for dep in node.read_writes.reads
+    )
 
 
 # The ops whose output is masked parts (ops.masked()): a cat's, a pad's.
@@ -4112,6 +4340,7 @@ class HelionChoices(InductorChoices):
             masked_into_looped_split(node1, node2)
             or reduction_beside_parts_kept_whole(node1, node2)
             or search_apart(scheduler, node1, node2)
+            or chunks_keep_apart(node1, node2)
         ):
             return False
         run = ordered_fusion(scheduler, node1, node2)
@@ -4265,6 +4494,16 @@ class HelionChoices(InductorChoices):
         )
         if device.type != "cuda" or inductor_config.cuda_backend != "helion":
             return split
+        node = V.graph.current_node
+        if (
+            split > 1
+            and config.autotune_effort != "none"
+            and node is not None
+            and reduction_numel_hint * element_bytes(node) <= SHORT_RDIM_BYTES
+        ):
+            chunks = nearest_divisor(split, reduction_numel_hint)
+            node.meta[WHOLE_RDIM] = reduction_numel_hint % chunks == 0
+            return 1
         if (
             split > 1
             and config.backend == "cute"
@@ -4273,7 +4512,6 @@ class HelionChoices(InductorChoices):
             )
         ):
             return 1
-        node = V.graph.current_node
         # Inductor asks again when reducing the partial statistics.
         if node is not None and node.meta.get(MATMUL_WELFORD) == (
             numel_hint,
@@ -4304,13 +4542,8 @@ class HelionChoices(InductorChoices):
                 reduction_numel_hint // layout,
             )
             return layout
-        if split > 1 and reduction_numel_hint % split:
-            divisors = [
-                d
-                for d in sympy.divisors(reduction_numel_hint)
-                if max(2, split // 2) <= d <= 2 * split
-            ]
-            split = min(divisors, key=lambda d: abs(d - split), default=split)
+        if split > 1:
+            split = nearest_divisor(split, reduction_numel_hint)
         outputs = numel_hint * split
         if (
             split > 1
