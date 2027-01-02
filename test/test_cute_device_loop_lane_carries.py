@@ -13,11 +13,18 @@ on) or rejected when a statement cannot leave a loop that repeats it.  An
 update that cannot leave the lane loop but starts, in every lane, from the
 carry as it was before the tile (that copy stands ahead of the loop) repeats
 without effect and stays.
+
+A load of ``x[row, tile]`` takes what its address reads above its packet, where a
+thread runs it once a packet.  Where the loop updates ``row``, each packet starts from
+the row that the tile began with, and so do the lanes that read the row ahead of its
+update.  The packet of a store at ``row``, which follows the lanes, keeps the row from
+where the store stands.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 
 import torch
 
@@ -182,6 +189,120 @@ def _counter_in_runtime_branch(
                 cnt = cnt + 2.0
         count[tile_m] = cnt
     return y, count
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _load_behind_the_update_of_its_row(
+    x: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    last = torch.empty_like(rows)
+    for tile_m in hl.tile(x.size(0), block_size=1):
+        row = rows[tile_m] + 0
+        for tile_k in hl.tile(x.size(1)):
+            row = (row + 1) % 8
+            out[tile_m, tile_k] = x[row, tile_k]
+        last[tile_m] = row
+    return out, last
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _load_ahead_of_the_update_of_its_row(
+    x: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    last = torch.empty_like(rows)
+    for tile_m in hl.tile(x.size(0), block_size=1):
+        row = rows[tile_m] + 0
+        for tile_k in hl.tile(x.size(1)):
+            out[tile_m, tile_k] = x[row, tile_k]
+            row = (row + 1) % 8
+        last[tile_m] = row
+    return out, last
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _load_at_an_address_that_the_loop_updates(
+    x: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty([rows.size(0), 64], device=x.device)
+    last = torch.empty_like(rows)
+    for tile_m in hl.tile(rows.size(0), block_size=1):
+        row = rows[tile_m] + 0.0
+        for tile_k in hl.tile(64):
+            row = row + 1.0
+            out[tile_m, tile_k] = x[64 * row.to(torch.int64)[:, None] + tile_k.index]
+        last[tile_m] = row
+    return out, last
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _load_under_a_flag_that_the_loop_updates(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    last = torch.empty_like(flags)
+    for tile_m in hl.tile(x.size(0), block_size=1):
+        flag = flags[tile_m] + 0.0
+        for tile_k in hl.tile(x.size(1)):
+            keep = flag > 0.0
+            flag = torch.clamp(flag - 1.0, min=0.0)
+            value = x[flag.to(torch.int32), tile_k]
+            mask = keep[:, None] & (tile_k.index < 36)[None, :]
+            out[tile_m, tile_k] = value + hl.load(x, [tile_m, tile_k], extra_mask=mask)
+        last[tile_m] = flag
+    return out, last
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_ahead_of_an_update_that_does_not_read_it(
+    x: torch.Tensor, rows: torch.Tensor, next_rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    last = torch.empty_like(rows)
+    for tile_m in hl.tile(x.size(0), block_size=1):
+        row = rows[tile_m] + 0.0
+        for tile_k in hl.tile(x.size(1)):
+            before = row
+            row = next_rows[tile_m, tile_k.id] + 0.0
+            out[tile_m, tile_k] = x[row.to(torch.int32), tile_k] + before[:, None]
+        last[tile_m] = row
+    return out, last
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _stores_ahead_of_the_update_of_their_row(
+    x: torch.Tensor, rows: torch.Tensor, steps: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    flat = torch.zeros(x.numel(), device=x.device)
+    out, picked = torch.zeros_like(x), torch.zeros_like(x)
+    for tile_m in hl.tile(rows.size(0), block_size=1):
+        row = rows[tile_m.id]
+        line = rows[tile_m] + 0
+        for tile_k in hl.tile(x.size(1)):
+            flat[64 * line.to(torch.int64)[:, None] + tile_k.index] = x[tile_m, tile_k]
+            picked[tile_m, tile_k] = x[line, tile_k]
+            line = line + 1
+            out[row, tile_k] = x[row, tile_k] * 2.0
+            if steps[tile_m.id] > 0:
+                row = row + 1
+    return out, flat, picked
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_and_counter_in_a_loop_over_two_dims(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out, doubled = torch.empty_like(y), torch.empty_like(y)
+    last = torch.empty_like(rows)
+    for tile_b in hl.tile(y.size(0), block_size=1):
+        row = rows[tile_b] + 0
+        for tile_m, tile_k in hl.tile([y.size(1), y.size(2)]):
+            doubled[tile_b, tile_m, tile_k] = y[tile_b, tile_m, tile_k] * 2
+            out[tile_b, tile_m, tile_k] = y[tile_b, tile_m, tile_k] + x[row, tile_k]
+            row = (row + 1) % 8
+        last[tile_b] = row
+    return out, doubled, last
 
 
 def _kernel_function(code: str) -> ast.FunctionDef:
@@ -397,3 +518,138 @@ class TestCuteDeviceLoopLaneCarries(TestCase):
                 torch.testing.assert_close(
                     count, torch.full_like(count, 2.0 * (256 // 32))
                 )
+
+    def test_a_row_that_the_loop_updates_beside_a_load_of_it(self) -> None:
+        x = torch.arange(8 * 64, device=DEVICE).float().view(8, 64)
+        rows = torch.tensor([5, 3, 1, 0, 7, 2, 6, 4], device=DEVICE)
+        columns = torch.arange(64, device=DEVICE)
+        tiles = columns // 16
+        for fn, first in (
+            (_load_behind_the_update_of_its_row, 1),
+            (_load_ahead_of_the_update_of_its_row, 0),
+        ):
+            # A tile of 16 columns: four packets for one thread, one for each of four.
+            for num_threads in (1, 4):
+                with self.subTest(fn=fn.__name__, num_threads=num_threads):
+                    code, (out, last) = code_and_output(
+                        fn,
+                        (x, rows),
+                        block_sizes=[16],
+                        num_threads=[num_threads],
+                        cute_vector_widths=[4, 4],
+                    )
+                    row = (rows[:, None] + tiles + first) % 8
+                    torch.testing.assert_close(out, x[row, columns], rtol=0, atol=0)
+                    torch.testing.assert_close(last, (rows + 4) % 8)
+                    self.assertIn("_tile_unroll_vec", code)
+
+    def test_what_a_packet_reads_of_a_value_that_the_loop_updates(self) -> None:
+        # The address and the mask of these packets hold the update itself. Behind the
+        # first packet the variable has its next value.
+        x = torch.arange(8 * 64, device=DEVICE).float().view(8, 64)
+        rows = torch.tensor([0.0, 1.0, 2.0, 3.0], device=DEVICE)
+        code, (out, last) = code_and_output(
+            _load_at_an_address_that_the_loop_updates,
+            (x.view(-1), rows),
+            block_sizes=[16],
+            num_threads=[1],
+            cute_vector_widths=[4, 4],
+        )
+        columns = torch.arange(64, device=DEVICE)
+        row = rows.long()[:, None] + columns // 16 + 1
+        torch.testing.assert_close(out, x[row, columns], rtol=0, atol=0)
+        torch.testing.assert_close(last, rows + 4)
+        self.assertEqual(code.count("_tile_unroll_vec_1_0 ="), 1)
+        flags = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 1.0, 2.0], device=DEVICE)
+        code, (out, last) = code_and_output(
+            _load_under_a_flag_that_the_loop_updates,
+            (x, flags),
+            block_sizes=[16],
+            num_threads=[1],
+            cute_vector_widths=[4, 4],
+        )
+        flag = flags[:, None] - columns // 16
+        row = (flag - 1).clamp(min=0).long()
+        kept = torch.where((flag > 0) & (columns < 36), x, 0.0)
+        torch.testing.assert_close(out, x[row, columns] + kept, rtol=0, atol=0)
+        torch.testing.assert_close(last, (flags - 4).clamp(min=0))
+        # One packet at the row, one under the flag.
+        self.assertEqual(len(re.findall(r"_tile_unroll_vec_1_\d =", code)), 2)
+
+    def test_what_the_lanes_read_ahead_of_the_update_of_a_row(self) -> None:
+        # A packet takes the next row ahead of the lanes, and the merge behind the loop
+        # makes one variable of both rows.
+        x = torch.arange(8 * 64, device=DEVICE).float().view(8, 64)
+        rows = torch.arange(8, device=DEVICE).float() * 100
+        next_rows = torch.arange(8 * 64, device=DEVICE).view(8, 64) * 3 % 8
+        columns = torch.arange(64, device=DEVICE)
+        row = next_rows[:, :4].repeat_interleave(16, 1)
+        before = torch.cat([rows[:, None], next_rows[:, :3]], 1).repeat_interleave(
+            16, 1
+        )
+        for num_threads in (1, 4):
+            with self.subTest(num_threads=num_threads):
+                code, (out, last) = code_and_output(
+                    _row_ahead_of_an_update_that_does_not_read_it,
+                    (x, rows, next_rows.float()),
+                    block_sizes=[16],
+                    num_threads=[num_threads],
+                    cute_vector_widths=[4, 4],
+                )
+                torch.testing.assert_close(out, x[row, columns] + before)
+                torch.testing.assert_close(last, next_rows[:, 3].float())
+                self.assertIn("_tile_unroll_vec", code)
+
+    def test_stores_ahead_of_the_update_of_their_row(self) -> None:
+        # Their packets follow the lanes, which have updated the row by then. A load at the
+        # same row has taken its first value ahead of the lanes, in the kernel ahead of the
+        # one store and behind the other, whose address holds the row.
+        x = torch.arange(20 * 64, device=DEVICE).float().view(20, 64) + 1
+        rows = torch.tensor([0, 4, 8, 12], dtype=torch.int32, device=DEVICE)
+        steps = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device=DEVICE)
+        columns = torch.arange(64, device=DEVICE)
+        tiles = columns // 16
+        stepped, line = rows[:, None] + tiles * steps[:, None], rows[:, None] + tiles
+        expected, wanted = torch.zeros_like(x), torch.zeros_like(x)
+        expected[stepped, columns] = x[stepped, columns] * 2
+        wanted[line, columns] = x[:4]
+        for num_threads in (1, 4):
+            with self.subTest(num_threads=num_threads):
+                code, (out, flat, picked) = code_and_output(
+                    _stores_ahead_of_the_update_of_their_row,
+                    (x, rows, steps),
+                    block_sizes=[16],
+                    num_threads=[num_threads],
+                    cute_vector_widths=[4, 4],
+                )
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                torch.testing.assert_close(flat.view(20, 64), wanted, rtol=0, atol=0)
+                torch.testing.assert_close(picked[:4], x[line, columns], rtol=0, atol=0)
+                self.assertEqual(code.count("_cute_store_u32_vec(out.iterator"), 1)
+                self.assertEqual(code.count("_cute_store_u32_vec(flat.iterator"), 1)
+
+    def test_a_row_that_a_loop_over_two_dims_updates(self) -> None:
+        # A packet of y takes its row, the definition of a lane, above its own lanes,
+        # and that definition stands in the lanes of tile_m as well. The pass that
+        # orders the accesses of the threads reads it at both places.
+        x = torch.arange(8 * 32, device=DEVICE).float().view(8, 32)
+        y = torch.arange(3 * 8 * 32, device=DEVICE).float().view(3, 8, 32) * 256
+        rows = torch.tensor([5, 3, 0], device=DEVICE)
+        tiles = torch.arange(8, device=DEVICE)[:, None] // 4 * 2
+        tiles = tiles + torch.arange(32, device=DEVICE) // 16
+        for num_threads in ([1, 1], [2, 2], [4, 4]):
+            with self.subTest(num_threads=num_threads):
+                code, (out, doubled, last) = code_and_output(
+                    _row_and_counter_in_a_loop_over_two_dims,
+                    (x, y, rows),
+                    block_sizes=[4, 16],
+                    num_threads=num_threads,
+                    cute_vector_widths=[4, 4, 4],
+                )
+                picked = x[
+                    (rows[:, None, None] + tiles) % 8, torch.arange(32, device=DEVICE)
+                ]
+                torch.testing.assert_close(out, y + picked, rtol=0, atol=0)
+                torch.testing.assert_close(doubled, y * 2, rtol=0, atol=0)
+                torch.testing.assert_close(last, (rows + 4) % 8)
+                self.assertIn("_tile_unroll_vec", code)

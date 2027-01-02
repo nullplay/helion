@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
 
+from .... import exc
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
@@ -46,6 +47,7 @@ from ...tile_strategy import _lane_loop_is_live
 from ...tile_strategy import _live_lane_setup
 from ...tile_strategy import _merge_carried_names
 from ...tile_strategy import _vec_wrapper_statements
+from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import is_vloop
 from ..access_regions import block_size_constants
 from ..access_regions import block_size_symbol
@@ -170,6 +172,28 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
     # after the loop makes of it.
     carried_groups = _merge_carried_names(rename_groups, state.carried_names)
     placement: list[ast.AST | LanePlacement] | None = None
+    if live_loops and state.values_ahead_of_lanes:
+        # The same nest if ``v_1_first = v_1`` were ``v_1`` itself.
+        one_name = {
+            first.id: carried_groups.get(name, name)
+            for name, statement in state.values_ahead_of_lanes.items()
+            for first in statement.targets
+            if isinstance(first, ast.Name)
+        }
+        try:
+            distribute_lane_loops(
+                [deep_clone(statement) for statement in body],
+                scopes,
+                rename_groups={**carried_groups, **one_name},
+                keep_exact=True,
+                uniform_comparison=_current_uniform_comparison(),
+            )
+        except exc.BackendUnsupported:
+            _lifted_refusals().append(
+                "reduction left in a vector lane loop, beside a packet whose row the "
+                "tile loop changes: it can be one V lane's partial. Bind the value that "
+                "it reduces outside of an if, or use packets of one element"
+            )
     if live_loops:
         # A statement whose values ignore a loop repeats once per iteration
         # of the nest built around the body (a carry beside the per-K-lane
@@ -572,6 +596,7 @@ def _add_barriers(
         loop_headers=loop_headers,
         tensor_dtypes=_tensor_dtypes(),
         grid=launch_grid(),
+        lifted=_lifted_refusals(),
         **nest,
     )
     can_hang = waits_for_threads()
@@ -600,6 +625,14 @@ def _add_barriers(
             note_refused_root(DeviceFunction.current().codegen)
             raise
     _note_barriers(axis_sizes, of_root=of_root)
+
+
+def _lifted_refusals() -> list[str]:
+    """``CuteLaneState.lifted_refusals`` of the current function."""
+    try:
+        return DeviceFunction.current().cute_state.lanes.lifted_refusals
+    except NoCurrentFunction:
+        return []
 
 
 def _tile_masks() -> frozenset[str]:

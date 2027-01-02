@@ -3730,11 +3730,12 @@ class Backend(abc.ABC):
         return False
 
     def demote_loop_tile_vec_stores(
-        self, strategy: TileStrategy, block_ids: list[int]
+        self, device_loop: DeviceLoopState, block_ids: list[int]
     ) -> None:
-        """Restore the tile-vector stores of a device loop's vectorized lanes
-        (``block_ids``) that a later statement of the loop body observes,
-        once the body is complete."""
+        """Finish the packets of a device loop's vectorized lanes (``block_ids``),
+        once the loop body is complete: restore the tile-vector stores that a later
+        statement of it observes, and give the lanes and the other stores the values
+        that variables have where they read them, if the body assigns these again."""
         return None
 
     # -- codegen pipeline, backend state and registries ------------------------

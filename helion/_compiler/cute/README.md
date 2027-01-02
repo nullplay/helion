@@ -93,7 +93,10 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    `demote_grid_tile_vec_stores` / `demote_loop_tile_vec_stores` ->
    `memory_ops.demote_reordered_tile_vec_stores`, which a rolled
    reduction's packet stores take from
-   `CuteLoopedReductionEmitter.finish_lane_loop_body`.
+   `CuteLoopedReductionEmitter.finish_lane_loop_body`.  The second one also
+   gives the lanes and the stores' packets the values of the variables that
+   the loop updates (`memory_ops.cute_read_carries_from_tile_begin`,
+   `cute_keep_flushed_operands`).
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
    pass (`CuteRegeneration`, section 3.3: each of its `signals` at most once per
    generation, or once per root, loop of a layout or reshape, and `LaterThreadAxes` again

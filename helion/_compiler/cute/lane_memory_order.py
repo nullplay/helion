@@ -105,8 +105,8 @@ read registers or metadata:
 
 - a name that only ever holds registers (``register_names``): a register
   cache, a loaded packet, a trace-time list every element of which is one of
-  those or a scalar converted to its carrier (the lanes of a packet store),
-  or an element of such a list;
+  those, a scalar converted to its carrier (the lanes of a packet store) or a
+  loaded word (the packet of four fp8 elements), or an element of such a list;
 - ``x.shape[k]``, ``x.layout.shape[k]`` and ``x.layout.stride[k]``;
 - the components of ``cute.arch.thread_idx()``, ``block_idx()``,
   ``block_dim()`` and ``grid_dim()``.
@@ -139,6 +139,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from ...autotuner.config_spec import ConfigSpec
     from ..compile_environment import CompileEnvironment
@@ -170,8 +171,8 @@ def register_names(
 ) -> frozenset[str]:
     """Names that only ever hold registers in ``statements`` (a kernel's):
     bound, at every binding, to a register cache, a loaded packet, an
-    element of a list of those, or to an empty list that only such values
-    and converted scalars are appended to; and never written by index nor
+    element of a list of those, or to an empty list that only such values,
+    converted scalars and loaded words are appended to; and never written by index nor
     (a list) used other than as the receiver of ``append``, the base of a
     subscript or the lanes of a packet store.  None of ``tensors``, the
     kernel's tensor arguments, is one, whatever the statements bind it
@@ -187,14 +188,15 @@ def register_names(
     names alone (``_respelled``): other statements have no such names."""
     if not emitted_forms_only(statements) or _respelled(statements, {}):
         return frozenset()
-    return _register_names(statements, tensors)
+    registers, _ = _register_names(statements, tensors)
+    return registers
 
 
 def _register_names(
     statements: Collection[ast.stmt], tensors: Collection[str]
-) -> frozenset[str]:
+) -> tuple[frozenset[str], AbstractSet[str]]:
     """``register_names`` of statements that hold only what the emitters
-    write."""
+    write, and the other names that their lists take: those of loaded words."""
     bindings: dict[str, list[ast.expr | None]] = {}
     appends: dict[str, list[ast.expr | None]] = {}
     for stmt in statements:
@@ -277,18 +279,38 @@ def _register_names(
             if access is not None:
                 return access.is_vector
             return ast.unparse(value.func) == _REGISTER_CACHE
+        # (A slice of a list is another list, which may take more.)
         return (
             isinstance(value, ast.Subscript)
+            and not isinstance(value.slice, ast.Slice)
             and isinstance(value.value, ast.Name)
             and value.value.id in known
         )
 
+    def is_word(value: ast.expr | None, known: frozenset[str]) -> bool:
+        """A loaded word, or a register.  Four fp8 elements are one word, and the lane
+        unroll binds its name twice::
+
+            vec = cute.arch.load(x.iterator + lane_base_1, cutlass.Uint32)
+            views.append(vec)
+            ...
+            vec = views[lane_1]
+        """
+        access = None if value is None else match_packet_access(value)
+        return is_register(value, known) or (
+            access is not None and access.kind == "arch_load"
+        )
+
     def is_lane(value: ast.expr | None, known: frozenset[str]) -> bool:
-        """A value a packet store collects: a register, or a scalar
-        converted to its carrier (``cutlass.BFloat16(v).bitcast(
+        """A value a packet store or a list of packets collects: a register, a loaded
+        word, or a scalar converted to its carrier (``cutlass.BFloat16(v).bitcast(
         cutlass.Uint16)``, ``cutlass.Uint32(v)``)."""
         if is_register(value, known):
             return True
+        if isinstance(value, ast.Name):
+            return value.id in maybe_words and all(
+                is_word(bound, known) for bound in bindings[value.id]
+            )
         if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
             if value.func.attr == "bitcast":
                 value = value.func.value
@@ -324,6 +346,8 @@ def _register_names(
         and isinstance(node.ctx, ast.Store)
         and isinstance(node.value, ast.Name)
     }
+    # (A list, and a name that an index writes, may hold anything.)
+    maybe_words = bindings.keys() - {*tensors, *appends, *indexed}
 
     def holds_registers(name: str, known: frozenset[str]) -> bool:
         if name in indexed:
@@ -348,7 +372,9 @@ def _register_names(
     while True:
         kept = frozenset(name for name in known if holds_registers(name, known))
         if kept == known:
-            return known
+            taken = [value for name in known for value in appends.get(name, [])]
+            words = {value.id for value in taken if isinstance(value, ast.Name)}
+            return known, words - known
         known = kept
 
 
@@ -812,9 +838,9 @@ class MemoryFacts:
         handed (``setattr(x, "_iterator", ...)``) is outside what the facts
         read.  The register names
         are read off the names as written: where the rename folds one of
-        them together with another spelling in the statements
-        (``next_c = out.iterator`` into a binding of the cache ``c``), the
-        kernel has no register names."""
+        them, or a loaded word that a list takes, together with another spelling in
+        the statements (``next_c = out.iterator`` into a binding of the cache ``c``),
+        the kernel has no register names."""
         renames = renames or {}
 
         def final(names: Iterable[str]) -> set[str]:
@@ -828,7 +854,7 @@ class MemoryFacts:
             or _respelled(statements, renames)
         ):
             return MemoryFacts(tensors, disjoint)
-        registers = _register_names(statements, tensors)
+        registers, words = _register_names(statements, tensors)
         if renames and registers:
             spellings: dict[str, set[str]] = {}
             for stmt in statements:
@@ -836,7 +862,10 @@ class MemoryFacts:
                     if isinstance(node, ast.Name):
                         spelled_as = renames.get(node.id, node.id)
                         spellings.setdefault(spelled_as, set()).add(node.id)
-            if any(len(spellings[renames.get(name, name)]) > 1 for name in registers):
+            if any(
+                len(spellings[renames.get(name, name)]) > 1
+                for name in registers | words
+            ):
                 registers = frozenset()
         return MemoryFacts(tensors, disjoint, registers, written)
 

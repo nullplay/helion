@@ -9,7 +9,9 @@ Elsewhere a vector lane loop that only a statement of the lane keeps from
 hoisting (ahead of its reduces, between two of them or behind them) is
 refused where one of the reduces reads a reduce's result, of its own lane
 or of the lane before through a carried value; where none does, the loop
-is kept.  A loop the hoist does not walk (under a ``while``, a ``try`` or
+is kept, and folds its lanes beside the statement where their shares do
+not make up a carried value (``_folds_beside_its_statements``).  A loop
+the hoist does not walk (under a ``while``, a ``try`` or
 a ``match``) stays as written and is refused for such a reduce, with the
 statement or without, where every reduce of it would hoist."""
 
@@ -1952,12 +1954,18 @@ def test_a_trailing_loop_is_formed_only_where_every_stored_tensor_is_apart() -> 
             )
             result = hoist_warp_reduce_from_vloop(body, memory=memory)
             rendered = ast.unparse(ast.Module(body=result, type_ignores=[]))
-            assert (rendered != ast.unparse(ast.parse(text))) is hoisted, (
-                ahead,
-                behind,
-                disjoint,
-                known,
-            )
+            case = (ahead, behind, disjoint, known)
+            if not hoisted and "store(s)" in behind:
+                # The store reads the tile's sum, so it is folded in the loop that
+                # appends, and the threads wait there as they did for the reduction.
+                (loop,) = [stmt for stmt in result if isinstance(stmt, ast.For)]
+                lanes = ast.unparse(loop)
+                assert "warp_reduction_sum" not in lanes, case
+                wait = lanes.index("cute.arch.sync_warp()")
+                assert lanes.index("_helion_vfold_acc_0 = ") < wait, case
+                assert wait < lanes.index("kept.append("), case
+                continue
+            assert (rendered != ast.unparse(ast.parse(text))) is hoisted, case
             if hoisted:
                 loops = [stmt for stmt in result if isinstance(stmt, ast.For)]
                 assert "warp_reduction_sum" not in ast.unparse(loops[-1])
@@ -2294,9 +2302,9 @@ def test_a_reduce_result_staged_in_an_element_of_a_name_is_followed() -> None:
 
 
 def test_a_carried_name_bound_anew_in_every_lane_holds_no_partial() -> None:
-    """The max is bound to the carried name and then, in every lane, a value
-    that reads no reduce is: the next lane's sum reads that value, and the
-    loop is kept as it is, not refused."""
+    """The max is bound to the carried name, and then a value that reads no
+    reduce is.  Each lane's sum reads the value from ahead of the tile, so both
+    bindings run once, behind the lanes."""
     src = """
     for vec_lane_1 in cutlass.range_constexpr(4):
         top_copy = top
@@ -2307,9 +2315,12 @@ def test_a_carried_name_bound_anew_in_every_lane_holds_no_partial() -> None:
         s = cutlass.Float32(cute.arch.warp_reduction_sum(d, threads_in_group=4))
         top_next = cutlass.Float32(0)
     """
-    assert _hoist(src, rename_groups={"top_next": "top"}) == ast.unparse(
-        ast.parse(textwrap.dedent(src))
-    )
+    code = _hoist(src, rename_groups={"top_next": "top"})
+    (loop,) = [node for node in ast.parse(code).body if isinstance(node, ast.For)]
+    assert "top_copy = top\n" in ast.unparse(loop)
+    assert "top_next" not in ast.unparse(loop)
+    assert "warp_reduction" not in ast.unparse(loop)
+    assert code.endswith("top_next = cutlass.Float32(0)")
 
 
 def test_a_reduce_that_reads_a_carried_partial_hoists_without_a_statement() -> None:
@@ -2952,6 +2963,90 @@ def test_cuda_tile_stored_between_a_max_and_a_sum_apart_matches_eager() -> None:
     torch.testing.assert_close(out, x.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(row_max, x.amax(-1), rtol=0, atol=0)
     torch.testing.assert_close(row_sum, x.sum(-1), rtol=1e-5, atol=1e-4)
+
+
+def _updates_beside_a_store(
+    x: torch.Tensor, out: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """Carried values that the lanes' shares of a reduction do not add up to."""
+    for tile_m in hl.tile(x.size(0)):
+        added = hl.zeros([tile_m], dtype=torch.float32)
+        before = hl.zeros([tile_m], dtype=torch.float32)
+        decayed = hl.zeros([tile_m], dtype=torch.float32)
+        most = hl.zeros([tile_m], dtype=torch.float32)
+        hits = hl.zeros([tile_m], dtype=torch.float32)
+        tiles = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(x.size(1)):
+            v = x[tile_m, tile_n]
+            part = torch.sum(v, dim=-1)
+            before = added
+            added = added + torch.amax(v, dim=-1)
+            decayed = decayed * 0.5 + part
+            most = torch.maximum(most, part)
+            hits = hits + torch.any(v > 7.0, dim=-1).to(torch.float32)
+            least = torch.amin(v, dim=-1)
+            if tile_n.begin > 0:
+                tiles = tiles + least
+            out[tile_m, tile_n] = v * 2.0
+        rows[tile_m, 0] = added
+        rows[tile_m, 1] = before
+        rows[tile_m, 2] = decayed
+        rows[tile_m, 3] = most
+        rows[tile_m, 4] = hits
+        rows[tile_m, 5] = tiles
+    return rows
+
+
+_UPDATES_CONFIG = helion.Config(
+    block_sizes=[1, 128], num_threads=[0, 32], cute_vector_widths=[1, 4]
+)
+
+
+def test_updates_beside_a_store_run_once_a_tile() -> None:
+    """``added = added + torch.amax(v, dim=-1)`` beside the store of the tile: the four
+    lanes of a packet fold their maxima, and ``added`` takes one maximum behind them."""
+    x = torch.empty(4, 512, dtype=torch.float32)
+    with mock_cuda_unavailable(), cpu_render_target():
+        kernel = helion.kernel(
+            _updates_beside_a_store, backend="cute", static_shapes=True
+        )
+        bound = cpu_bind(kernel, (x, x.clone(), torch.empty(4, 6)))
+        code = bound.to_code(bound.config_spec.normalized_config(_UPDATES_CONFIG))
+    (loop,) = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For) and ast.unparse(node.target).startswith("vec_lane")
+    ]
+    lanes = ast.unparse(loop)
+    assert ".append(" in lanes and "warp_reduction" not in lanes
+    assert code.count("cute.arch.warp_reduction") == 4
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_updates_beside_a_store_take_the_whole_tile() -> None:
+    kernel = helion.kernel(
+        _updates_beside_a_store,
+        backend="cute",
+        static_shapes=True,
+        config=_UPDATES_CONFIG,
+    )
+    x = torch.randint(-9, 9, (4, 512), device=DEVICE).to(torch.float32)
+    out, rows = torch.zeros_like(x), torch.zeros(4, 6, device=DEVICE)
+    kernel(x, out, rows)
+    tiles = x.view(4, 4, 128)
+    sums, largest, smallest = tiles.sum(-1), tiles.amax(-1), tiles.amin(-1)
+    decay = torch.tensor([0.125, 0.25, 0.5, 1.0], device=DEVICE)
+    expected = [
+        largest.sum(-1),
+        largest[:, :3].sum(-1),
+        (sums * decay).sum(-1),
+        sums.amax(-1).clamp(min=0),
+        (largest > 7).sum(-1).to(torch.float32),
+        smallest[:, 1:].sum(-1),
+    ]
+    torch.testing.assert_close(rows, torch.stack(expected, dim=-1))
+    torch.testing.assert_close(out, x * 2)
 
 
 @helion.kernel(backend="cute", static_shapes=True, config=_STORED_BETWEEN_CONFIG)

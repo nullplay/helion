@@ -2561,10 +2561,13 @@ def test_the_lane_unroll_issues_the_loads_of_a_trips_rows_first() -> None:
         for loop in _lane_loop_of_rows(rows, _TILED_ROWS, constexpr=True)
     )
     # The packets the load pass reads, and each row's scale, for all four
-    # rows; then the rows, one after another.
+    # rows (the weights' packet, which has no row, once ahead of them); then the
+    # rows, one after another.
     for tensor in ("grad", "weight", "x_hat"):
-        assert loads.count(f"cute.arch.load({tensor}.iterator") == 1, code
-        assert f"cute.arch.load({tensor}.iterator" not in compute, code
+        load = f"cute.arch.load({tensor}.iterator"
+        assert loads.count(load) == (tensor != "weight"), code
+        assert load not in compute, code
+    assert code.count("cute.arch.load(weight.iterator") == 1, code
     assert "scale.layout.stride[1])).load()" in loads, code
     assert "_lane_acc" not in loads and ".append(_persistent_branch" in loads, code
     assert "_lane_acc_reduced = " in compute, code

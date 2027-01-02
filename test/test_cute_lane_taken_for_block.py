@@ -311,6 +311,21 @@ def _stays(
         ) == ast.unparse(ast.parse(src))
 
 
+def _runs_once_a_tile(src: str, renames: dict[str, str], carry: str) -> None:
+    """The lanes of ``src`` keep the appends of their elements.  Its reductions, the
+    updates of ``carry`` and the store into ``out`` run behind them, once for the tile."""
+    for lane, loads in _SPELLINGS:
+        code = _hoist(src, {**renames, **lane}, loads=loads)
+        if loads:
+            # (no list that the emitters write)
+            assert code == ast.unparse(ast.parse(src))
+            continue
+        (loop,) = _lane_loops(code, "vec_lane_1")
+        assert "kept.append(" in loop and "warp_reduction" not in loop
+        assert "out.iterator" not in loop and carry not in loop
+        assert code.count("out.iterator") == 1
+
+
 # The appends computed from a lane's partial, one a rule of the reading.
 # Ahead of the reduce or behind it:
 _PARTIAL_APPENDS = {
@@ -483,7 +498,6 @@ _LANE_FREE_VALUES = (
     ("vals.append(bias)", "pass"),
     (_lines(f"low = {_MIN_OF.format('bias')}", "vals.append(low)"), "pass"),
     ("pass", _lines("part = cutlass.Float32(0.0)", "vals.append(part)")),
-    (f"vals.append({_BITS.format('total_copy')})", "total_1 = total_copy"),
     (
         _lines(
             "if flag:",
@@ -555,6 +569,20 @@ def test_an_append_of_no_partial_stays_in_a_loop_that_stays() -> None:
         _hoist(looped, _CARRIED)
     token = src.replace("vec_lane_1", "token")
     assert _hoist(token, _CARRIED) == ast.unparse(ast.parse(token))
+
+
+def test_every_lane_appends_the_carry_from_ahead_of_the_tile() -> None:
+    """``total_1 = total_copy`` behind the sum gives the carry its old value back.  The
+    append stays in the loop, and the sum and both assignments run once behind it."""
+    src = _STORED_IN_A_LOOP_THAT_STAYS.format(
+        ahead=f"vals.append({_BITS.format('total_copy')})",
+        behind="total_1 = total_copy",
+    )
+    code = _hoist(src, _CARRIED)
+    (loop,) = _lane_loops(code, "vec_lane_1")
+    assert "total_copy = total\n" in loop and "vals.append(" in loop
+    assert "total_1" not in loop and "warp_reduction" not in loop
+    assert code.index("total_1 = total_copy + part\ntotal_1 = total_copy\n") > 0
 
 
 # The elements stored at an address of the lane from a partial: the carry
@@ -1184,45 +1212,13 @@ _CARRIES_AT_ONE_ADDRESS = (
     (*_SUMMED, _CARRY_AT_ONE_ADDRESS),
     # a partial that only says a type, in a cast inside a lambda's body
     (*_SUMMED, _AT_ONE_ADDRESS.format("(lambda: _cute_join_cast(bias, part))()")),
-    # the carry's new value under a name that the carry then takes
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "fresh = total_copy + part",
-            _AT_ONE_ADDRESS.format("fresh"),
-            "total_1 = fresh",
-        ),
-        "pass",
-    ),
     (_SUM_OF.format("v"), "total_1 = part + total", _CARRY_AT_ONE_ADDRESS),
-    (
-        _SUM_OF.format("v"),
-        _lines("gap = cutlass.Float32(part)", "total_1 = total_copy + gap"),
-        _CARRY_AT_ONE_ADDRESS,
-    ),
     (
         _MAX_OF.format("v"),
         "total_1 = cute.math.max(cutlass.Float32(total_copy), cutlass.Float32(part), propagate_nan=True)",
         _CARRY_AT_ONE_ADDRESS,
     ),
-    (
-        _MAX_OF.format("v"),
-        "total_1 = total_copy if total_copy > part else part",
-        _CARRY_AT_ONE_ADDRESS,
-    ),
-    (
-        _MIN_OF.format("v"),
-        "total_1 = total_copy if total_copy < part else part",
-        _CARRY_AT_ONE_ADDRESS,
-    ),
-    (_PROD_OF.format("v"), "total_1 = total_copy * part", _CARRY_AT_ONE_ADDRESS),
     (_ANY_OF.format("v > bias"), "total_1 = total_copy | part", _CARRY_AT_ONE_ADDRESS),
-    (_SUM_OF.format("v"), "total_1 = total_copy - part", _CARRY_AT_ONE_ADDRESS),
-    (
-        _SUM_OF.format("v"),
-        _lines("gap = part * 2.0", "total_1 = total_copy + gap"),
-        _CARRY_AT_ONE_ADDRESS,
-    ),
     (
         _SUM_OF.format("v"),
         _lines(
@@ -1232,34 +1228,10 @@ _CARRIES_AT_ONE_ADDRESS = (
         ),
         _CARRY_AT_ONE_ADDRESS,
     ),
-    (
-        _SUM_OF.format("v"),
-        "fresh = total_copy + part",
-        _lines(_AT_ONE_ADDRESS.format("fresh"), _JOINED),
-    ),
     (*_SUMMED, _lines(_TWICE, _AT_ONE_ADDRESS.format("twice"))),
     (
         _SUM_OF.format("v"),
-        _lines(
-            "if flag:",
-            "    total_1 = total_copy + part",
-            f"    {_CARRY_AT_ONE_ADDRESS}",
-        ),
-        "pass",
-    ),
-    (
-        _SUM_OF.format("v"),
         _lines("if flag:", "    total_1 = total_copy + part"),
-        _CARRY_AT_ONE_ADDRESS,
-    ),
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "if flag:",
-            "    total_1 = total_copy + part",
-            "else:",
-            "    total_1 = total_copy - part",
-        ),
         _CARRY_AT_ONE_ADDRESS,
     ),
     (
@@ -1269,25 +1241,6 @@ _CARRIES_AT_ONE_ADDRESS = (
             "if flag:",
             "    fresh = total_copy + part",
             "    total_1 = _cute_join_cast(fresh, before_if)",
-        ),
-        _CARRY_AT_ONE_ADDRESS,
-    ),
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "total_1 = total_copy",
-            "if flag:",
-            "    total_1 = total_1 + part",
-            "total_1 = total_1 + part",
-        ),
-        _CARRY_AT_ONE_ADDRESS,
-    ),
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "total_1 = total_copy",
-            "for step in range(2):",
-            "    total_1 = total_1 + part",
         ),
         _CARRY_AT_ONE_ADDRESS,
     ),
@@ -1318,44 +1271,8 @@ _CARRIES_AT_ONE_ADDRESS = (
             _AT_ONE_ADDRESS.format("twice"),
         ),
     ),
-    # the emitted arm: the store ahead of the cast that joins the paths
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "before_if = total_copy",
-            "if flag:",
-            "    fresh = total_copy + part",
-            f"    {_AT_ONE_ADDRESS.format('fresh')}",
-            "    total_1 = _cute_join_cast(fresh, before_if)",
-        ),
-        "pass",
-    ),
-    # a value bound in an arm that a cast behind the ``if`` gives the carry
-    (
-        _SUM_OF.format("v"),
-        _lines(
-            "fresh = total_copy",
-            "if flag:",
-            "    fresh = total_copy + part",
-            f"    {_AT_ONE_ADDRESS.format('fresh')}",
-            _JOINED,
-        ),
-        "pass",
-    ),
-    # a name that is right on each path for another reason: the carry
-    # reset on one path, by an assignment and by the cast that joins the
-    # paths; a snapshot of the carry taken on one path, also where the
-    # other path resets the carry
-    (*_SUMMED, _lines("if flag:", "    total_1 = bias", _CARRY_AT_ONE_ADDRESS)),
-    (
-        *_SUMMED,
-        _lines(
-            "before_if = total_1",
-            "if flag:",
-            "    total_1 = _cute_join_cast(bias, before_if)",
-            _CARRY_AT_ONE_ADDRESS,
-        ),
-    ),
+    # a snapshot of the carry taken on one path, also where the other path
+    # resets the carry
     (
         *_SUMMED,
         _lines("if flag:", "    saved = total_1", _AT_ONE_ADDRESS.format("saved")),
@@ -1420,6 +1337,121 @@ _CARRIES_AT_ONE_ADDRESS = (
             _AT_ONE_ADDRESS.format("saved"),
         ),
     ),
+)
+# The carries that take the tile's reduction another way than the lanes' shares
+# add up to (``total - part``, an ``if``), or that a path resets.
+_CARRIES_UPDATED_ONCE_A_TILE = (
+    # the carry's new value under a name that the carry then takes
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "fresh = total_copy + part",
+            _AT_ONE_ADDRESS.format("fresh"),
+            "total_1 = fresh",
+        ),
+        "pass",
+    ),
+    (
+        _SUM_OF.format("v"),
+        _lines("gap = cutlass.Float32(part)", "total_1 = total_copy + gap"),
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (
+        _MAX_OF.format("v"),
+        "total_1 = total_copy if total_copy > part else part",
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (
+        _MIN_OF.format("v"),
+        "total_1 = total_copy if total_copy < part else part",
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (_SUM_OF.format("v"), "total_1 = total_copy - part", _CARRY_AT_ONE_ADDRESS),
+    (_PROD_OF.format("v"), "total_1 = total_copy * part", _CARRY_AT_ONE_ADDRESS),
+    (
+        _SUM_OF.format("v"),
+        _lines("gap = part * 2.0", "total_1 = total_copy + gap"),
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (
+        _SUM_OF.format("v"),
+        "fresh = total_copy + part",
+        _lines(_AT_ONE_ADDRESS.format("fresh"), _JOINED),
+    ),
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "if flag:",
+            "    total_1 = total_copy + part",
+            f"    {_CARRY_AT_ONE_ADDRESS}",
+        ),
+        "pass",
+    ),
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "if flag:",
+            "    total_1 = total_copy + part",
+            "else:",
+            "    total_1 = total_copy - part",
+        ),
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "total_1 = total_copy",
+            "if flag:",
+            "    total_1 = total_1 + part",
+            "total_1 = total_1 + part",
+        ),
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "total_1 = total_copy",
+            "for step in range(2):",
+            "    total_1 = total_1 + part",
+        ),
+        _CARRY_AT_ONE_ADDRESS,
+    ),
+    # the emitted arm: the store ahead of the cast that joins the paths
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "before_if = total_copy",
+            "if flag:",
+            "    fresh = total_copy + part",
+            f"    {_AT_ONE_ADDRESS.format('fresh')}",
+            "    total_1 = _cute_join_cast(fresh, before_if)",
+        ),
+        "pass",
+    ),
+    # a value bound in an arm that a cast behind the ``if`` gives the carry
+    (
+        _SUM_OF.format("v"),
+        _lines(
+            "fresh = total_copy",
+            "if flag:",
+            "    fresh = total_copy + part",
+            f"    {_AT_ONE_ADDRESS.format('fresh')}",
+            _JOINED,
+        ),
+        "pass",
+    ),
+    # the carry reset on one path, by an assignment and by the cast that
+    # joins the paths
+    (*_SUMMED, _lines("if flag:", "    total_1 = bias", _CARRY_AT_ONE_ADDRESS)),
+    (
+        *_SUMMED,
+        _lines(
+            "before_if = total_1",
+            "if flag:",
+            "    total_1 = _cute_join_cast(bias, before_if)",
+            _CARRY_AT_ONE_ADDRESS,
+        ),
+    ),
     # the cast of a value into the type of the name it binds
     (
         *_SUMMED,
@@ -1468,12 +1500,18 @@ def test_the_carry_as_the_lane_ends_stays_at_one_address() -> None:
     one lane's, and at the lane's address the carry is the sum of the
     lanes so far in every lane but the last (the check ahead of this one
     refuses that store as written; with the targets in a Load context it
-    is this check's)."""
+    is this check's).  A carry that the lanes' shares do not add up to is
+    updated and stored once, behind the loop."""
     for reduce, update, behind in _CARRIES_AT_ONE_ADDRESS:
         src = _STORED_AT_ONE_ADDRESS.format(
             reduce=reduce, update=update, ahead="pass", behind=behind
         )
         _stays(src, _CARRIED)
+    for reduce, update, behind in _CARRIES_UPDATED_ONCE_A_TILE:
+        src = _STORED_AT_ONE_ADDRESS.format(
+            reduce=reduce, update=update, ahead="pass", behind=behind
+        )
+        _runs_once_a_tile(src, _CARRIED, "total_1")
     # The combiner of a product names its parameters ``a`` and ``b``: a
     # carry of that name is no input of the reduce.
     named = _STORED_AT_ONE_ADDRESS.format(
@@ -1482,7 +1520,7 @@ def test_the_carry_as_the_lane_ends_stays_at_one_address() -> None:
         ahead="pass",
         behind=_CARRY_AT_ONE_ADDRESS,
     ).replace("total", "a")
-    _stays(named, {"a_1": "a"})
+    _runs_once_a_tile(named, {"a_1": "a"}, "a_1")
     renamed = {**_CARRIED, "total_in": "total"}
     for update in (
         "total_1 = total_in + part",
@@ -1665,9 +1703,10 @@ def test_an_add_of_a_partial_for_each_element_is_refused_at_any_address(
     lane loop (each K lane's own partial sum of a split matmul is recorded
     for none), the add in a loop that holds no reduction over its own block
     (a matmul's sum over K in the lanes of N, whole in every lane), and
-    the add for each element of a value that reads no partial.  A loop
-    under a ``while``, which the walk does not visit, is judged the same
-    way."""
+    the add for each element of a value that reads no partial.  In the
+    first two every lane reads the carry from ahead of the tile, whose
+    update runs once behind the loop.  A loop under a ``while``, which the
+    walk does not visit, is judged the same way."""
     ahead, behind = (
         ("pass", _ATOMIC.format("count.iterator + row", value))
         if value == "part"
@@ -1675,9 +1714,16 @@ def test_an_add_of_a_partial_for_each_element_is_refused_at_any_address(
     )
     src = _STORED_IN_A_LOOP_THAT_STAYS.format(ahead=ahead, behind=behind)
     own_block = _SUM_OF.format("v")
+    looped = "while flag:" + textwrap.indent(src, "    ")
+    twins = ((src, "lane_0", own_block), (src, "vec_lane_1", None))
     _refused(src, _CARRIED, _PARTIAL_ADDED, "vec_lane_1", own_block)
-    _stays(src, _CARRIED, "lane_0", own_block)
-    _stays(src, _CARRIED, "vec_lane_1")
+    for twin, adds_over, block in (*twins, (looped, "vec_lane_1", None)):
+        if value == "part":
+            _stays(twin, _CARRIED, adds_over, block)
+            continue
+        code = _hoist(twin, _CARRIED, adds_over=adds_over, own_block=block)
+        (loop,) = _lane_loops(code, "vec_lane_1")
+        assert "val=v - total_copy" in loop and "total_1 = " not in loop
     own = _ATOMIC.format("count.iterator + row", "v * 3.0")
     _stays(
         _STORED_IN_A_LOOP_THAT_STAYS.format(ahead=own, behind="pass"),
@@ -1685,9 +1731,7 @@ def test_an_add_of_a_partial_for_each_element_is_refused_at_any_address(
         "vec_lane_1",
         own_block,
     )
-    looped = "while flag:" + textwrap.indent(src, "    ")
     _refused(looped, _CARRIED, _PARTIAL_ADDED, "vec_lane_1", own_block)
-    _stays(looped, _CARRIED, "vec_lane_1")
 
 
 # A loop that stays for a reduce the hoist does not fold, with no second
@@ -2450,43 +2494,50 @@ def test_a_product_stored_in_a_row_alone_hoists() -> None:
     assert not any("(row.iterator" in loop for loop in _lane_loops(code, "vec_lane_1"))
 
 
+def _stores_rows_once_a_tile(function: types.FunctionType, rows: list[str]) -> str:
+    """The code behind the lanes of ``function``, which keep the store of their elements
+    and nothing else: the reductions and the stores into ``rows`` run there."""
+    code = _render_stored(function, 8, 1)
+    (kept,) = _lane_loops(code, "vec_lane_1")
+    assert ".append(" in kept and "warp_reduction" not in kept
+    behind = ast.unparse(ast.parse(code)).partition(textwrap.indent(kept, " " * 12))[2]
+    assert "(_helion_vfold_acc_0, " in behind
+    for row in rows:
+        assert f"({row}.iterator" not in kept and f"({row}.iterator" in behind
+    return behind
+
+
 def test_the_carries_stored_in_rows_behind_their_updates_compile() -> None:
     """The twins, ``acc = acc + torch.sum(v, dim=-1)``, ``top =
     torch.maximum(top, torch.amax(v, dim=-1))`` and ``hit = hit |
     torch.any(v > 3.0, dim=-1)`` stored into rows behind their updates: the
-    last lane stores the sum, the maximum and the ``any`` over the tile, in
-    the loop that keeps the three reductions.  The boolean carry takes its
-    new value by a cast at the end of the body."""
-    code = _render_stored(_carries_stored_in_rows_behind_their_updates, 8, 1)
-    (kept,) = _lane_loops(code, "vec_lane_1")
-    assert "warp_reduction_sum(v" in kept and "warp_reduction_max(v" in kept
-    assert "lambda a, b: a | b" in kept and "_cute_join_cast(" in kept
-    for row in ("row", "row_top", "row_any"):
-        assert f"({row}.iterator" in kept
+    rows get the sum, the maximum and the ``any`` over the tile.  The boolean
+    carry takes its new value by a cast at the end of the body."""
+    behind = _stores_rows_once_a_tile(
+        _carries_stored_in_rows_behind_their_updates, ["row", "row_top", "row_any"]
+    )
+    for call in ("sum(_helion_vfold_acc_0", "max(_helion_vfold_acc_1"):
+        assert f"warp_reduction_{call}" in behind
+    assert "lambda a, b: a | b" in behind and "_cute_join_cast(" in behind
 
 
 def test_the_carries_that_are_linear_in_a_sum_compile_stored_in_rows() -> None:
-    """A carry that takes the tile's sum another way than by ``+`` is the
-    carry as the lane ends all the same, and the last lane stores what the
-    statement stores behind the loop: ``acc = acc + 2.0 * torch.sum(v,
-    dim=-1)``, ``less = less - torch.sum(v, dim=-1)`` and a carry of two
-    sums compile as they did, each lane adding its share."""
-    code = _render_stored(_linear_carries_stored_in_rows, 8, 1)
-    (kept,) = _lane_loops(code, "vec_lane_1")
-    assert kept.count("warp_reduction_sum(") >= 2
-    for row in ("row", "row_less", "row_both"):
-        assert f"({row}.iterator" in kept
+    """A carry that takes the tile's sum another way than by ``+`` is updated once for
+    the tile, and so is its row stored: ``acc = acc + 2.0 * torch.sum(v, dim=-1)``,
+    ``less = less - torch.sum(v, dim=-1)`` and a carry of two sums."""
+    _stores_rows_once_a_tile(
+        _linear_carries_stored_in_rows, ["row", "row_less", "row_both"]
+    )
 
 
 def test_a_carry_updated_under_a_condition_compiles_stored_in_a_row() -> None:
-    """``if tile_n.begin < 512: acc = acc + part`` ahead of ``row[tile_m] =
-    acc``: on either path the carry is computed from the value it had when
-    the lane began, and behind the ``if`` it is the carry as the lane ends.
-    The arm takes its new value by the cast that joins the two paths."""
-    code = _render_stored(_carry_updated_for_some_tiles_stored_in_a_row, 8, 1)
-    (kept,) = _lane_loops(code, "vec_lane_1")
-    assert "warp_reduction_sum(v" in kept and "_cute_join_cast(" in kept
-    assert "(row.iterator" in kept
+    """``if tile_n.begin < 512: acc = acc + part`` ahead of ``row[tile_m] = acc``: the
+    ``if`` and the store run once for the tile.  The arm takes its new value by the cast
+    that joins the two paths."""
+    behind = _stores_rows_once_a_tile(
+        _carry_updated_for_some_tiles_stored_in_a_row, ["row"]
+    )
+    assert "_cute_join_cast(" in behind
 
 
 def test_carries_changed_under_a_condition_compile_stored_in_rows() -> None:
@@ -2495,20 +2546,16 @@ def test_carries_changed_under_a_condition_compile_stored_in_rows() -> None:
     value that the arm's cast gives the carry; the carry reset on one path
     and left as it ends the lane on the other; a snapshot of the carry
     taken on one path and left as it was on the other."""
-    code = _render_stored(_carries_changed_for_some_tiles_stored_in_rows, 8, 1)
-    (kept,) = _lane_loops(code, "vec_lane_1")
-    assert "warp_reduction_sum(v" in kept and kept.count("_cute_join_cast(") >= 3
-    for row in ("row", "row_reset", "row_head"):
-        assert f"({row}.iterator" in kept
+    behind = _stores_rows_once_a_tile(
+        _carries_changed_for_some_tiles_stored_in_rows, ["row", "row_reset", "row_head"]
+    )
+    assert behind.count("_cute_join_cast(") >= 3
 
 
 def test_a_maximum_written_as_an_if_compiles_stored_in_a_row() -> None:
-    """``if part > best: best = part``: the carry takes the lane's maximum
-    where it is above the carry, which reads the carry in the condition,
-    and behind the ``if`` it is the carry as the lane ends."""
-    code = _render_stored(_maximum_written_as_an_if_stored_in_a_row, 8, 1)
-    (kept,) = _lane_loops(code, "vec_lane_1")
-    assert "warp_reduction_max(v" in kept and "(row.iterator" in kept
+    """``if part > best: best = part``: the carry takes the tile's maximum where it is
+    above the carry, which reads the carry in the condition."""
+    _stores_rows_once_a_tile(_maximum_written_as_an_if_stored_in_a_row, ["row"])
 
 
 def test_a_carry_stored_in_a_row_for_some_lanes_is_refused() -> None:
