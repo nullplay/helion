@@ -60,6 +60,7 @@ from ..runtime.kernel import _FragmentValueKey
 from ..runtime.kernel import _resolve_index_widths
 from ..runtime.kernel import _TensorKeyReads
 from ..runtime.kernel import _without_default_dtype
+from ..runtime.kernel import selects_at_a_call
 from ..runtime.structural_policy import StructuralConfig
 from ..runtime.structural_policy import StructuralPolicyError
 from ..runtime.structural_policy import bound_structural_policy
@@ -79,6 +80,7 @@ from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
 from .base_cache import is_search_off
+from .base_search import BaseSearch
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
@@ -96,7 +98,6 @@ if TYPE_CHECKING:
     from ..runtime.kernel import BoundKernel
     from ..runtime.structural_policy import StructuralPolicy
     from .aot_structural_export import GuardedCallKey
-    from .base_search import BaseSearch
     from .config_fragment import ConfigSpecFragment
 
 log: logging.Logger = logging.getLogger(__name__)
@@ -862,7 +863,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 config = self._get_heuristic_config(self.args, snapshot=snapshot)
                 if config is not None:
                     config = self._bundle_config(config)
-                self._maybe_run_compile(snapshot=snapshot, selected_config=config)
+                if (exporter := self._exporter()) is not None:
+                    exporter._maybe_run_compile(
+                        snapshot=snapshot, selected_config=config
+                    )
+                    if exporter is not self:
+                        exporter.kernel.exported_for_another = True
             else:
                 self._warn_missing_heuristic()
         else:
@@ -1395,6 +1401,35 @@ class AOTAutotuneCache(AutotuneCacheBase):
             )
             return None
         return path, path.read_bytes()
+
+    def _exporter(self) -> AOTAutotuneCache | None:
+        """The cache whose binding writes the file for this call, None where none does.
+
+        A dynamic export checks none of the facts by which a call gets a binding beside
+        another one (``Kernel._bind_beside``).  So the file gets the code of that other
+        one, when it would without the second binding: at its first call that selects a
+        config, and at each ``autotune()``.  The code of one call is no file's."""
+        bound = self.kernel
+        if bound.settings.static_shapes or isinstance(
+            self.args, _MultiShapeAutotuneArgs
+        ):
+            return self
+        if bound._serves_one_call:
+            log.warning(
+                "%s: no standalone file for a call whose code has the size of a tensor "
+                "that is no argument as a number",
+                bound.kernel.name,
+            )
+            return None
+        first = bound.kernel._first_binding(bound, tuple(self.args))
+        if selects_at_a_call.get() and (
+            first.exported_for_another
+            or (first is not bound and first._config is not None)
+        ):
+            return None
+        if first is bound:
+            return self
+        return AOTAutotuneCache(BaseSearch(first, self.args))
 
     def _maybe_run_compile(
         self,
@@ -2297,17 +2332,22 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 file=sys.stderr,
             )
             count = i + 1
-            spec_key = self.kernel.kernel.specialization_key(input_args)
-            shape_key = ShapeKey(
-                kernel_name=kernel_name,
-                specialization_key=spec_key,
-                hardware_id=self.hardware_id,
-            )
+            shape_key = None
             shape_features = self._extract_shape_features(input_args)
 
             for config in all_configs:
                 try:
                     bound = self.kernel.kernel.bind(input_args)
+                    if shape_key is None:
+                        # (Behind the bind, which can make a second binding, with a key of
+                        # its own, for a shape that another one does not serve.)
+                        shape_key = ShapeKey(
+                            kernel_name=kernel_name,
+                            specialization_key=bound.kernel.specialization_key(
+                                input_args
+                            ),
+                            hardware_id=self.hardware_id,
+                        )
                     spec = bound.config_spec
                     if spec.backend.config_is_left_to_the_caller(spec, config):
                         # As ``measure_all_configs``: not measured here.

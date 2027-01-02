@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import ast
+import itertools
+import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 import sympy
 import torch
@@ -9,15 +13,22 @@ from torch.fx.node import Node
 from .._compat import batched_dot_by_a_column_broken
 from .._compat import min_dot_size
 from .._compat import sm100_dot_tmem_lhs_broken
+from .._compat import target_device_capability
 from .ast_extension import expr_from_string
+from .ast_read_writes import binding_names
 from .compile_environment import CompileEnvironment
 from .device_function import DeviceFunction
 from .dtype_utils import cast_ast
 
 if TYPE_CHECKING:
-    import ast
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Sequence
+
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import GraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
 
 original_matmul = torch.matmul
 
@@ -283,17 +294,50 @@ def _size_in_every_launch(size: int | torch.SymInt) -> int | None:
     return env.config_value(size, config)
 
 
-def _dot_lhs_stays_in_smem(node: torch.fx.Node) -> bool:
-    """Whether Triton keeps this ``tl.dot`` LHS operand out of tensor memory.
+def _assume_dot_size(size: int | torch.SymInt, *, inlined: bool, at_least: int) -> None:
+    """Record what the code of a dot assumes of the size of a dimension that only a call
+    gives: the number where the code has it (``inlined``), else whether it reaches the
+    block size ``at_least``.
 
-    Mirrors Triton's ``PromoteLHSToTMem`` heuristic on sm100: an LHS that is a
-    plain load (possibly through casts/transposes, including values passed in
-    from an enclosing graph) stays in shared memory; anything else (another
-    dot's output, elementwise math, constants) is staged through tensor
-    memory, which is broken for wide accumulators there (see
-    ``sm100_dot_tmem_lhs_broken``).  Loop-carried values resolve to their
-    initial value, so an LHS that starts as a load but is rebound to computed
-    values across iterations can be misclassified as safe.
+    With dynamic shapes and 4 columns at the first call, ``x[tile, :] @ y[:, :]`` gets::
+
+        tl.reshape(tl.permute(tl.join(x, tl.zeros_like(x)), ...), [_BLOCK_SIZE_0, 8])
+        ...
+        tl.dot(..., ...)  # [_BLOCK_SIZE_0, 16] by [16, _BLOCK_SIZE_1]
+
+    Triton does not compile that for 64 columns, nor for 4 the code of a first call with
+    64, which pads nothing.
+    """
+    env = CompileEnvironment.current()
+    config = DeviceFunction.current().config
+    block_id = env.get_block_id(size)
+    if block_id is None or not (block := env.block_sizes[block_id]).reduction:
+        return
+    assert isinstance(block.size, (int, torch.SymInt))
+    rolled = env.config_spec.reduction_loops.config_get(
+        config.reduction_loops, block_id, None
+    )
+    if (
+        rolled is not None
+        or env.static_kernel_tensor_extent(block.size) is not None
+        or env.registered_extent_owner(block_id) is not None
+    ):
+        return
+    if inlined:
+        block_size = sympy.Integer(block.from_config(config))
+        env.assumed_size_relations.add((block.symbol(), block_size, True))
+        return
+    if at_least > 1:
+        # The block is the next power of two: 16 from 9 elements on.
+        enough = sympy.Integer(at_least // 2 + 1)
+        env.assumed_size_relations.add((sympy.Min(block.numel, enough), enough, True))
+
+
+def _starts_as_a_load(node: torch.fx.Node) -> bool:
+    """Whether this ``tl.dot`` LHS operand is a load, possibly through casts and
+    transposes, or a variable that a loop binds again and that starts as one.  Such a
+    product isn't split in two.  Triton can still put the operand into tensor memory
+    (``_operand_source``).
     """
     # Imported here to avoid circular imports with helion.language.
     from ..language._tracing_ops import _new_var
@@ -337,6 +381,499 @@ def _behind(batch: Sequence[object], order: Sequence[int]) -> list[int]:
     return [*range(len(batch)), *(len(batch) + dim for dim in order)]
 
 
+def _operand_source(node: torch.fx.Node, dtype: torch.dtype) -> torch.fx.Node | None:
+    """What this ``tl.dot`` LHS operand is behind its views, once it is cast to ``dtype``:
+    the ``hl.load`` in whose place Triton finds a plain one, or the variable of a loop
+    that binds it again.  None if the kernel computes the operand, also by a cast.
+
+    A computed operand gets a copy, as Triton can put it into tensor memory
+    (``_in_shared_memory``).  So does a variable for which the loop around the dot
+    computes a product (``_is_a_product``).  A view of a load and other variables of
+    loops are in tensor memory in some kernels only.  They stay as they are: a copy makes
+    the other kernels slower, and some of them would need more registers than there are
+    (KNOWN_GAPS.md, triton-some-wide-products-stop-on-blackwell).
+    """
+    # Imported here to avoid circular imports with helion.language.
+    from ..language.memory_ops import load
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+    from .device_ir import WhileConditionGraphInfo
+    from .device_ir import WhileLoopGraphInfo
+    from .device_ir_analysis import loop_result
+
+    device_fn = DeviceFunction.current()
+    graphs = device_fn.graph_infos()
+    in_an_inner_loop = False
+    while node.meta["val"].dtype == dtype:
+        if node.op == "placeholder":
+            graph_info = next((g for g in graphs if g.graph is node.graph), None)
+            if not isinstance(graph_info, NodeArgsGraphInfo):
+                return None
+            outer = graph_info.placeholder_to_outer_arg(node)
+            result = loop_result(graph_info, outer)
+            if isinstance(graph_info, WhileConditionGraphInfo) and result is not None:
+                # (Behind the body the operand is what the body gives.)
+                is_behind = graph_info.is_behind_body
+                node = _result_node(result, graphs) if is_behind else outer
+                continue
+            is_loop, scalars = isinstance(graph_info, WhileLoopGraphInfo), False
+            if isinstance(graph_info, ForLoopGraphInfo):
+                unrolled = _is_unrolled(graph_info, outer)
+                is_loop, scalars = unrolled is not None, unrolled is True
+            if is_loop:
+                if result is not None:
+                    if in_an_inner_loop or not _is_a_product(
+                        result, graph_info, graphs, scalars=scalars
+                    ):
+                        return node
+                    return None
+                in_an_inner_loop = True
+            node = outer
+        elif node.target is load:
+            return node if node in device_fn.plain_loads else None
+        elif (source := _viewed(node)) is not None:
+            node = source
+        else:
+            return None
+    return None
+
+
+def _result_node(result: torch.fx.Node, graphs: Sequence[GraphInfo]) -> torch.fx.Node:
+    """The node in the body of a loop that gives ``result``, a result of the loop."""
+    # Imported here to avoid circular imports with helion.language.
+    from ..language._tracing_ops import _while_loop
+    from .device_ir import control_flow_child_graph_ids
+
+    call, index = result.args
+    assert isinstance(call, torch.fx.Node)
+    # (A ``while`` loop has its condition ahead of its body.)
+    body = control_flow_child_graph_ids(call)[1 if call.target is _while_loop else 0]
+    # (The copies that code generation reads are ahead of the traced graphs.)
+    graph = next(info.graph for info in graphs if info.graph_id == body)
+    results = cast("list[torch.fx.Node]", graph.output_node().args[0])
+    return results[cast("int", index)]
+
+
+def _is_unrolled(loop: ForLoopGraphInfo, variable: torch.fx.Node) -> bool | None:
+    """Whether Triton unrolls ``loop``, which takes ``variable``, of several ranges the
+    innermost one, by the options that the code gives it.  None if all its ranges have a
+    single step, which leaves Triton no loop."""
+    # Imported here to avoid circular imports.
+    from ..language._tracing_ops import is_for_loop_target
+    from .device_ir import device_loop_bounds
+    from .tile_strategy import BlockSizeTileStrategy
+
+    device_fn = DeviceFunction.current()
+    strategies = device_fn.tile_strategy.block_id_to_strategy
+    strategy = strategies.get(tuple(loop.block_ids))
+    if not isinstance(strategy, BlockSizeTileStrategy):
+        return False  # (the loop of a reduction)
+    call = next(
+        user
+        for user in variable.users
+        if is_for_loop_target(user.target) and user.args[0] == loop.graph_id
+    )
+    sizes: list[int | None] = []
+    for block_id in loop.block_ids:
+        bounds = device_loop_bounds(loop, {loop.graph_id: call}, block_id)
+        assert bounds is not None
+        begin, end = bounds
+        # (A bound can also be the element of a tensor.)
+        known = isinstance(begin, (int, torch.SymInt)) and (
+            isinstance(end, (int, torch.SymInt))
+        )
+        sizes.append(_size_in_every_launch(end - begin) if known else None)
+    for block_ids, size, step in strategy.device_ranges(sizes):
+        step = _size_in_every_launch(step)
+        steps = None if size is None or not step else -(-size // step)
+        if steps == 1:
+            continue
+        options = dict(strategy.get_tl_range_options(device_fn.config, block_ids[0]))
+        factor = cast("int", options.get("loop_unroll_factor", 0))
+        return strategy.is_static_range(device_fn.config, block_ids) or (
+            factor > 1 and (steps is None or factor <= steps)
+        )
+    return None
+
+
+def _viewed(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The value that ``node`` is a view or a copy of, with each of its elements once.
+    (An ``expand`` can repeat them.)"""
+    # Imported here to avoid circular imports with helion.language.
+    from ..language._tracing_ops import _new_var
+    from ..language.view_ops import subscript
+
+    target, source = node.target, node.args[0] if node.args else None
+    if not isinstance(source, torch.fx.Node) or not (
+        target in (_new_var, subscript, torch.ops.aten.clone.default)
+        or isinstance(target, torch._ops.OpOverload)
+        and target.is_view
+    ):
+        return None
+    elements = [value.meta["val"].numel() for value in (node, source)]
+    return source if CompileEnvironment.current().known_equal(*elements) else None
+
+
+def _is_a_product(
+    result: torch.fx.Node,
+    loop: NodeArgsGraphInfo,
+    graphs: Sequence[GraphInfo],
+    *,
+    scalars: bool,
+) -> bool:
+    """Whether ``loop`` computes ``result``, a variable's value in its next step, by a
+    product::
+
+        for _step in hl.grid(4):
+            acc = hl.dot(left, y[:, :], acc=acc)
+            left = hl.dot(left, x[:16, :]) + 1
+
+    Triton then carries ``left`` in the layout of the product's result, out of which the
+    next step puts it into tensor memory.  So it does if a sum over a product is added to
+    ``left``.  A sum over both dims is a scalar and has no layout.  It counts with ``scalars``,
+    where Triton unrolls the loop, and the next step finds the operand computed.  A
+    transposed result doesn't count: only some unrolled loops with one need the copy, and
+    others would run out of registers with it (``_operand_source``).
+    """
+    # Imported here to avoid circular imports.
+    from ..language.inline_triton_ops import inline_triton
+    from ..language.inline_triton_ops import triton_kernel
+    from ..language.memory_ops import load
+    from .device_ir import IfGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+    from .device_ir import control_flow_child_graph_ids
+    from .device_ir_analysis import loop_result
+    from .triton.inline_triton_ops import raw_source
+
+    dots = matmul_operand_indices()
+    # (The copies that code generation reads are ahead of the traced graphs.)
+    by_graph = {info.graph: info for info in graphs}
+    by_id = {info.graph_id: info for info in reversed(graphs)}
+    pending: list[object] = [result]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, torch.fx.Node) or node in seen or node.target is load:
+            continue
+        seen.add(node)
+        # (Raw Triton code, a loop and a branch can have several results.)
+        call = node.args[0] if node.target is operator.getitem else node
+        assert isinstance(call, torch.fx.Node)
+        if call.target in dots or (
+            call.target in (inline_triton, triton_kernel) and "dot" in raw_source(call)
+        ):
+            return True
+        if node.op == "placeholder":
+            info = by_graph[node.graph]
+            if isinstance(info, NodeArgsGraphInfo):
+                value = info.placeholder_to_outer_arg(node)
+                # Of the variables of ``loop``, only what it binds them to.
+                pending += [loop_result(info, value), None if info is loop else value]
+        elif call is not node and (graph_ids := control_flow_child_graph_ids(call)):
+            info = by_id[graph_ids[0]]
+            if isinstance(info, IfGraphInfo):
+                results = info.result_nodes(call, by_id.__getitem__)
+                pending.append(results[cast("int", node.args[1])])
+            else:
+                pending.append(_result_node(node, graphs))
+        elif node.target not in (
+            torch.ops.aten.permute.default,
+            torch.ops.aten.t.default,
+            torch.ops.aten.transpose.int,
+        ):
+            pending += [
+                source
+                for source in call.all_input_nodes
+                if isinstance(value := source.meta["val"], torch.Tensor)
+                and (value.ndim or scalars)
+            ]
+    return False
+
+
+def _in_shared_memory(
+    lhs: ast.AST, columns: int | torch.SymInt, source: torch.fx.Node | None
+) -> ast.AST:
+    """The LHS of a dot that may have 64 rows and more than 256 ``columns``, as Triton
+    leaves it out of tensor memory (``sm100_dot_tmem_lhs_broken``).  A computed one gets a
+    copy.  A load stays as it is (``source``, as ``_operand_source`` has it), but Triton
+    replaces it by zeros where it knows that the kernel's mask is false::
+
+        tl.load(x + .., helion_triton_helpers.opaque_mask(mask), other=0)
+    """
+    if source is None:
+        size = _literal_shape([columns])[1:-1]
+        copy = expr_from_string(
+            f"helion_triton_helpers.in_shared_memory({{lhs}}, {size})", lhs=lhs
+        )
+        lhs = _lift_behind_what_it_reads(copy)
+    elif (call := _load_with_a_mask(source)) is not None:
+        pointer, mask = call.args
+        hidden = "helion_triton_helpers.opaque_mask"
+        if not (isinstance(mask, ast.Call) and ast.unparse(mask.func) == hidden):
+            mask = expr_from_string(f"{hidden}({{mask}})", mask=mask)
+            call.args = [pointer, cast("ast.expr", mask)]
+    return lhs
+
+
+def _lift_behind_what_it_reads(value: ast.AST) -> ast.AST:
+    """A name for ``value``, bound ahead of the assignments that it doesn't depend on::
+
+        lhs_copy_0 = helion_triton_helpers.in_shared_memory(left, 512)
+        right = tl.load(y + ..)
+        dot = tl.dot(lhs_copy_0, right)
+
+    Behind the load of ``right``, ``left`` would stay in registers meanwhile, and some
+    kernels would need more of them than there are.
+
+    The place is not ahead of a loop or a branch, which can bind what ``value`` reads.
+    There it has another name until the kernel is complete (``merge_variable_names``).
+    Where raw Triton code can bind the new name, ``value`` stays in the dot.
+    """
+    # Imported here to avoid circular imports.
+    from .triton.inline_triton_ops import raw_inline_can_bind
+
+    device_fn = DeviceFunction.current()
+    lifted = device_fn.codegen.lift(value, prefix="lhs_copy")
+    statements = device_fn.codegen.statements_stack[-1]
+    statement, place = statements.pop(), len(statements)
+    if raw_inline_can_bind(device_fn, lifted.id):
+        return value
+    names = {
+        alias
+        for node in ast.walk(value)
+        if isinstance(node, ast.Name)
+        for alias in device_fn.variable_aliases(node.id)
+    }
+    while (
+        place > 0
+        and isinstance(ahead := statements[place - 1], ast.Assign)
+        and names.isdisjoint(binding_names(ahead))
+    ):
+        place -= 1
+    statements.insert(place, statement)
+    return lifted
+
+
+def _uses_tensor_memory() -> bool:
+    """Whether Triton multiplies in tensor memory: with 4 or 8 warps.  (In Gluon code,
+    ``tl.dot`` and ``tl.dot_scaled`` multiply in registers.  ``gluon_ops`` lowers the
+    products in tensor memory.)"""
+    backend = CompileEnvironment.current().backend
+    return backend.name == "triton" and (
+        backend.effective_num_warps(DeviceFunction.current().config) in (4, 8)
+    )
+
+
+def _load_with_a_mask(source: torch.fx.Node) -> ast.Call | None:
+    """The code of ``source`` if it is a plain load with the kernel's mask.  (The bounds
+    of a tensor descriptor can hold that: ``desc.load([..])``.)"""
+    call = DeviceFunction.current().plain_loads.get(source)
+    is_masked = len(source.args) > 2 and source.args[2] is not None
+    return call if call and is_masked and ast.unparse(call.func) == "tl.load" else None
+
+
+def _can_call_the_helpers(source: torch.fx.Node | None) -> bool:
+    """Whether the code can call the helper that ``_in_shared_memory`` needs, if any.
+    Otherwise the dot is computed in two halves: the kernel has the name of Helion's
+    module for something else."""
+    # Imported here to avoid circular imports.
+    from .triton.backend import takes_the_name_of_the_helpers
+
+    if source is not None and _load_with_a_mask(source) is None:
+        return True
+    return not takes_the_name_of_the_helpers(DeviceFunction.current())
+
+
+def _wide_dot_sizes(
+    rows: int | torch.SymInt, columns: int | torch.SymInt
+) -> tuple[int | None, int | None] | None:
+    """The sizes of a dot that may have 64 rows and more than 256 columns, None for one
+    that only a launch gives, or None if it has others."""
+    m, n = _size_in_every_launch(rows), _size_in_every_launch(columns)
+    return (m, n) if m in (64, None) and (n is None or n > 256) else None
+
+
+def _emit_two_halves(
+    product: Callable[..., ast.AST],
+    by_row: Sequence[ast.AST | None],
+    rhs: ast.AST,
+    sizes: tuple[int | None, int | None],
+) -> ast.AST:
+    """``product(*by_row)``, a dot of 64 rows, as two of 32 rows.  ``by_row`` are the
+    operands with the rows of the product, and ``rhs`` has its columns.
+
+    Triton crashes with a misaligned address on sm100 when a tl.dot LHS is
+    promoted to tensor memory while the accumulator is wider than 256
+    columns (triton-lang/triton#10309).  Splitting along N instead runs out of
+    tensor memory because both halves' accumulators are live at the join.  Where
+    only a launch gives the sizes, the code has both forms, and Triton compiles one::
+
+        tl.reshape(...) if a.shape[0] == 64 and b.shape[1] > 256 else tl.dot(a, b)
+    """
+    lift = DeviceFunction.current().codegen.lift
+    by_row = [x and lift(x) for x in by_row]
+
+    def half(x: ast.AST, index: int) -> ast.AST:
+        return expr_from_string(
+            "tl.split(tl.permute(tl.reshape({x}, [2, 32, {x}.shape[1]]), [1, 2, 0]))"
+            f"[{index}]",
+            x=x,
+        )
+
+    lo, hi = (product(*(x and half(x, i) for x in by_row)) for i in (0, 1))
+    split = expr_from_string(
+        "tl.reshape(tl.permute(tl.join({lo}, {hi}), [2, 0, 1]), [64, {b}.shape[1]])",
+        lo=lo,
+        hi=hi,
+        b=rhs,
+    )
+    rows, columns = sizes
+    conditions = [
+        *(["{a}.shape[0] == 64"] if rows is None else []),
+        *(["{b}.shape[1] > 256"] if columns is None else []),
+    ]
+    if not conditions:
+        return split
+    assert by_row[0] is not None
+    return expr_from_string(
+        f"{{split}} if {' and '.join(conditions)} else {{product}}",
+        split=split,
+        a=by_row[0],
+        b=rhs,
+        product=product(*by_row),
+    )
+
+
+def emit_tl_dot_scaled(
+    lhs: ast.AST,
+    lhs_scale: ast.AST,
+    lhs_format: str,
+    rhs: ast.AST,
+    rhs_scale: ast.AST,
+    rhs_format: str,
+    *,
+    acc: ast.AST | None,
+    acc_dtype: torch.dtype | None,
+    out_dtype: torch.dtype | None,
+    rows: int | torch.SymInt,
+    columns: int | torch.SymInt,
+    lhs_fx_node: torch.fx.Node | None,
+) -> ast.AST:
+    """A ``tl.dot_scaled``, in two halves where Triton would crash.  It multiplies 64 rows
+    by their scales at the product, so nothing keeps them out of tensor memory.  With
+    scales on the RHS only, it computes the transposed product, whose rows are the
+    columns.  Without scales, the LHS is kept in shared memory (``_in_shared_memory``).
+
+    Triton computes and adds in fp32 only.  The product is cast to ``out_dtype`` and then
+    added, as in reference mode.
+    """
+    result_dtype = out_dtype if acc is None else acc_dtype
+    if {out_dtype, result_dtype} - {None, torch.float32}:
+        adds = acc is not None and out_dtype not in (None, torch.float32)
+        result = emit_tl_dot_scaled(
+            lhs,
+            lhs_scale,
+            lhs_format,
+            rhs,
+            rhs_scale,
+            rhs_format,
+            acc=None if acc is None or adds else cast_ast(acc, torch.float32),
+            acc_dtype=None if acc is None or adds else torch.float32,
+            out_dtype=None,
+            rows=rows,
+            columns=columns,
+            lhs_fx_node=lhs_fx_node,
+        )
+        if adds:
+            assert acc is not None
+            assert out_dtype is not None
+            result = expr_from_string(
+                "{acc} + {product}",
+                acc=cast_ast(acc, torch.float32),
+                product=cast_ast(cast_ast(result, out_dtype), torch.float32),
+            )
+        assert result_dtype is not None
+        return cast_ast(result, result_dtype)
+
+    def product(lhs: ast.AST, scale: ast.AST | None, acc: ast.AST | None) -> ast.AST:
+        return _emit_tl_dot_scaled(
+            lhs,
+            scale or lhs_scale,
+            lhs_format,
+            rhs,
+            rhs_scale,
+            rhs_format,
+            acc=acc,
+            out_dtype=out_dtype,
+        )
+
+    # (A bf16 or fp16 operand can have no scales, ``None``.)
+    is_scaled = [
+        not isinstance(scale, ast.Constant) for scale in (lhs_scale, rhs_scale)
+    ]
+    transposes = is_scaled == [False, True]
+    if transposes:
+        rows, columns = columns, rows
+    common_dtype = (
+        torch.float16 if "fp16" in (lhs_format, rhs_format) else torch.bfloat16
+    )
+    if (
+        not _uses_tensor_memory()
+        or not sm100_dot_tmem_lhs_broken(CompileEnvironment.current().device)
+        or (sizes := _wide_dot_sizes(rows, columns)) is None
+    ):
+        return product(lhs, lhs_scale, acc)
+    if not any(is_scaled):
+        source = lhs_fx_node and _operand_source(lhs_fx_node, common_dtype)
+        if source is None:
+            # What Triton does to the LHS has to happen ahead of the helper.  Behind it,
+            # Triton would compute the LHS again.  The LHS can be the words of its
+            # numbers (uint16), and bf16 is cast to fp16 beside an fp16 RHS.
+            number = {"bf16": torch.bfloat16, "fp16": torch.float16}[lhs_format]
+            name = CompileEnvironment.current().backend.dtype_str(number)
+            lhs = expr_from_string(f"{{lhs}}.to({name}, bitcast=True)", lhs=lhs)
+            if number != common_dtype:
+                lhs, lhs_format = cast_ast(lhs, common_dtype), "fp16"
+        if _can_call_the_helpers(source):
+            return product(_in_shared_memory(lhs, columns, source), lhs_scale, acc)
+    if transposes:
+
+        def transpose(x: ast.AST) -> ast.AST:
+            return expr_from_string("tl.permute({x}, [1, 0])", x=x)
+
+        return transpose(
+            emit_tl_dot_scaled(
+                transpose(rhs),
+                rhs_scale,
+                rhs_format,
+                transpose(lhs),
+                lhs_scale,
+                lhs_format,
+                acc=acc and transpose(acc),
+                acc_dtype=acc_dtype,
+                out_dtype=out_dtype,
+                rows=rows,
+                columns=columns,
+                lhs_fx_node=None,
+            )
+        )
+    lift = DeviceFunction.current().codegen.lift
+    rhs = lift(rhs)
+    by_row = lhs, lhs_scale if is_scaled[0] else None, acc
+    return _emit_two_halves(product, by_row, rhs, sizes)
+
+
+def _literal_shape(shape: Sequence[int | torch.SymInt | sympy.Expr]) -> str:
+    """The shape of an operand that is padded or split, whose numbers are sizes in the
+    code.  ``shape_str`` takes a number for the reduction of as many elements.  Beside
+    ``z[tile, :].sum(-1)`` with 32 elements in chunks of 16, ``[2, 32, 8]`` would be
+    ``[2, _REDUCTION_BLOCK_3, 8]``, half of the operand."""
+    dims = DeviceFunction.current().tile_strategy.shape_dims
+    # pyrefly: ignore [bad-argument-type]
+    sizes = [[str(d)] if isinstance(d, int) else dims([d]) for d in shape]
+    return f"[{', '.join(itertools.chain.from_iterable(sizes))}]"
+
+
 def _pad_tensor(
     tensor: ast.AST,
     pad_dim: int,
@@ -348,15 +885,15 @@ def _pad_tensor(
     """Pad a matrix, or each one of a ``batch``, by repeatedly doubling a dimension."""
     assert pad_dim in (0, 1), f"pad_dim must be 0 or 1, got {pad_dim}"
     x = tensor
-    shape_str = DeviceFunction.current().tile_strategy.shape_str
     order = _behind(batch, (2, 0, 1) if pad_dim == 0 else (0, 2, 1))
     while cur_size < target_size:
         x = expr_from_string("tl.join({x}, tl.zeros_like({x}))", x=x)
         x = expr_from_string(f"tl.permute({{x}}, {order})", x=x)
         cur_size *= 2
         shape = [cur_size, other_dim] if pad_dim == 0 else [other_dim, cur_size]
-        # pyrefly: ignore [bad-argument-type]
-        x = expr_from_string(f"tl.reshape({{x}}, {shape_str([*batch, *shape])})", x=x)
+        x = expr_from_string(
+            f"tl.reshape({{x}}, {_literal_shape([*batch, *shape])})", x=x
+        )
     return x
 
 
@@ -485,25 +1022,75 @@ def emit_tl_dot_with_padding(
         dim_value = dims[d]
         pad_needed[d] = dim_value is not None and dim_value < min_sizes[d]
     need_padding = any(pad_needed.values())
+    for size, at_least in (
+        (lhs_shape_list[-2], min_m),
+        (rhs_shape_list[-1], min_n),
+        (lhs_shape_list[-1], min_k),
+    ):
+        _assume_dot_size(size, inlined=need_padding, at_least=at_least)
 
     # Triton crashes with a misaligned address on sm100 when a tl.dot LHS is
     # promoted to tensor memory while the accumulator is wider than 256
-    # columns (triton-lang/triton#10309).  Split such dots into two M=32
-    # halves; splitting along N instead runs out of tensor memory because both
-    # halves' accumulators are live at the join.
-    split_m = (
+    # columns (triton-lang/triton#10309).
+    wide_sizes = None
+    rows_share_a_loop = False
+    if (
         lhs_fx_node is not None
-        and isinstance(m, int)
-        and m == 64
-        and isinstance(n, int)
-        and n > 256
-        and common_dtype.itemsize in (2, 4)
-        and (len(lhs_shape_list) == 2 or need_squeeze_dim)
         and not (pad_needed["m"] or pad_needed["n"])
         and env.backend.uses_triton_compiler
         and sm100_dot_tmem_lhs_broken(env.device)
-        and not _dot_lhs_stays_in_smem(lhs_fx_node)
+    ):
+        # A batch tile and a row tile in one loop are one dim in the code:
+        #
+        #     tl.dot(x * 2, y)  # x[b, r, :] @ y[:, :], [_BLOCK_SIZE_0_1, K] by [K, N]
+        last = len(lhs_shape_list) - 1
+        rows_share_a_loop = (
+            last > 1
+            and len(rhs_shape_list) == 2
+            and [
+                dim.user_indices
+                for dim in device_fn.tile_strategy.compact_shape(lhs_shape_list)
+            ]
+            == [[*range(last)], [last]]
+        )
+        if len(lhs_shape_list) == 2 or need_squeeze_dim or rows_share_a_loop:
+            wide_sizes = _wide_dot_sizes(lhs_shape_list[-2], rhs_shape_list[-1])
+    uses_tmem = (
+        _uses_tensor_memory()
+        # (Not for fp64, for fp32 with "ieee", or for int8 on sm103.)
+        and common_dtype.itemsize <= 4
+        and (common_dtype != torch.float32 or input_precision != "ieee")
+        and (
+            common_dtype != torch.int8
+            or target_device_capability(env.device) != (10, 3)
+        )
     )
+    splits_m = keeps_lhs = False
+    if wide_sizes is not None:
+        assert lhs_fx_node is not None
+        splits_m = (
+            # Without tensor memory nothing crashes, and the split can be ten times
+            # faster, or slower.  A computed LHS is split there if each size is a number
+            # or one block (``_resolve_dim_size``), not a product of blocks.
+            common_dtype.itemsize in (2, 4)
+            and not rows_share_a_loop
+            and dims["m"] == 64
+            and dims["n"] is not None
+            and dims["n"] > 256
+            and not _starts_as_a_load(lhs_fx_node)
+            # For "tf32x3", Triton computes the operands of three products itself, which
+            # nothing keeps out of tensor memory.
+            or uses_tmem
+            and common_dtype == torch.float32
+            and input_precision == "tf32x3"
+        )
+        keeps_lhs = uses_tmem and not splits_m
+    # (Padded with zeros, a load is no plain one any more.)
+    source = None
+    if keeps_lhs and lhs_fx_node is not None and not pad_needed["k"]:
+        source = _operand_source(lhs_fx_node, common_dtype)
+    if keeps_lhs and not _can_call_the_helpers(source):
+        splits_m, keeps_lhs = True, False
 
     # Where a warp holds several matrices, Triton 3.9 mixes up the products of
     #
@@ -537,75 +1124,53 @@ def emit_tl_dot_with_padding(
         lhs_final: ast.AST,
         rhs_final: ast.AST,
         acc_final: ast.AST | None,
-        k_final: int | torch.SymInt | sympy.Expr,
     ) -> ast.AST:
-        if not split_m:
-
-            def product(rhs: ast.AST, acc: ast.AST | None) -> ast.AST:
-                return _emit_tl_dot(
-                    lhs_final,
-                    rhs,
-                    acc=acc,
-                    input_precision=input_precision,
-                    out_dtype=dot_out_dtype,
-                )
-
-            if not mixes_matrices:
-                return product(rhs_final, acc_final)
-            rhs_final = device_fn.codegen.lift(rhs_final)
-            if acc_final is not None:
-                acc_final = device_fn.codegen.lift(acc_final)
-
-            def twice(x: ast.AST) -> ast.AST:
-                return expr_from_string(
-                    "tl.broadcast_to({x}, [{x}.shape[0], {x}.shape[1], 2])", x=x
-                )
-
-            column = expr_from_string(
-                "tl.split({x})[0][:, :, None]",
-                x=product(twice(rhs_final), acc_final and twice(acc_final)),
+        def product(lhs: ast.AST, rhs: ast.AST, acc: ast.AST | None) -> ast.AST:
+            return _emit_tl_dot(
+                lhs,
+                rhs,
+                acc=acc,
+                input_precision=input_precision,
+                out_dtype=dot_out_dtype,
             )
-            if columns == 1 and matrices is not None:
-                return column
+
+        if keeps_lhs:
+            lhs_final = _in_shared_memory(lhs_final, rhs_shape_list[-1], source)
+        if not (splits_m or mixes_matrices):
+            return product(lhs_final, rhs_final, acc_final)
+        rhs_final = device_fn.codegen.lift(rhs_final)
+        if splits_m:
+            assert wide_sizes is not None
+            return _emit_two_halves(
+                lambda lhs, acc: product(lhs, rhs_final, acc),
+                (lhs_final, acc_final),
+                rhs_final,
+                wide_sizes,
+            )
+        if acc_final is not None:
+            acc_final = device_fn.codegen.lift(acc_final)
+
+        def twice(x: ast.AST) -> ast.AST:
             return expr_from_string(
-                "{column} if {b}.shape[2] == 1 and {b}.shape[0] > "
-                f"{num_warps} else {{product}}",
-                column=column,
-                b=rhs_final,
-                product=product(rhs_final, acc_final),
+                "tl.broadcast_to({x}, [{x}.shape[0], {x}.shape[1], 2])", x=x
             )
 
-        def split_half(x: ast.AST, last_dim: object, index: int) -> ast.AST:
-            # pyrefly: ignore [bad-argument-type]
-            shape = shape_str([2, 32, last_dim])
-            return expr_from_string(
-                f"tl.split(tl.permute(tl.reshape({{x}}, {shape}), [1, 2, 0]))[{index}]",
-                x=x,
-            )
-
-        halves = []
-        for index in (0, 1):
-            halves.append(
-                _emit_tl_dot(
-                    split_half(lhs_final, k_final, index),
-                    rhs_final,
-                    acc=split_half(acc_final, n, index)
-                    if acc_final is not None
-                    else None,
-                    input_precision=input_precision,
-                    out_dtype=dot_out_dtype,
-                )
-            )
-        # pyrefly: ignore [bad-argument-type]
-        out_shape = shape_str([m, n])
+        column = expr_from_string(
+            "tl.split({x})[0][:, :, None]",
+            x=product(lhs_final, twice(rhs_final), acc_final and twice(acc_final)),
+        )
+        if columns == 1 and matrices is not None:
+            return column
         return expr_from_string(
-            f"tl.reshape(tl.permute(tl.join({{lo}}, {{hi}}), [2, 0, 1]), {out_shape})",
-            lo=halves[0],
-            hi=halves[1],
+            "{column} if {b}.shape[2] == 1 and {b}.shape[0] > "
+            f"{num_warps} else {{product}}",
+            column=column,
+            b=rhs_final,
+            product=product(lhs_final, rhs_final, acc_final),
         )
 
     if not need_padding:
-        result = emit_dot(lhs_cast, rhs_cast, acc_for_dot, k)
+        result = emit_dot(lhs_cast, rhs_cast, acc_for_dot)
     else:
         lhs_pad, rhs_pad, acc_pad = lhs_cast, rhs_cast, acc_for_dot
         pad_specs = [
@@ -638,7 +1203,7 @@ def emit_tl_dot_with_padding(
                     # pyrefly: ignore [unbound-name]
                     acc_pad = _pad_tensor(acc_pad, axis, cur, min_dim, other, batch)
 
-        result = emit_dot(lhs_pad, rhs_pad, acc_pad, min_k if pad_needed["k"] else k)
+        result = emit_dot(lhs_pad, rhs_pad, acc_pad)
 
         unpad_specs = [
             (
@@ -666,7 +1231,7 @@ def emit_tl_dot_with_padding(
                     cur_size //= 2
                     shape = [*batch, *shape_fn(cur_size, other)]
                     result = expr_from_string(
-                        f"tl.split(tl.permute(tl.reshape({{x}}, {shape_str(shape)}), {order}))[0]",
+                        f"tl.split(tl.permute(tl.reshape({{x}}, {_literal_shape(shape)}), {order}))[0]",
                         x=result,
                     )
 

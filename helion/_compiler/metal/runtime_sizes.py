@@ -87,6 +87,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
 
+    from torch._guards import Source
+
     from ...runtime.kernel import BoundKernel
     from ...runtime.kernel import _GuardedInputFact
     from .export import MetalLaunch
@@ -678,11 +680,13 @@ def _kernel_facts(
     (``_CanonicalLayoutClassifier``: the input's strides are its sizes'
     products, as an MLX input's are, and each extent it derives is 0, 1 or
     more); the storage overlap of the input tensors, which code that
-    allows for overlap keeps right for MLX's separate arrays.  A dimension
-    the bound kernel took as static holds its value too."""
+    allows for overlap keeps right for MLX's separate arrays.  So does what
+    the code assumes beside its key (``BoundKernel._assumptions``).  A
+    dimension the bound kernel took as static holds its value too."""
     # Imported here: helion.runtime imports this module.
     from ...runtime.kernel import PreparedMetadataSpecializationExtractor
     from ...runtime.kernel import _GuardedInputFact
+    from ...runtime.kernel import _OneTensorFact
     from ...runtime.kernel import _RuntimeInputSpecializationExtractor
     from ...runtime.kernel import tensor_property_value
     from ..runtime_tensor_guards import _CanonicalLayoutClassifier
@@ -703,7 +707,10 @@ def _kernel_facts(
     fake = dict(zip(names, symbolic, strict=True))
     facts: list[sympy.Basic] = []
     others = 0
-    for extractor in kernel._specialize_extra.get(signature, ()):
+    for extractor in (
+        *kernel._specialize_extra.get(signature, ()),
+        *bound._assumptions,
+    ):
         if isinstance(extractor, _RuntimeInputSpecializationExtractor):
             classifier = extractor.classifier
             if classifier is _tensor_storage_disjoint_matrix_signature:
@@ -736,6 +743,9 @@ def _kernel_facts(
             if isinstance(extractor, PreparedMetadataSpecializationExtractor)
             else None
         )
+        if isinstance(fact, _OneTensorFact):
+            # (The launch binds the tensors of the module as they are.)
+            continue
         if not isinstance(fact, _GuardedInputFact):
             others += 1
             continue
@@ -788,8 +798,8 @@ def _fact_relations(
     ``fake`` that keep it so, or None when it has none: a block's other
     side is two ranges."""
     subs: dict[sympy.Basic, sympy.Basic] = {}
-    for symbol, source in fact.sources:
-        value = _property(source, fake)
+    for (symbol, source), module in zip(fact.sources, fact.modules, strict=True):
+        value = _property(source, fake, module)
         if value is None:
             return None
         subs[symbol] = value
@@ -808,11 +818,18 @@ def _fact_relations(
 
 
 def _property(
-    source: TensorPropertySource, root: Mapping[str, object]
+    source: Source,
+    root: Mapping[str, object],
+    module: object | None = None,
 ) -> sympy.Expr | None:
     """The size, stride or storage offset ``source`` names, of the tensors
-    in ``root`` (arguments by name), as an expression."""
-    tensor = _replay_tensor_input_source(source.base, root)
+    in ``root`` (arguments by name), as an expression.  Of a tensor of the
+    kernel's ``module``, which the launch binds as it is, it is a number, as
+    an integer is."""
+    if not isinstance(source, TensorPropertySource):
+        number = _replay_tensor_input_source(source, root, module)
+        return _expr(number) if isinstance(number, int) else None
+    tensor = _replay_tensor_input_source(source.base, root, module)
     if not isinstance(tensor, torch.Tensor):
         return None
     if source.prop == TensorProperty.STORAGE_OFFSET:

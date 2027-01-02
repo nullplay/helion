@@ -3556,6 +3556,12 @@ class PointerIndexingStrategy(IndexingStrategy):
             backend = CompileEnvironment.current().backend
             broadcast = backend.broadcast_to_expr("{load_expr}", shape_str)
             load_expr = expr_from_string(broadcast, load_expr=load_expr)
+            env = CompileEnvironment.current()
+            if state.fx_node is not None and any(
+                env.config_value(size, state.config) != 1
+                for _dim, size in indexing.broadcast_dims
+            ):
+                state.device_function.repeated_loads.add(state.fx_node)
             if indexing.broadcast_mask_expr is not None:
                 # Loads are masked to 0 (``get_masked_value(load)``), which a
                 # reduction over the tile relies on, so zero the broadcast
@@ -5723,6 +5729,52 @@ def _is_a_call_of_store_or_prefetch(state: CodegenState) -> bool:
     )
 
 
+def _traced_dim_of_a_load(
+    state: CodegenState | None, tensor: torch.Tensor, output_idx: int
+) -> BlockSizeInfo | None:
+    """The reduction dim at ``output_idx`` that the load being lowered has in the trace,
+    here of ``a[:]`` for an argument ``n`` of 1::
+
+        a = y[:n]
+        out[tile] = a[tile] - a[:].sum()
+
+    The trace does not ask whether a length that an integer gives is 1, so the sum has a
+    dim, and its block can be wider than one element.  Code generation asks it for
+    ``a[tile]`` (``CompileEnvironment.resolve_broadcast_dim``)."""
+    # (``memory_ops`` imports this module.)
+    from ..language.memory_ops import load
+
+    node = None if state is None else state.fx_node
+    if (
+        node is None
+        or node.target is not load
+        or not isinstance(node.args[0], torch.fx.Node)
+        or node.args[0].meta.get("val") is not tensor
+    ):
+        return None
+    env = CompileEnvironment.current()
+    shape = node.meta["val"].shape
+    block_id = env.get_block_id(shape[output_idx]) if output_idx < len(shape) else None
+    if block_id is None or not env.block_sizes[block_id].reduction:
+        return None
+    return env.block_sizes[block_id]
+
+
+def _slice_dim(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    output_idx: int,
+    size: int | torch.SymInt,
+    *,
+    is_one: bool,
+) -> BlockSizeInfo | None:
+    """The reduction dim of a slice of ``size`` elements, or None for one element that
+    has none."""
+    if is_one:
+        return _traced_dim_of_a_load(state, tensor, output_idx)
+    return CompileEnvironment.current().allocate_reduction_dimension(size)
+
+
 class SubscriptIndexing(NamedTuple):
     index_expr: ast.AST
     mask_expr: ast.AST
@@ -5889,7 +5941,8 @@ class SubscriptIndexing(NamedTuple):
                         rdim = env.allocate_reduction_dimension(slice_size)
                         output_size.append(rdim.var)
                 else:
-                    output_size.append(1)
+                    rdim = _traced_dim_of_a_load(state, tensor, len(output_size))
+                    output_size.append(1 if rdim is None else rdim.var)
             elif isinstance(k, torch.Tensor):
                 input_size.popleft()
                 if group is None:
@@ -6584,8 +6637,14 @@ class SubscriptIndexing(NamedTuple):
                     step = k.step
                     slice_size = compute_slice_size(k, size)
 
-                    if not env.is_singleton_size(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                    rdim = _slice_dim(
+                        state,
+                        fake_value,
+                        output_idx,
+                        slice_size,
+                        is_one=env.is_singleton_size(slice_size),
+                    )
+                    if rdim is not None:
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             base_index_expr = state.codegen.index_var(block_idx)
@@ -6610,8 +6669,14 @@ class SubscriptIndexing(NamedTuple):
                         )
                 else:
                     slice_size = compute_slice_size(k, size)
-                    if not _is_size_one(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                    rdim = _slice_dim(
+                        state,
+                        fake_value,
+                        output_idx,
+                        slice_size,
+                        is_one=_is_size_one(slice_size),
+                    )
+                    if rdim is not None:
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             index_var = state.codegen.index_var(block_idx)

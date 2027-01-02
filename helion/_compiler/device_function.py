@@ -814,6 +814,11 @@ class DeviceFunction:
         # they pass it through (Triton's ``transposed_dot_loads``:
         # ``memory_ops._dot_operand_load_order``).
         self.load_folded_permutes: set[torch.fx.Node] = set()
+        # The ``tl.load`` or ``desc.load`` of each ``hl.load`` whose code does nothing
+        # else (``matmul_utils._operand_source``), and the loads that repeat an element
+        # over a tile.
+        self.plain_loads: dict[torch.fx.Node, ast.Call] = {}
+        self.repeated_loads: set[torch.fx.Node] = set()
         # Each TMA load site's tensor-descriptor argument and resolved eviction
         # policy ("" for none), in emission order (``tma_cache_policy_statement``).
         self.tma_load_sites: list[tuple[str, str]] = []
@@ -1672,8 +1677,8 @@ class DeviceFunction:
         return statement_from_string(f"helion_prefetch_code.prefetch_code({rank})")
 
     def graph_infos(self) -> list[GraphInfo]:
-        """This config's codegen graph copies, then the traced originals (a copy's
-        ``placeholder_to_outer_arg`` returns nodes of the originals)."""
+        """This config's codegen graph copies, then the traced originals.  Each one's
+        ``placeholder_to_outer_arg`` returns nodes of its own kind."""
         return [*self.codegen.codegen_graphs, *HostFunction.current().device_ir.graphs]
 
     def graph_info(self, graph: torch.fx.Graph) -> GraphInfo:

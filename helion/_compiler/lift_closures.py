@@ -132,6 +132,7 @@ def lift_closures(func: FunctionType, origin: Origin) -> FunctionType:
                         alias = torch.ops.aten.alias.default(tensor)
                     host.tensor_to_origin[alias] = cells[0]
                     operands[tensor] = alias
+                    env.note_captured_sizes(tensor)
                 return operands[tensor]
 
             state.capture_operand = capture_operand

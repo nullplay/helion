@@ -6,6 +6,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import itertools
 import logging
 import math
@@ -43,6 +44,7 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max
+from torch.utils._sympy.functions import Min
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
@@ -959,6 +961,7 @@ class CodegenFacts:
     specialized_vars: frozenset[sympy.Symbol]
     singleton_vars: frozenset[sympy.Symbol]
     keyed_size_equalities: frozenset[tuple[sympy.Symbol, sympy.Expr]]
+    assumed_size_relations: frozenset[tuple[sympy.Expr, sympy.Expr, bool]]
     specialized_strides: frozenset[TensorPropertySource]
 
 
@@ -1600,6 +1603,12 @@ class CompileEnvironment:
         # only at this binding's values; like a guard, each keys the bound
         # kernel.
         self.keyed_size_equalities: set[tuple[sympy.Symbol, sympy.Expr]] = set()
+        # What the code rests on, each as two sizes and whether they are equal: two slices
+        # share a reduction dim (``_assume_equal_lengths``), a dim has one element or has
+        # not (``resolve_broadcast_dim``), a size decides on a dot's padding
+        # (``matmul_utils._assume_dot_size``).  A call at which one fails gets a second
+        # binding beside this one (``Kernel._bind_beside``).
+        self.assumed_size_relations: set[tuple[sympy.Expr, sympy.Expr, bool]] = set()
         # Entry properties whose zero class the trace used for scalar
         # arithmetic. Standalone dispatch must replay these as well.
         self.input_zero_checks: dict[TensorPropertySource, bool] = {}
@@ -1617,6 +1626,9 @@ class CompileEnvironment:
         self._global_tensor_sources: dict[torch.Tensor, tuple[Source, object]] = {}
         self.lifting_capture = False
         self.helper_layout_reads: set[sympy.Symbol] = set()
+        # Sizes by which the device code loads a captured tensor that the trace has by
+        # another path (``lift_closures``).
+        self.captured_size_reads: set[sympy.Symbol] = set()
         self.helper_layout_conditions: dict[
             tuple[sympy.Expr, sympy.Expr],
             tuple[tuple[sympy.Symbol, TensorPropertySource], ...],
@@ -4574,8 +4586,10 @@ class CompileEnvironment:
                     if guard:
                         # A non-literal size joined it: it unifies as usual now.
                         rdim.literal_size = False
+                    self._assume_equal_lengths(rdim.size, size)
                     return rdim
             elif rdim.size == size:
+                self._assume_equal_lengths(rdim.size, size)
                 return rdim
 
         # Allocate a new reduction dimension
@@ -4599,6 +4613,34 @@ class CompileEnvironment:
         info = self.block_sizes[rdim_idx]
         info.literal_size = not guard
         return info
+
+    def _assume_equal_lengths(
+        self, first: int | torch.SymInt, second: int | torch.SymInt
+    ) -> None:
+        """Record that the code assumes two lengths that share a dim to be equal.
+
+        With dynamic shapes and 32 columns at the first call, both slices get one::
+
+            u[tile, :40] = x[tile, :40]  # min(40, x.size(1)) columns
+            v[tile, :50] = x[tile, :50]  # min(50, x.size(1)) columns
+
+        At 60 columns that code stores 40 columns of ``v``: such a call needs a binding
+        of its own.  (The guard of two whole rows replaces one size by the other, which
+        the binding is keyed on.)
+        """
+        sizes = [
+            self.specialize_expr(self.shape_env.replace(_to_sympy(size)))
+            for size in (first, second)
+        ]
+        if sizes[0] == sizes[1] or any(map(_has_unbacked, sizes)):
+            # (No call has a value of the trace.)
+            return
+        # An expression stands on the left, a number on the right.
+        lhs, rhs = sorted(
+            sizes, key=lambda size: (not size.free_symbols, size.is_Symbol, str(size))
+        )
+        if not _equal_at_every_size(lhs, rhs):
+            self.assumed_size_relations.add((lhs, rhs, True))
 
     def padded_extent_dim(self, size: int) -> int | torch.SymInt:
         """The dim of a static extent ``size`` whose lanes are padded to a
@@ -4699,6 +4741,22 @@ class CompileEnvironment:
         if tensor in self._global_tensor_sources:
             return self._global_tensor_sources[tensor][0]
         return self.input_sources[tensor]
+
+    def note_captured_sizes(self, tensor: torch.Tensor) -> None:
+        """The device code loads ``tensor`` from a cell, by sizes that it has from
+        another path::
+
+            def add_row(x, f, out):  # f is lambda t: y[t, :].sum(-1)
+                for t in hl.tile(x.size(0)):
+                    out[t] = x[t, :].sum(-1) + f(t)
+
+        Called with ``x`` for ``y`` first, both rows have one reduction dim, of
+        ``x.size(1)`` columns."""
+        for size in tensor.size():
+            if isinstance(size, torch.SymInt):
+                self.captured_size_reads.update(
+                    _symint_free_symbols(size, original=True)
+                )
 
     def is_shared_capture(self, tensor: torch.Tensor) -> bool:
         return tensor in self._unguarded_input_aliases
@@ -6808,6 +6866,7 @@ class CompileEnvironment:
             specialized_vars=frozenset(self.specialized_vars),
             singleton_vars=frozenset(self.singleton_vars),
             keyed_size_equalities=frozenset(self.keyed_size_equalities),
+            assumed_size_relations=frozenset(self.assumed_size_relations),
             specialized_strides=frozenset(self.specialized_strides),
         )
 
@@ -6821,11 +6880,13 @@ class CompileEnvironment:
             self.specialized_vars,
             self.singleton_vars,
             self.keyed_size_equalities,
+            self.assumed_size_relations,
             self.specialized_strides,
         ) == (
             facts.specialized_vars,
             facts.singleton_vars,
             facts.keyed_size_equalities,
+            facts.assumed_size_relations,
             facts.specialized_strides,
         ):
             return False
@@ -6833,6 +6894,7 @@ class CompileEnvironment:
         self.specialized_vars = set(facts.specialized_vars)
         self.singleton_vars = set(facts.singleton_vars)
         self.keyed_size_equalities = set(facts.keyed_size_equalities)
+        self.assumed_size_relations = set(facts.assumed_size_relations)
         self.specialized_strides = set(facts.specialized_strides)
         return True
 
@@ -6885,10 +6947,12 @@ class CompileEnvironment:
         most one wide there, where indexing equals broadcasting, so the
         tile's own dim (``x[tile]`` over ``x.size()``) records no guard.  A
         true comparison replaces the symbol by 1, which later
-        ``known_equal(size, 1)`` checks see, and either outcome's guard,
-        recorded during code generation, keys the bound kernel.
+        ``known_equal(size, 1)`` checks see.  The answer is kept as well, as no
+        key may hold it: the guard is a key for the size of an input, but not
+        for the length of ``y[:n]``, and there is none where the trace has
+        compared the size already, as in ``y[tile] - y[:].mean()``.
         """
-        if not isinstance(size, torch.SymInt) or self.known_equal(size, 1):
+        if not isinstance(size, torch.SymInt):
             return
         if any(
             self.get_block_id(symbol) is not None
@@ -6898,8 +6962,10 @@ class CompileEnvironment:
             # is fixed by the config, not by the inputs: a guard would settle
             # it for whichever config compiled first.
             return
-        if not self.covers_tiles(size, block_id, offset):
-            bool(size == 1)
+        if self.known_equal(size, 1) or not self.covers_tiles(size, block_id, offset):
+            length = _symint_expr(size)
+            assert length is not None
+            self.assumed_size_relations.add((length, sympy.S.One, bool(size == 1)))
 
     def covers_tiles(
         self,
@@ -7754,6 +7820,31 @@ def _symint_expr(x: torch.SymInt) -> sympy.Expr | None:
     with contextlib.suppress(Exception):
         return _symint_sympy_expr(x)
     return None
+
+
+@functools.lru_cache(maxsize=1024)
+def _equal_at_every_size(lhs: sympy.Expr, rhs: sympy.Expr) -> bool:
+    """Whether two lengths are provably equal at every size, as those of ``x[:, 4:]``,
+    ``max(4, n) - 4``, and of ``x[:, :-4]``, ``max(0, min(n, n - 4))``.
+
+    Sympy's own ``Min`` and ``Max`` drop an argument that another one bounds. (Torch's
+    do not, and its evaluator proves less in some versions.)
+    """
+    sizes = {
+        symbol: sympy.Dummy(integer=True, nonnegative=True)
+        for symbol in lhs.free_symbols | rhs.free_symbols
+    }
+
+    def reduced(length: sympy.Expr) -> sympy.Expr:
+        length = length.xreplace(sizes)
+        # pyrefly: ignore[missing-attribute]
+        length = length.replace(Min, sympy.Min).replace(Max, sympy.Max)
+        shift, bound = length.as_coeff_Add()
+        if isinstance(bound, (sympy.Min, sympy.Max)):
+            return bound.func(*(argument + shift for argument in bound.args))
+        return length
+
+    return reduced(lhs) == reduced(rhs)
 
 
 def _has_unbacked(expr: sympy.Basic) -> bool:

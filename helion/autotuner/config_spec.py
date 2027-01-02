@@ -1565,6 +1565,10 @@ class ConfigSpec:
         # passed explicitly by the compile path.
         self.num_sm: int = num_sm if num_sm is not None else device_num_sm(device)
 
+        # A kernel can have several bindings for the calls of one signature, and a config
+        # is for all of them (``Kernel._bind_beside``).  One whose trace has fewer
+        # reduction dims leaves out the last entries.
+        self.takes_longer_lists = False
         self.block_sizes: BlockIdSequence[BlockSizeSpec] = BlockIdSequence()
         self.num_threads: BlockIdSequence[NumThreadsSpec] = BlockIdSequence()
         self.loop_orders: BlockIdSequence[LoopOrderSpec] = BlockIdSequence()
@@ -3726,7 +3730,10 @@ class ConfigSpec:
                 config.pop(name, None)
                 continue
             config[name] = mapping._normalize(
-                name, config.get(name, ()), flatten=flatten
+                name,
+                config.get(name, ()),
+                flatten=flatten,
+                cut=self.takes_longer_lists,
             )
 
         def normalize_rest(config: dict[str, object], fix_invalid: bool) -> None:

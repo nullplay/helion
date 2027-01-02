@@ -1659,6 +1659,16 @@ class TileStrategy:
         return CompileEnvironment.current().backend.kernel_num_stages(config)
 
     @staticmethod
+    def is_static_range(config: Config, block_ids: list[int]) -> bool:
+        """Whether the loop over ``block_ids`` is a ``tl.static_range``."""
+        config_spec = CompileEnvironment.current().config_spec
+        return all(
+            config_spec.static_ranges.config_get(config.static_ranges, block_idx, None)
+            is True
+            for block_idx in block_ids
+        )
+
+    @staticmethod
     def get_range_call_str(
         config: Config,
         block_ids: list[int],
@@ -1678,14 +1688,6 @@ class TileStrategy:
         if backend_range is not None:
             return backend_range
 
-        use_static_range = all(
-            env.config_spec.static_ranges.config_get(
-                config.static_ranges, block_idx, None
-            )
-            is True
-            for block_idx in block_ids
-        )
-
         range_args = []
         if begin is not None:
             range_args.append(begin)
@@ -1693,7 +1695,7 @@ class TileStrategy:
         if step is not None and step != "1":
             range_args.append(step)
 
-        if use_static_range:
+        if TileStrategy.is_static_range(config, block_ids):
             return f"tl.static_range({', '.join(range_args)})"
 
         range_kwargs = TileStrategy.get_tl_range_kwargs(
@@ -2071,6 +2073,14 @@ class BlockSizeTileStrategy(TileStrategy):
         )
         self.block_size = block_size
         self.loop_order = loop_order
+
+    def device_ranges(
+        self, sizes: Sequence[int | None]
+    ) -> list[tuple[list[int], int | None, SymIntLike]]:
+        """The ranges that ``codegen_device_loop`` writes for a loop over ``sizes``
+        elements, None where the code does not know a number: the blocks of each, its
+        elements and its block size, the innermost one first."""
+        raise NotImplementedError
 
     @staticmethod
     def _literal_empty_axes(
@@ -3471,6 +3481,12 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
             block_thread_axes=tracker.block_axes,
         )
 
+    def device_ranges(
+        self, sizes: Sequence[int | None]
+    ) -> list[tuple[list[int], int | None, SymIntLike]]:
+        size = None if None in sizes else math.prod(cast("list[int]", sizes))
+        return [(self.block_ids, size, self.block_size)]
+
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         begins, ends, steps = self._extract_device_loop_bounds(state)
         block_size_var, offsets_var, total_numel, statements = self._codegen_common(
@@ -3977,6 +3993,18 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             # its bounds before adding the serial lane or cluster slice.
             return env.backend.ast_to_dtype_expr(offset, env.index_type()), False
         return offset, False
+
+    def device_ranges(
+        self, sizes: Sequence[int | None]
+    ) -> list[tuple[list[int], int | None, SymIntLike]]:
+        return self._reorder(
+            [
+                ([block_id], size, block_size)
+                for block_id, size, block_size in zip(
+                    self.block_ids, sizes, self.block_size, strict=True
+                )
+            ]
+        )
 
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         # TODO(jansel): refactor this to share code with codegen_grid
