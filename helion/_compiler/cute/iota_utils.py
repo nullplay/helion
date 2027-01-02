@@ -11,6 +11,7 @@ Pure graph reading; nothing is rewritten.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -19,30 +20,42 @@ from typing import cast
 import sympy
 import torch
 from torch.fx.node import Node
+from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
 from ..._utils import next_power_of_2
+from ...language import _gelu_tanh_approx
+from ...language import _rounded_ops
 from ...language import _tracing_ops
 from ...language import creation_ops
+from ...language import matmul_ops
 from ...language import memory_ops
 from ...language import view_ops
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.atomic_ops import atomic_extra_mask
+from ...language.inline_asm_ops import inline_asm_elementwise
 from ...language.reduce_ops import _reduce
 from ...language.scan_ops import _associative_scan
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
+from ..fx_side_effects import is_impure_node
 from ..host_function import HostFunction
 from ..indexing_strategy import LANE_PRESERVING_OPS
 from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import index_axes
 from ..indexing_strategy import load_index_axes
+from ..literal_dims import CONTROL_FLOW_TARGETS
+from ..matmul_utils import matmul_operand_indices
+from ..node_masking import METADATA_TARGETS
 from ..rebound_dims import VIEW_TARGETS
 from ..variable_origin import BlockSizeOrigin
+from .state import CUTE_MEMBER_MASK_COLUMN
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ..device_ir import GraphInfo
@@ -102,6 +115,75 @@ def _view_axes(
 
 _SORTS = (torch.ops.aten.sort.default, torch.ops.aten.sort.stable)
 
+# What computes each element from the operands' elements at that place, beside the
+# operations that PyTorch tags as pointwise (``_is_elementwise``).
+_POINTWISE_CALLS = frozenset(
+    {
+        _gelu_tanh_approx._gelu_erf,
+        _gelu_tanh_approx._gelu_tanh_approx,
+        _rounded_ops._div_rn,
+        _rounded_ops._mul_rn,
+        _tracing_ops._mask_select,
+        inline_asm_elementwise,
+        torch.ops.aten.alias.default,
+        # (CuTe refuses one that changes the width.)
+        torch.ops.aten.view.dtype,
+    }
+)
+
+
+def _combined(user: Node) -> list[tuple[Node, int | None]]:
+    """What ``user`` combines on its lanes, aligned from the right: the operands of a
+    pointwise operation, or those of a product, each with the dim that it is summed
+    over.  In ``torch.addmm(c, a, b)`` the rows of ``a`` and the columns of ``b`` meet
+    the dims of ``c``."""
+    if _is_elementwise(user.target) or user.target in _POINTWISE_CALLS:
+        return [(operand, None) for operand in user.all_input_nodes]
+    operands = matmul_operand_indices().get(user.target)
+    if operands is None:
+        return []
+    from_right = dict(zip(operands, (1, 2), strict=True))
+    arguments = [*enumerate(user.args), *user.kwargs.items()]
+    if user.target is matmul_ops.dot_scaled:
+        # Its lowering loads the two scales itself, where the operands are: the lanes of
+        # ``scale[t, hl.arange(4)]`` don't matter to it.
+        arguments = [(at, arg) for at, arg in arguments if at not in (1, 4)]
+    serial = _summed_serially(user)
+    return [
+        (arg, arg.meta["val"].ndim - from_right[at] if at in from_right else None)
+        for at, arg in arguments
+        if isinstance(arg, Node) and not (serial and at in from_right)
+    ]
+
+
+def _product_block(product: Node) -> int | None:
+    """The block on whose threads a product is summed, that of the left operand's
+    columns, if it is none of the product's rows or columns
+    (``cute_resolve_active_matmul_k_block_id``)."""
+    env = CompileEnvironment.current()
+    (rows, left), (right, columns) = (
+        map(env.resolve_block_id, cast("Node", product.args[at]).meta["val"].shape[-2:])
+        for at in matmul_operand_indices()[product.target]
+    )
+    if left is None or right is None:
+        return None
+    free = {env.canonical_block_id(b) for b in (rows, columns) if b is not None}
+    return None if env.canonical_block_id(left) in free else left
+
+
+def _summed_serially(product: Node) -> bool:
+    """Whether a serial loop sums a product, as in ``a[t, :] @ b[:, r]`` with 8 columns
+    in ``a`` and in ``b``, where one block has both dims.  The loop reads the operands
+    itself, at the coordinates of the blocks that the product's dims have by their
+    sizes: the lanes of ``r`` don't matter to it."""
+    left = cast("Node", product.args[matmul_operand_indices()[product.target][0]])
+    summed = left.meta["val"].shape[-1]
+    # (One element needs no loop: each thread multiplies what it has loaded.)
+    return (
+        _product_block(product) is None
+        and CompileEnvironment.current().size_hint(summed) != 1
+    )
+
 
 def _is_pointwise_part(value: Node, user: Node) -> bool:
     """Whether ``user`` is a pointwise buffer of a lowering that made
@@ -127,7 +209,10 @@ def _range_axes(value: Node, dim: int, user: Node, out: object = None) -> Iterat
     # A pointwise operand or a load mask broadcasts from the right.
     aligned = out.ndim - src.ndim + dim
     if user.target is memory_ops.load:
-        if value is user.args[2]:
+        held = user.meta.get(CUTE_MEMBER_MASK_COLUMN)
+        # (``(columns, dim)``: a thread holds the flags of all columns of a pointer table,
+        # which it copies in a loop.)
+        if value is user.args[2] and (held is None or held[1] != dim):
             yield aligned
         indices = user.args[1]
         axes = load_index_axes(user)
@@ -140,10 +225,17 @@ def _range_axes(value: Node, dim: int, user: Node, out: object = None) -> Iterat
     elif (
         user.target in (_tracing_ops._phi, _tracing_ops._mask_to)
         or user.target in _LANE_PASSTHROUGH_TARGETS
-        or _is_elementwise(user.target)
         or _is_pointwise_part(value, user)
+        or any(
+            value is operand and dim != summed for operand, summed in _combined(user)
+        )
     ):
         yield aligned
+    elif user.target is torch.ops.aten.gather.default:
+        # The result has the dims of the index, and those of the source but for the one
+        # that the index counts along.
+        if value is user.args[2] or dim != cast("int", user.args[1]) % src.ndim:
+            yield dim
     elif user.target is _associative_scan or user.target in _SORTS:
         # The results of a scan and of a sort have the shapes of the inputs.
         yield dim
@@ -265,6 +357,8 @@ def _captured_range_users(cg: GenerateAST, call: Node, value: Node) -> Iterator[
         )
     elif _tracing_ops.is_for_loop_target(call.target):
         children = ((0, 3),)
+    elif call.target is _tracing_ops._while_loop:
+        children = ((0, 2), (1, 2))
     else:
         return
     for key, position in children:
@@ -277,14 +371,26 @@ def _captured_range_users(cg: GenerateAST, call: Node, value: Node) -> Iterator[
 
 
 def _range_uses(
-    cg: GenerateAST, source: Node, length: int, unfollowed: list[Node] | None = None
+    cg: GenerateAST,
+    source: Node,
+    length: int | torch.SymInt,
+    unfollowed: list[Node] | None = None,
+    *,
+    dim: int = 0,
+    handed_on: Mapping[Node, Sequence[Node]] | None = None,
 ) -> Iterator[tuple[Node, int, Node]]:
     """Each ``(value, dim, user)`` where a user reads the range's axis.
 
     A loop can compute a whole vector before the reduction sweep. Follow
     its capture and result slots, including both arms of a branch that the
     config's code holds. A scalar subscript adds no axis, and a mask can
-    carry the same lanes as an index.
+    carry the same lanes as an index. Each dim has to be known to have
+    ``length`` elements.
+
+    With ``handed_on`` (``_values_handed_on``) the walk also goes into while
+    loops and into the next pass of a loop. And it follows dims of other sizes
+    than ``length``, but none that names another block: in ``x[t, :] - r`` an
+    exchange can bring the row to the lanes of the range.
 
     The walk fails open: an operation that ``_range_axes`` has no rule for
     ends it, and what reads the range's axis behind that operation is not
@@ -296,6 +402,7 @@ def _range_uses(
     from ..device_ir import WhileLoopGraphInfo
     from ..device_ir import control_flow_parent_entries
 
+    env = CompileEnvironment.current()
     graphs = cg.codegen_graphs
     by_graph = {g.graph: g for g in graphs}
     parents = control_flow_parent_entries(graphs)
@@ -318,13 +425,19 @@ def _range_uses(
                     yield use
 
     seen: set[_Slot] = set()
-    pending = [(source, 0)]
+    pending = [(source, dim)]
     while pending:
         value, dim = pending.pop()
         if (value, dim) in seen:
             continue
         seen.add((value, dim))
+        if handed_on is not None:
+            pending.extend((same, dim) for same in handed_on.get(value, ()))
         for user in value.users:
+            if handed_on is not None and (
+                user.op == "output" or user.target in CONTROL_FLOW_TARGETS
+            ):
+                continue
             if user.op == "output":
                 pending.extend((use, dim) for use in returned(value, user))
                 if unfollowed is not None and isinstance(
@@ -361,7 +474,13 @@ def _range_uses(
                 if not isinstance(out, torch.Tensor):
                     continue
                 for axis in _range_axes(value, dim, user, out):
-                    if 0 <= axis < out.ndim and _has_length(out.size(axis), length):
+                    if 0 <= axis < out.ndim and (
+                        _has_length(out.size(axis), length)
+                        or (
+                            handed_on is not None
+                            and env.get_block_id(out.size(axis)) is None
+                        )
+                    ):
                         pending.append((result, axis))
                         followed = True
             if (
@@ -385,6 +504,9 @@ def _reduced_block(value: Node, dim: int, user: Node) -> int | None:
     """The block of the reduction that ``user`` runs over ``dim``, if any."""
     from ..inductor_lowering import ReductionLowering
 
+    if user.target in matmul_operand_indices():
+        summed = (value, dim) in _combined(user)
+        return _product_block(user) if summed else None
     lowering = user.meta.get("lowering")
     tensor = value.meta.get("val")
     if (
@@ -405,7 +527,7 @@ def _reduced_block(value: Node, dim: int, user: Node) -> int | None:
     return None
 
 
-def _has_length(size: int | torch.SymInt, length: int) -> bool:
+def _has_length(size: int | torch.SymInt, length: int | torch.SymInt) -> bool:
     """Whether a dim of ``size`` holds the range's ``length`` elements: the
     sizes are equal, or ``size`` is the symbol of the reduction block that a
     dim of that length resolves to (a row gathered by the range beside a
@@ -501,6 +623,407 @@ def cute_range_tile(cg: GenerateAST, source: Node, length: int) -> int | None:
     return tiles.pop()
 
 
+_RANGE_TARGETS = (torch.ops.prims.iota.default, torch.ops.aten.arange.default)
+
+
+@dataclasses.dataclass(eq=False)
+class RangeLanes:
+    """What needs one lane: ranges that meet, as ``r`` and ``q`` in ``out[t, r] = x[t, q]``,
+    with the rows that they meet, as in ``x[t, :] + r``."""
+
+    ranges: list[Node]
+    # The dims, of values and of what a store or an atomic accesses, that they run along.
+    places: set[tuple[Node, str, int]]
+    # The blocks of a tile or a row along them, as in ``hl.store(out, [t], a[t],
+    # extra_mask=hl.arange(8) < 5)``, and of a slice, as in ``out[t, :] = x[t, r]``.
+    tied: set[int]
+    slices: set[int]
+    # The blocks beside them in these values and accesses.
+    beside: set[int]
+    # The dims of other values that they meet, with their blocks: in ``tied``, too, if
+    # no range of these runs along them (``_range_lanes``).
+    met: dict[tuple[Node, str, int], int]
+    # The reductions in whose loops some of their dims stand.
+    loops: set[int]
+    # Whether an effect of the config's code reads them (``_nodes_read``).
+    read: bool = True
+    # The block whose lane they have, or the coordinate on a thread axis of their own.
+    held: int | str | None = None
+    # The lanes that have each element: two of a tile of 32 for a range of 16.
+    copies: int = 1
+
+    def crosses(self, other: RangeLanes) -> bool:
+        """Whether they run along two dims of one value or store, as ``r`` and ``q`` in
+        ``m[r, q]``."""
+        nodes = {(node, kind) for node, kind, _ in self.places}
+        if other is self:
+            return len(nodes) < len(self.places)
+        return any((node, kind) in nodes for node, kind, _ in other.places)
+
+    def borrowed_tile(self) -> int | None:
+        """The tile whose lanes they have, if its mask isn't theirs: that of ``u`` for
+        ``hl.store(out, [t, j[r]], a[t][:, None] * v[r])``, and that of ``t`` for
+        ``hl.arange(t.block_size // 2)``.  On the lanes of ``t``,
+        ``hl.arange(t.block_size)`` keeps the mask that a load of these rows has:
+        without it, a partial last tile would store the zeros of its masked lanes."""
+        env = CompileEnvironment.current()
+        if not isinstance(self.held, int) or not env.block_sizes[self.held].is_tile:
+            return None
+        lengths = (node.meta["val"].shape[0] for node in self.ranges)
+        along = {*map(env.get_block_id, lengths)} | self.tied | self.slices
+        return None if self.held in along else self.held
+
+    def block(self) -> int | None:
+        """The block along them: a tile, whose lanes are given, a row, or else a slice,
+        which can also have a loop of its own (``_store_slice_loops``)."""
+        sizes = CompileEnvironment.current().block_sizes
+        tiles = {block for block in self.tied if sizes[block].is_tile}
+        block = min(tiles or self.tied or self.slices, default=None)
+        if block is not None and block in self.beside:
+            kind = "tile" if sizes[block].is_tile else "slice"
+            raise exc.BackendUnsupported(
+                "cute", f"one hl.arange() along a {kind} and beside it"
+            )
+        return block
+
+
+def cute_block_along(size: int | torch.SymInt) -> int | None:
+    """The block whose lanes a dim of this size runs on: that of ``t``, too, for
+    ``t.block_size // 2``."""
+    env = CompileEnvironment.current()
+    if (block_id := env.get_block_id(size)) is not None:
+        return block_id
+    expr = _symint_expr(size) if isinstance(size, torch.SymInt) else None
+    return env.get_block_id(expr.args[0]) if isinstance(expr, FloorDiv) else None
+
+
+def cute_range_lanes(cg: GenerateAST) -> list[RangeLanes]:
+    """What needs one lane each in a kernel with ranges, and the blocks along it and beside
+    it in the values that carry it and in what these index, store or mask.
+
+    For ``out[t, :] = (a[t][:, None] + hl.arange(128)) * s[:, None]`` that is the slice along
+    the range and ``t`` beside it.  On the lanes of ``t``, also where ``t`` has 128 rows, the
+    range would give each row one of its 128 values."""
+    state = cute_codegen_state(cg)
+    if state.range_lanes is None:
+        state.range_lanes = _range_lanes(cg)
+    return state.range_lanes
+
+
+def _range_lanes(cg: GenerateAST) -> list[RangeLanes]:
+    from .loop_lengths import elements_deciding_on
+
+    nodes = [node for info in cg.codegen_graphs for node in info.graph.nodes]
+    # (One element is the same on all threads, and needs no lane.)
+    ranges = [
+        node
+        for node in nodes
+        if node.target in _RANGE_TARGETS
+        and not (isinstance(node.args[0], int) and node.args[0] == 1)
+    ]
+    if not ranges:
+        return []
+    env = CompileEnvironment.current()
+    handed_on = _values_handed_on(cg)
+    read = _nodes_read(cg, handed_on)
+    found = [_lanes_along(cg, node, 0, handed_on, read) for node in ranges]
+    for node in nodes:
+        if node.target is not memory_ops.load or node not in read:
+            continue
+        # The rows and tiles that something reads, whose size the trace has as a number.
+        shape = node.meta["val"].shape
+        slots, _ = access_dims(node)
+        for axis, (size, index) in slots.items():
+            block = env.get_block_id(size) if not index else None
+            if (
+                block is not None
+                and len(slots) == len(shape)
+                and env.get_block_id(shape[axis]) is None
+            ):
+                row = _lanes_along(cg, node, axis, handed_on, read)
+                row.tied.add(block)
+                row.held = block
+                found.append(row)
+    groups: list[RangeLanes] = []
+    for new in found:
+        met = [old for old in groups if not new.places.isdisjoint(old.places)]
+        for old in met:
+            new.ranges[:0] = old.ranges
+            new.places |= old.places
+            new.tied |= old.tied
+            new.slices |= old.slices
+            new.beside |= old.beside
+            new.met |= old.met
+            new.loops |= old.loops
+        if new.ranges:
+            # The range gets a lane where it is lowered, and is compared there with the row,
+            # whose block is in ``tied``.
+            new.held = None
+        groups = [*(old for old in groups if old not in met), new]
+    for group in groups:
+        # ``x[hl.arange(t.block_size)]`` stored at ``hl.arange(t.block_size)`` has dims
+        # with the block of ``t`` and doesn't run along it.  (A table loaded at
+        # ``hl.arange(6)`` has 8 lanes, those of a reduction of 8 if the kernel has
+        # one.)
+        group.tied |= {
+            block
+            for place, block in group.met.items()
+            if place not in group.places or env.block_sizes[block].reduction
+        }
+        for node, kind, _ in group.places:
+            # Tiles whose elements each store the whole range, and not ``u`` in
+            # ``hl.store(out, [t, r], x[t, u] - r[None, :])``.
+            if kind == "access" and (tiles := elements_deciding_on(cg, node)):
+                behind = _nodes_behind([node], handed_on)
+                group.beside |= tiles - {
+                    env.canonical_block_id(block)
+                    for (value, _, _), block in group.met.items()
+                    if value in behind
+                }
+    return groups
+
+
+def cute_lanes_along(cg: GenerateAST, value: object, dim: int) -> RangeLanes | None:
+    """What the dim of this value runs along, if it is a range or meets one."""
+    return next(
+        (q for q in cute_range_lanes(cg) if (value, "value", dim) in q.places), None
+    )
+
+
+def cute_block_held_along(cg: GenerateAST, value: object, dim: int) -> int | None:
+    """The block whose lane this dim has by a range."""
+    lanes = cute_lanes_along(cg, value, dim)
+    return lanes.held if lanes is not None and isinstance(lanes.held, int) else None
+
+
+def _values_handed_on(cg: GenerateAST) -> dict[Node, list[Node]]:
+    """Where loops and branches put a value of one graph in another: the placeholder of a
+    capture, the ``getitem`` of a result, and the placeholder that holds in the next pass what
+    this one leaves, as that of ``row`` for ``v[hl.arange(8)]`` in::
+
+        for _ in hl.grid(2):
+            hl.store(out, [t, hl.arange(8)], row[None, :] + x[t, 0:1])
+            row = v[hl.arange(8)]
+    """
+    from ..device_ir import control_flow_calls
+    from ..device_ir import control_flow_child_graph_ids
+
+    found: dict[Node, list[Node]] = {}
+    for call in (
+        c for info in cg.codegen_graphs for c in control_flow_calls(info.graph)
+    ):
+        values = [*call.all_input_nodes]
+        items: object = None
+        for graph_id in control_flow_child_graph_ids(call):
+            (output,) = cg.get_graph(graph_id).graph.find_nodes(op="output")
+            values += output.all_input_nodes
+            items = output.args[0]
+        for value in dict.fromkeys(values):
+            found.setdefault(value, []).extend(_captured_range_users(cg, call, value))
+        if call.target is _tracing_ops._if or not isinstance(items, (list, tuple)):
+            continue
+        # (The body of a loop is its last graph.)
+        for use in call.users:
+            if use.target is not operator.getitem:
+                continue
+            value = items[cast("int", use.args[1])]
+            if isinstance(value, Node):
+                found.setdefault(value, []).append(use)
+                for merge in use.users:
+                    if merge.target is _tracing_ops._phi and merge.args[1] is use:
+                        found[value].extend(
+                            _captured_range_users(cg, call, cast("Node", merge.args[0]))
+                        )
+    return found
+
+
+def _nodes_read(cg: GenerateAST, handed_on: Mapping[Node, Sequence[Node]]) -> set[Node]:
+    """The values whose elements reach an effect in the config's code, and what reads them on
+    the way.  At a block of 32 rows ``row`` is not one of them in::
+
+        row = x[t, hl.arange(32)]
+        if t.block_size != 32:
+            out[t] = row.sum(-1)
+    """
+    from ..device_ir import WhileConditionGraphInfo
+
+    pending: list[Node] = []
+    for info in cg.codegen_graphs:
+        for node in info.graph.nodes:
+            if node.op == "output":
+                if isinstance(info, WhileConditionGraphInfo):
+                    pending += node.all_input_nodes
+            elif node.op == "placeholder" or node.target in (
+                _tracing_ops._phi,
+                _tracing_ops._while_loop,
+            ):
+                continue
+            elif node.target in CONTROL_FLOW_TARGETS:
+                # The bounds of a loop, the condition of a branch.
+                torch.fx.map_arg(node.args[:3], pending.append)
+            elif is_impure_node(node):
+                pending.append(node)
+    return _nodes_behind(pending, handed_on)
+
+
+def _nodes_behind(
+    nodes: Iterable[Node], handed_on: Mapping[Node, Sequence[Node]]
+) -> set[Node]:
+    """These nodes and the values whose elements reach them."""
+    givers: dict[Node, list[Node]] = {}
+    for value, places in handed_on.items():
+        for node in places:
+            givers.setdefault(node, []).append(value)
+    pending = [*nodes]
+    read: set[Node] = set()
+    while pending:
+        node = pending.pop()
+        if node not in read:
+            read.add(node)
+            pending += givers.get(node, ())
+            if node.target in matmul_operand_indices():
+                pending += [operand for operand, _ in _combined(node)]
+            elif node.target not in (*CONTROL_FLOW_TARGETS, *METADATA_TARGETS):
+                pending += node.all_input_nodes
+    return read
+
+
+def _lanes_along(
+    cg: GenerateAST,
+    source: Node,
+    dim: int,
+    handed_on: Mapping[Node, Sequence[Node]],
+    read: set[Node],
+) -> RangeLanes:
+    from ..device_ir import ReductionLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    length = source.meta["val"].shape[dim]
+    uses = [
+        use
+        for use in _range_uses(cg, source, length, dim=dim, handed_on=handed_on)
+        if read.issuperset((use[0], use[2]))
+    ]
+    carried = {(source, dim), *((value, axis) for value, axis, _ in uses)}
+    places = {(value, "value", axis) for value, axis in carried}
+    tied: set[int | None] = set()
+    slices: set[int] = set()
+    beside: set[int | None] = set()
+    met: dict[tuple[Node, str, int], int] = {}
+
+    def meets(own: int | None, other: Node, axis: int) -> None:
+        """A dim with the block ``own``, if any, meets that of another value. Where both
+        have a block, an exchange reads the elements of one from the lanes of its block
+        (``codegen_cute_rebound_exchange``). Else they need one lane."""
+        size = other.meta["val"].shape[axis]
+        named = own is not None and env.get_block_id(size) is not None
+        block = own if named else cute_block_along(size)
+        if block is not None:
+            met[other, "value", axis] = block
+
+    for value, dim, user in uses:
+        tied.add(_reduced_block(value, dim, user))
+        size = value.meta["val"].shape[dim]
+        own = env.get_block_id(size)
+        if not env.known_equal(size, length):
+            # The block that this value names.  (That of the range's own length is none:
+            # ``hl.arange(t.block_size)`` can run along another dim than ``t``.)
+            tied.add(own)
+        results = (
+            (result, [*_range_axes(value, dim, user, result.meta["val"])])
+            for result in (user, *user.users)
+            if (result is user or result.target is operator.getitem)
+            and isinstance(result.meta.get("val"), torch.Tensor)
+        )
+        for node, along in ((value, [dim]), *results):
+            for axis, other in enumerate(node.meta["val"].shape):
+                if axis in along:
+                    if (block := env.get_block_id(other)) not in (None, own):
+                        tied.add(block if own is None else own)
+                elif along and (node, axis) not in carried:
+                    beside.add(cute_block_along(other))
+        operands = _combined(user)
+        if any(operand is value and summed != dim for operand, summed in operands):
+            # What the range meets there, the row in ``x[t, :] - r[None, :]``, whatever
+            # size the result has.
+            right = dim - value.meta["val"].ndim
+            for operand, summed in operands:
+                other = operand.meta.get("val")
+                axis = other.ndim + right if isinstance(other, torch.Tensor) else -1
+                if axis >= 0 and axis != summed and (operand, axis) not in carried:
+                    meets(own, operand, axis)
+    for user in dict.fromkeys(user for _, _, user in uses):
+        # What meets in a load meets in its result, but for the mask of a pointer table
+        # (``_range_axes``).
+        if user.target is memory_ops.load:
+            continue
+        slots, operands = access_dims(user)
+        on_index = {
+            axis for axis, (_, index) in slots.items() if not carried.isdisjoint(index)
+        }
+        on_lane = {*on_index}
+        for axis in on_index:
+            # Index tensors that broadcast together run along one dim.
+            for entry, dim in slots[axis][1]:
+                if (entry, dim) not in carried:
+                    meets(None, entry, dim)
+        for axis, size, operand in operands:
+            along, index = slots[axis]
+            ranged = axis in on_index
+            # (An index as long as a reduction has its block.)
+            named = env.get_block_id(along)
+            if named is None and index:
+                named = env.resolve_block_id(along)
+            if operand not in carried:
+                if ranged:
+                    meets(named, *operand)
+                continue
+            block = cute_block_along(along) if named is None else named
+            own = env.get_block_id(size)
+            if None not in (own, named) and own != named and not ranged:
+                # An exchange brings the value to the lanes of the slot.
+                tied.add(own)
+                continue
+            on_lane.add(axis)
+            if block is None or ranged:
+                continue
+            if index:
+                met.update(((entry, "value", dim), block) for entry, dim in index)
+            elif env.block_sizes[block].is_tile:
+                tied.add(block)
+            else:
+                slices.add(block)
+        if on_lane:
+            places |= {(user, "access", axis) for axis in on_lane}
+            for axis, (size, index) in slots.items():
+                block = cute_block_along(size)
+                # (A slice that has the lanes of the range gets a loop:
+                # ``_store_slice_loops``.)
+                if (
+                    axis not in on_lane
+                    and block is not None
+                    and (index or env.block_sizes[block].is_tile)
+                ):
+                    beside.add(block)
+    return RangeLanes(
+        [source] if source.target in _RANGE_TARGETS else [],
+        places,
+        {block for block in tied if block is not None},
+        slices,
+        {block for block in beside if block is not None},
+        met,
+        {
+            block
+            for info in cg.codegen_graphs
+            if isinstance(info, ReductionLoopGraphInfo)
+            and info.graph is not source.graph
+            and any(node.graph is info.graph for node, _, _ in places)
+            for block in info.block_ids
+        },
+        source in read,
+    )
+
+
 def _folds_custom_combine(cg: GenerateAST) -> bool:
     """Whether the config's code folds an ``hl.reduce`` under a combine
     function of the user's own (``reduce_ops.has_custom_combine``)."""
@@ -516,6 +1039,73 @@ def _folds_custom_combine(cg: GenerateAST) -> bool:
         if live is None or info.graph_id in live
         for node in info.graph.nodes
     )
+
+
+def access_dims(
+    user: Node,
+) -> tuple[
+    dict[int, tuple[int | torch.SymInt, list[_Slot]]],
+    list[tuple[int, int | torch.SymInt, _Slot]],
+]:
+    """What runs along each axis of what a load, a store or an atomic accesses: the size
+    and the dims of the index tensors (none: a tile or a slice, several: tensors that
+    broadcast together), and each dim of a value or a mask, with its axis and its size,
+    that isn't constant.
+
+    ``hl.store(out, [t, r], a[t][:, None])`` has ``t`` along axis 0, where dim 0 of the value
+    meets it, and the range ``r`` along axis 1."""
+    from .memory_ops import _cute_constant_along
+
+    env = CompileEnvironment.current()
+    values: Sequence[object] = ()
+    if user.target is memory_ops.store:
+        values = user.args[2:4]
+    elif user.target is memory_ops.load:
+        values = user.args[2:3]
+    elif user.target in ATOMIC_OPS:
+        # (target, index, *values, sem, extra_mask), as
+        # ``_prepare_mem_args`` lays an atomic's arguments out.
+        values = (*user.args[2:-2], atomic_extra_mask(user.args))
+    else:
+        return {}, []
+    # A stack of tensors has the dims of its pointers ahead of theirs.
+    target = user.args[0]
+    tensor, *stack = cast(
+        "tuple[Node, ...]", target if isinstance(target, tuple) else (target,)
+    )
+    slots: dict[int, tuple[int | torch.SymInt, list[_Slot]]] = {}
+    for table in stack:
+        for dim, size in enumerate(table.meta["val"].shape):
+            slots[len(slots)] = (size, [(table, dim)])
+    lead = len(slots)
+    entries = cast("list[object]", user.args[1])
+    # (The bounds of a slice can be nodes.)
+    index = torch.fx.map_arg(user.args[1], lambda arg: arg.meta["val"])
+    shape = SubscriptIndexing.compute_shape(
+        tensor.meta["val"], cast("list[object]", index)
+    )
+    slots.update((lead + axis, (size, [])) for axis, size in enumerate(shape))
+    _, axes = index_axes(entries)
+    for position, own in axes.items():
+        entry = cast("Node", entries[position])
+        for dim, axis in enumerate(own):
+            if axis is not None:
+                size, met = slots[lead + axis]
+                # (Of ``order[t]`` and ``hl.arange(8)``, which broadcast together, the
+                # first names a block.)
+                if not met or env.get_block_id(size) is None:
+                    size = entry.meta["val"].shape[dim]
+                slots[lead + axis] = (size, [*met, (entry, dim)])
+    operands: list[tuple[int, int | torch.SymInt, _Slot]] = []
+    for operand in values:
+        # These broadcast from the right.
+        value = operand.meta.get("val") if isinstance(operand, Node) else None
+        if isinstance(value, torch.Tensor):
+            for dim, size in enumerate(value.shape):
+                axis = len(slots) - value.ndim + dim
+                if axis >= 0 and not _cute_constant_along(operand, dim):
+                    operands.append((axis, size, (cast("Node", operand), dim)))
+    return slots, operands
 
 
 def _accessed_blocks(value: Node, dim: int, user: Node) -> Iterator[int | None]:
@@ -901,7 +1491,6 @@ def _arange_block_split_factor(source_node: Node) -> tuple[int, int] | None:
     """Return ``(block_id, factor)`` when the arange length is ``block // F``."""
     import sympy
     import torch
-    from torch.utils._sympy.functions import FloorDiv
 
     from ..compile_environment import CompileEnvironment
 
