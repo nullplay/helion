@@ -556,6 +556,24 @@ def _maybe_materialize_tile_index_load(
     return expr_from_string(f"{base_var}[{', '.join(parts)}]")
 
 
+def _index_dim_names_no_block(index: object) -> bool:
+    """Whether an index tensor of ``index`` has a dim of computed size.
+
+    A load is 0 past the end of a tile along the dims of its index tensors that name the
+    tile's block.  ``w[i, ids[a, b].reshape(-1)]`` has ``block_a * block_b`` elements, for
+    which it has no mask, and so the reduction keeps its own::
+
+        load = tl.load(w + (offset_0 * 32 + view), None)
+        total = tl.sum(tl.where(mask_1, load, 0))"""
+    return isinstance(index, (tuple, list)) and any(
+        isinstance(size, torch.SymInt) and not size.node.expr.is_Atom
+        for key in index
+        if isinstance(key, torch.fx.Node)
+        and isinstance(value := key.meta.get("val"), torch.Tensor)
+        for size in value.shape
+    )
+
+
 @_decorators.get_masked_value(load)
 def _(node: torch.fx.Node) -> int | None:
     # A coordinate view also holds indices outside the logical extent.
@@ -564,6 +582,8 @@ def _(node: torch.fx.Node) -> int | None:
         return None
     mask = node.args[2] if len(node.args) > 2 else None
     tensor = node.args[0]
+    if _index_dim_names_no_block(node.args[1]):
+        return None
     if (
         isinstance(mask, torch.fx.Node)
         and isinstance(tensor, torch.fx.Node)

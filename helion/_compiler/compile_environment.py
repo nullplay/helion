@@ -7114,6 +7114,28 @@ class CompileEnvironment:
         if (block_id := self.resolve_block_id(size)) is not None:
             self.block_sizes[block_id].pin_unflattened()
 
+    def merged_blocks(self, size: object) -> list[int]:
+        """The blocks of the tiles that a reshape merged into a dim of ``size`` elements, as
+        in ``x[a, b].reshape(-1)``; empty for any other size.  A tile that has two dims of
+        the value is there twice."""
+        expr = _symint_expr(size) if isinstance(size, torch.SymInt) else size
+        if not isinstance(expr, (sympy.Mul, sympy.Pow)):
+            return []
+        symbols: list[sympy.Symbol] = []
+        for factor, times in expr.as_powers_dict().items():
+            # (``a // 2`` and ``a / b`` are no tiles that a reshape merged.)
+            if not isinstance(factor, sympy.Symbol) or times not in range(1, 64):
+                return []
+            symbols += [factor] * int(times)
+        symbols.sort(key=lambda symbol: symbol.name)
+        blocks = [self.get_block_id(symbol) for symbol in symbols]
+        found = [block for block in blocks if block is not None]
+        if len(found) < len(blocks) or any(
+            self.block_sizes[b].reduction for b in found
+        ):
+            return []
+        return found
+
     def resolve_block_id(self, size: object) -> int | None:
         """Resolve the block id carried by ``size``'s symbolic provenance."""
 
